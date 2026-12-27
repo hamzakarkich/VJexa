@@ -434,6 +434,8 @@ export async function nativeRendererSetEffects(params: {
   scaleX?: number;
   scaleY?: number;
   rotationRad?: number;
+  blurPx?: number;
+  wipeX?: number;
 }): Promise<void> {
   const internals = getTauriInternals();
   if (!internals) return;
@@ -454,6 +456,8 @@ export async function nativeRendererSetEffects(params: {
       scaleX: params.scaleX ?? 1,
       scaleY: params.scaleY ?? 1,
       rotationRad: params.rotationRad ?? 0,
+      blurPx: params.blurPx ?? 0,
+      wipeX: params.wipeX ?? 1,
     });
   } catch {
     // non-fatal sync error
@@ -619,6 +623,8 @@ export interface NativeMultiLayerState {
   rgb_split?: number;
   invert?: boolean;
   mirror_x?: boolean;
+  blur_px?: number;
+  wipe_x?: number;
   position_ms?: number;
   speed?: number;
 }

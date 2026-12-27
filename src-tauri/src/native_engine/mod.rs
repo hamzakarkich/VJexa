@@ -858,6 +858,8 @@ impl NativeEngineManager {
         scale_x: Option<f32>,
         scale_y: Option<f32>,
         rotation_rad: Option<f32>,
+        blur_px: Option<f32>,
+        wipe_x: Option<f32>,
     ) -> Result<(), String> {
         let guard = self
             .inner
@@ -895,6 +897,8 @@ impl NativeEngineManager {
                     std::f32::consts::TAU * 4.0,
                     0.0,
                 ),
+                blur_px: clamp_finite(blur_px.unwrap_or(0.0), 0.0, 20.0, 0.0),
+                wipe_x: clamp_finite(wipe_x.unwrap_or(1.0), 0.0, 1.0, 1.0),
             })?;
             presenter.send(PresenterCommand::SetMirror(mirror_x))?;
             presenter.send(PresenterCommand::SetBlendMode(

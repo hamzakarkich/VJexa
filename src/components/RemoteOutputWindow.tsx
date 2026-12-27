@@ -696,7 +696,14 @@ export function RemoteOutputWindow() {
       };
 
       // Prefer GPU WebGL compositor when 2+ visible layers need blending
-      if (!snap.blackout && visible.length >= 2) {
+      // or when a single layer uses shader-only effects like RGB Split.
+      const needsSingleLayerWebGL = visible.some(
+        (l) =>
+          (l.mediaType === 'video' || l.mediaType === 'image') &&
+          ((l.effects?.rgbSplit ?? 0) > 0.001 ||
+            (hasActiveAudioMod(l.audioMod) && (l.audioMod?.rgbSplitAmount ?? 0) !== 0))
+      );
+      if (!snap.blackout && (visible.length >= 2 || needsSingleLayerWebGL)) {
         const glComp = ensureWebGL();
         if (glComp) {
           const items: WebGLLayerDrawItem[] = [];

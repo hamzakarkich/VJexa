@@ -732,6 +732,8 @@ pub fn layer_state_to_render_params(
         vignette: (safe_finite(layer.vignette, 0.0, 100.0, 0.0) / 100.0).clamp(0.0, 1.0),
         rgb_split: (safe_finite(layer.rgb_split, 0.0, 100.0, 0.0) / 100.0 * 0.05)
             .clamp(0.0, 0.05),
+        blur_px: safe_finite(layer.blur_px, 0.0, 20.0, 0.0),
+        wipe_x: safe_finite(layer.wipe_x, 0.0, 1.0, 1.0),
     }
 }
 

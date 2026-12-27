@@ -155,6 +155,10 @@ cbuffer LayerEffects : register(b0) {
     float hue_shift_rad;
     float vignette;
     float rgb_split;
+    float blur_px;
+    float wipe_x;
+    float tex_width;
+    float tex_height;
 };
 
 cbuffer ColorMatrix : register(b1) {
@@ -176,6 +180,19 @@ float3 sample_yuv_rgb(float2 uv) {
     ));
 }
 
+float3 sample_yuv_rgb_blurred(float2 uv) {
+    if (blur_px <= 0.05) {
+        return sample_yuv_rgb(uv);
+    }
+    float2 step_uv = (blur_px / max(float2(tex_width, tex_height), float2(1.0, 1.0))) * 0.65;
+    float3 acc = sample_yuv_rgb(uv) * 0.36;
+    acc += sample_yuv_rgb(saturate(uv + float2(step_uv.x, 0.0))) * 0.16;
+    acc += sample_yuv_rgb(saturate(uv - float2(step_uv.x, 0.0))) * 0.16;
+    acc += sample_yuv_rgb(saturate(uv + float2(0.0, step_uv.y))) * 0.16;
+    acc += sample_yuv_rgb(saturate(uv - float2(0.0, step_uv.y))) * 0.16;
+    return acc;
+}
+
 float3 apply_hue_shift(float3 color, float angle) {
     float cos_a = cos(angle);
     float sin_a = sin(angle);
@@ -184,11 +201,14 @@ float3 apply_hue_shift(float3 color, float angle) {
 }
 
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float3 rgb = sample_yuv_rgb(uv);
+    if (wipe_x < 0.999 && uv.x > wipe_x) {
+        discard;
+    }
+    float3 rgb = sample_yuv_rgb_blurred(uv);
     if (rgb_split > 0.0001) {
         float2 d = float2(rgb_split, 0.0);
-        rgb.r = sample_yuv_rgb(saturate(uv + d)).r;
-        rgb.b = sample_yuv_rgb(saturate(uv - d)).b;
+        rgb.r = sample_yuv_rgb_blurred(saturate(uv + d)).r;
+        rgb.b = sample_yuv_rgb_blurred(saturate(uv - d)).b;
     }
     rgb *= brightness;
     rgb = (rgb - 0.5) * contrast + 0.5;
@@ -223,7 +243,24 @@ cbuffer LayerEffects : register(b0) {
     float hue_shift_rad;
     float vignette;
     float rgb_split;
+    float blur_px;
+    float wipe_x;
+    float tex_width;
+    float tex_height;
 };
+
+float4 sample_rgba_blurred(float2 uv) {
+    if (blur_px <= 0.05) {
+        return tex_rgba.Sample(samp, uv);
+    }
+    float2 step_uv = (blur_px / max(float2(tex_width, tex_height), float2(1.0, 1.0))) * 0.65;
+    float4 acc = tex_rgba.Sample(samp, uv) * 0.36;
+    acc += tex_rgba.Sample(samp, saturate(uv + float2(step_uv.x, 0.0))) * 0.16;
+    acc += tex_rgba.Sample(samp, saturate(uv - float2(step_uv.x, 0.0))) * 0.16;
+    acc += tex_rgba.Sample(samp, saturate(uv + float2(0.0, step_uv.y))) * 0.16;
+    acc += tex_rgba.Sample(samp, saturate(uv - float2(0.0, step_uv.y))) * 0.16;
+    return acc;
+}
 
 float3 apply_hue_shift(float3 color, float angle) {
     float cos_a = cos(angle);
@@ -233,12 +270,15 @@ float3 apply_hue_shift(float3 color, float angle) {
 }
 
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float4 s = tex_rgba.Sample(samp, uv);
+    if (wipe_x < 0.999 && uv.x > wipe_x) {
+        discard;
+    }
+    float4 s = sample_rgba_blurred(uv);
     float3 rgb = s.rgb;
     if (rgb_split > 0.0001) {
         float2 d = float2(rgb_split, 0.0);
-        rgb.r = tex_rgba.Sample(samp, saturate(uv + d)).r;
-        rgb.b = tex_rgba.Sample(samp, saturate(uv - d)).b;
+        rgb.r = sample_rgba_blurred(saturate(uv + d)).r;
+        rgb.b = sample_rgba_blurred(saturate(uv - d)).b;
     }
     rgb *= brightness;
     rgb = (rgb - 0.5) * contrast + 0.5;
@@ -352,6 +392,10 @@ pub struct LayerRenderParams {
     pub vignette: f32,
     /// Horizontal chromatic aberration UV offset (`0.0` = disabled).
     pub rgb_split: f32,
+    /// Cross-kernel blur radius in source pixels (`0.0` = disabled, max `20.0`).
+    pub blur_px: f32,
+    /// Horizontal wipe transition cutoff in `[0.0..=1.0]` (`1.0` = fully visible).
+    pub wipe_x: f32,
 }
 
 impl Default for LayerRenderParams {
@@ -373,6 +417,8 @@ impl Default for LayerRenderParams {
             hue_shift_rad: 0.0,
             vignette: 0.0,
             rgb_split: 0.0,
+            blur_px: 0.0,
+            wipe_x: 1.0,
         }
     }
 }
@@ -430,6 +476,8 @@ pub enum PresenterCommand {
         scale_x: f32,
         scale_y: f32,
         rotation_rad: f32,
+        blur_px: f32,
+        wipe_x: f32,
     },
     SetOutputMapping(OutputMappingConfig),
     SetExternalVideoIo(crate::native_engine::video_io::ExternalVideoIoConfig),
@@ -2050,6 +2098,10 @@ mod win_impl {
                 hue_shift_rad: 0.0,
                 vignette: 0.0,
                 rgb_split: 0.0,
+                blur_px: 0.0,
+                wipe_x: 1.0,
+                tex_width: self.width.max(1) as f32,
+                tex_height: self.height.max(1) as f32,
             };
             write_constant_buffer(&self.context, &self.cb_transform, &transform)
                 .map_err(|e| (false, e))?;
@@ -3114,6 +3166,10 @@ mod win_impl {
                 hue_shift_rad: safe_finite(params.hue_shift_rad, -std::f32::consts::TAU, std::f32::consts::TAU, 0.0),
                 vignette: safe_finite(params.vignette, 0.0, 1.0, 0.0),
                 rgb_split: safe_finite(params.rgb_split, 0.0, 0.05, 0.0),
+                blur_px: safe_finite(params.blur_px, 0.0, 20.0, 0.0),
+                wipe_x: safe_finite(params.wipe_x, 0.0, 1.0, 1.0),
+                tex_width: ft.width.max(1) as f32,
+                tex_height: ft.height.max(1) as f32,
             };
             write_constant_buffer(&self.context, &self.cb_transform, &transform)
                 .map_err(|e| (false, e))?;
@@ -3950,6 +4006,8 @@ mod win_impl {
                             scale_x,
                             scale_y,
                             rotation_rad,
+                            blur_px,
+                            wipe_x,
                         } => {
                             params.opacity = opacity;
                             params.brightness = brightness;
@@ -3964,6 +4022,8 @@ mod win_impl {
                             params.scale_x = scale_x;
                             params.scale_y = scale_y;
                             params.rotation_rad = rotation_rad;
+                            params.blur_px = blur_px;
+                            params.wipe_x = wipe_x;
                             dirty = true;
                         }
                         PresenterCommand::SetOutputMapping(cfg) => {
@@ -5009,11 +5069,15 @@ mod tests {
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("hue_shift_rad"));
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("vignette"));
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("rgb_split"));
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("blur_px"));
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("wipe_x"));
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("saturate(rgb) * a, a"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("tex_rgba"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("hue_shift_rad"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("vignette"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("rgb_split"));
+        assert!(BGRA_EFFECTS_PS_HLSL.contains("blur_px"));
+        assert!(BGRA_EFFECTS_PS_HLSL.contains("wipe_x"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("saturate(rgb) * a, a"));
         assert!(
             crate::native_engine::d3d11_renderer::NV12_EFFECTS_PS_HLSL
@@ -5028,6 +5092,8 @@ mod tests {
         assert_eq!(def.hue_shift_rad, 0.0);
         assert_eq!(def.vignette, 0.0);
         assert_eq!(def.rgb_split, 0.0);
+        assert_eq!(def.blur_px, 0.0);
+        assert_eq!(def.wipe_x, 1.0);
     }
 
     #[test]

@@ -57,6 +57,10 @@ cbuffer LayerEffects : register(b0) {
     float hue_shift_rad;
     float vignette;
     float rgb_split;
+    float blur_px;
+    float wipe_x;
+    float tex_width;
+    float tex_height;
 };
 
 float3 decode_hap_ycocg(float4 s) {
@@ -67,6 +71,19 @@ float3 decode_hap_ycocg(float4 s) {
     return float3(y + co - cg, y + cg, y - co - cg);
 }
 
+float3 sample_hap_ycocg_blurred(float2 uv) {
+    if (blur_px <= 0.05) {
+        return decode_hap_ycocg(tex_ycocg.Sample(samp, uv));
+    }
+    float2 step_uv = (blur_px / max(float2(tex_width, tex_height), float2(1.0, 1.0))) * 0.65;
+    float3 acc = decode_hap_ycocg(tex_ycocg.Sample(samp, uv)) * 0.36;
+    acc += decode_hap_ycocg(tex_ycocg.Sample(samp, saturate(uv + float2(step_uv.x, 0.0)))) * 0.16;
+    acc += decode_hap_ycocg(tex_ycocg.Sample(samp, saturate(uv - float2(step_uv.x, 0.0)))) * 0.16;
+    acc += decode_hap_ycocg(tex_ycocg.Sample(samp, saturate(uv + float2(0.0, step_uv.y)))) * 0.16;
+    acc += decode_hap_ycocg(tex_ycocg.Sample(samp, saturate(uv - float2(0.0, step_uv.y)))) * 0.16;
+    return acc;
+}
+
 float3 apply_hue_shift(float3 color, float angle) {
     float cos_a = cos(angle);
     float sin_a = sin(angle);
@@ -75,11 +92,14 @@ float3 apply_hue_shift(float3 color, float angle) {
 }
 
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float3 rgb = decode_hap_ycocg(tex_ycocg.Sample(samp, uv));
+    if (wipe_x < 0.999 && uv.x > wipe_x) {
+        discard;
+    }
+    float3 rgb = sample_hap_ycocg_blurred(uv);
     if (rgb_split > 0.0001) {
         float2 d = float2(rgb_split, 0.0);
-        rgb.r = decode_hap_ycocg(tex_ycocg.Sample(samp, saturate(uv + d))).r;
-        rgb.b = decode_hap_ycocg(tex_ycocg.Sample(samp, saturate(uv - d))).b;
+        rgb.r = sample_hap_ycocg_blurred(saturate(uv + d)).r;
+        rgb.b = sample_hap_ycocg_blurred(saturate(uv - d)).b;
     }
     rgb *= brightness;
     rgb = (rgb - 0.5) * contrast + 0.5;

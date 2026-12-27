@@ -179,6 +179,22 @@ export interface OcclusionCullResult<T extends CullableLayer> {
 const OPAQUE_IMAGE_EXT_RE = /\.(jpe?g|bmp)(\?.*|#.*)?$/i;
 const OPAQUE_IMAGE_DATA_RE = /^data:image\/(jpe?g|bmp)[;,]/i;
 
+const ALPHA_VIDEO_EXT_RE = /\.(webm|mov)(\?.*|#.*)?$/i;
+const ALPHA_VIDEO_HINT_RE = /\b(alpha|transparent|hap5|hap-alpha|prores\s*4444)\b/i;
+
+/**
+ * Conservatively assumes standard MP4/MKV videos are opaque while excluding
+ * formats/names that commonly carry an alpha channel (WebM, MOV, HAP Alpha, etc.)
+ * so Preview occlusion culling never hides layers visible underneath on Output.
+ */
+export function isOpaqueVideoSource(sourceUrl?: string, name?: string): boolean {
+  const url = (sourceUrl ?? '').trim();
+  const label = (name ?? '').trim();
+  if (ALPHA_VIDEO_EXT_RE.test(url) || ALPHA_VIDEO_EXT_RE.test(label)) return false;
+  if (ALPHA_VIDEO_HINT_RE.test(url) || ALPHA_VIDEO_HINT_RE.test(label)) return false;
+  return true;
+}
+
 /**
  * Returns true only for image formats that cannot carry an alpha channel.
  * Conservative by design: PNG/WebP/GIF or unknown URLs return false so logos
@@ -249,7 +265,7 @@ export function computeVisibleLayers<T extends CullableLayer>(
     visibleTopDown.push(l);
 
     const isOpaqueMedia =
-      l.mediaType === 'video' ||
+      (l.mediaType === 'video' && isOpaqueVideoSource(l.sourceUrl, l.name)) ||
       (l.mediaType === 'image' && isOpaqueImageSource(l.sourceUrl, l.name));
     if (!isOpaqueMedia) continue;
 

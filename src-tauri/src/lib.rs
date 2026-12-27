@@ -1495,6 +1495,8 @@ fn native_renderer_set_effects(
     scale_x: Option<f32>,
     scale_y: Option<f32>,
     rotation_rad: Option<f32>,
+    blur_px: Option<f32>,
+    wipe_x: Option<f32>,
 ) -> Result<(), String> {
     state.set_native_effects(
         opacity,
@@ -1512,6 +1514,8 @@ fn native_renderer_set_effects(
         scale_x,
         scale_y,
         rotation_rad,
+        blur_px,
+        wipe_x,
     )
 }
 

@@ -533,6 +533,8 @@ function VJexaStudio() {
   const d3d11SyncCacheRef = useRef<D3d11SyncCache>(createD3d11SyncCache());
   const d3d11IpcQueueRef = useRef<D3d11IpcQueue>(new D3d11IpcQueue());
   const d3d11MultiLayerSigRef = useRef<string>('');
+  const d3d11CameraWarnedRef = useRef(false);
+  const d3d11SkippedBudgetRef = useRef(0);
   const exportInProgressRef = useRef(false);
   const exportAbortRef = useRef<AbortController | null>(null);
   const loadTokenRef = useRef(0);
@@ -1131,6 +1133,8 @@ function VJexaStudio() {
     if (!d3d11OutputActive) {
       d3d11SyncCacheRef.current = createD3d11SyncCache();
       d3d11MultiLayerSigRef.current = '';
+      d3d11CameraWarnedRef.current = false;
+      d3d11SkippedBudgetRef.current = 0;
       return;
     }
 
@@ -1221,6 +1225,16 @@ function VJexaStudio() {
       return;
     }
 
+    const hasCameraVisible = layers.some(
+      (l) => l.enabled && l.mediaType === 'camera' && l.opacity > 0.001 && l.fadeFactor > 0.001
+    );
+    if (hasCameraVisible && !d3d11CameraWarnedRef.current) {
+      d3d11CameraWarnedRef.current = true;
+      showStatus('Live camera layer displays in Preview only (not sent to Output Screen 2)', 5500);
+    } else if (!hasCameraVisible && d3d11CameraWarnedRef.current) {
+      d3d11CameraWarnedRef.current = false;
+    }
+
     const activeVideoLayers = [...layers]
       .filter((l) => l.enabled && l.mediaType === 'video' && Boolean(l.path))
       .sort((a, b) => a.zIndex - b.zIndex);
@@ -1264,6 +1278,7 @@ function VJexaStudio() {
             Math.round((l.speed ?? 1) * 100),
             Math.round(l.opacity * 100),
             Math.round(l.fadeFactor * 1000),
+            l.fadingOut ? 1 : 0,
             l.blendMode,
             Math.round((fx.offsetX ?? 0) * 10),
             Math.round((fx.offsetY ?? 0) * 10),
@@ -1277,6 +1292,7 @@ function VJexaStudio() {
             fx.hueShiftDeg ?? 0,
             fx.vignette ?? 0,
             fx.rgbSplit ?? 0,
+            Math.round((fx.blur ?? 0) * 10),
             fx.invert ? 1 : 0,
             fx.mirror ? 1 : 0,
             am
@@ -1325,6 +1341,17 @@ function VJexaStudio() {
             d3d11OutputActiveRef.current
           ) {
             triggerWebViewFallback(poolStatus.fallback_reason || 'one or more active layers');
+          } else if (poolStatus && epoch === queue.currentEpoch() && d3d11OutputActiveRef.current) {
+            const skipped = poolStatus.skipped_over_budget ?? 0;
+            if (skipped > 0 && skipped !== d3d11SkippedBudgetRef.current) {
+              d3d11SkippedBudgetRef.current = skipped;
+              showStatus(
+                `GPU decoder limit reached (${poolStatus.max_decoders}) — ${skipped} extra video layer${skipped > 1 ? 's' : ''} hidden on Output Screen 2`,
+                6000
+              );
+            } else if (skipped === 0 && d3d11SkippedBudgetRef.current > 0) {
+              d3d11SkippedBudgetRef.current = 0;
+            }
           }
         }, epoch);
       }
@@ -1631,6 +1658,7 @@ function VJexaStudio() {
               Math.round((l.speed ?? 1) * 100),
               Math.round(l.opacity * 100),
               Math.round(l.fadeFactor * 1000),
+              l.fadingOut ? 1 : 0,
               l.blendMode,
               Math.round((fx.offsetX ?? 0) * 10),
               Math.round((fx.offsetY ?? 0) * 10),
@@ -1644,6 +1672,7 @@ function VJexaStudio() {
               fx.hueShiftDeg ?? 0,
               fx.vignette ?? 0,
               fx.rgbSplit ?? 0,
+              Math.round((fx.blur ?? 0) * 10),
               fx.invert ? 1 : 0,
               fx.mirror ? 1 : 0,
               am

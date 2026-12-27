@@ -40,6 +40,10 @@ cbuffer LayerEffects : register(b0) {
     float hue_shift_rad;
     float vignette;
     float rgb_split;
+    float blur_px;
+    float wipe_x;
+    float tex_width;
+    float tex_height;
 };
 
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {

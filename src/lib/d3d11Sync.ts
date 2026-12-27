@@ -29,6 +29,8 @@ export interface D3d11EffectsPayload {
   scaleX?: number;
   scaleY?: number;
   rotationRad?: number;
+  blurPx?: number;
+  wipeX?: number;
 }
 
 export interface D3d11MediaSnapshot {
@@ -118,7 +120,9 @@ export function effectsEqual(a: D3d11EffectsPayload | null, b: D3d11EffectsPaylo
     approxEqual(a.offsetY ?? 0, b.offsetY ?? 0) &&
     approxEqual(a.scaleX ?? 1, b.scaleX ?? 1) &&
     approxEqual(a.scaleY ?? 1, b.scaleY ?? 1) &&
-    approxEqual(a.rotationRad ?? 0, b.rotationRad ?? 0)
+    approxEqual(a.rotationRad ?? 0, b.rotationRad ?? 0) &&
+    approxEqual(a.blurPx ?? 0, b.blurPx ?? 0) &&
+    approxEqual(a.wipeX ?? 1, b.wipeX ?? 1)
   );
 }
 
@@ -559,7 +563,7 @@ export function shouldUseNativeMultiLayer(
  * to match Canvas2D and WebGL visually.
  */
 export function buildD3d11EffectsPayload(
-  layer: Pick<LayerState, 'effects' | 'blendMode' | 'audioMod' | 'fadeFactor'> | null | undefined,
+  layer: Pick<LayerState, 'effects' | 'blendMode' | 'audioMod' | 'fadeFactor' | 'fadingOut'> | null | undefined,
   effOpacity: number,
   audioFrame?: AudioModSignalFrame | null,
   audioPulse?: number,
@@ -594,6 +598,10 @@ export function buildD3d11EffectsPayload(
   const finalRgbSplit = modulated ? modulated.rgbSplit : (fx.rgbSplit ?? 0);
   const totalHueDeg = Math.max(-360, Math.min(360, fx.hue + finalHueShiftDeg));
   const rawFade = typeof layer?.fadeFactor === 'number' ? layer.fadeFactor : 1;
+  const clampedFade = Number.isFinite(rawFade) ? Math.max(0, Math.min(1, rawFade)) : 1;
+  const wipeX =
+    transitionType === 'wipe' && clampedFade < 0.999 && !layer?.fadingOut ? clampedFade : 1.0;
+  const blurPx = Number.isFinite(fx.blur) ? Math.max(0, Math.min(20, fx.blur)) : 0;
   return {
     opacity: finalOpacity,
     brightness: pulsed.brightness01,
@@ -610,6 +618,8 @@ export function buildD3d11EffectsPayload(
     scaleX: pulsed.scaleX,
     scaleY: pulsed.scaleY,
     rotationRad: -(finalRotationDeg * Math.PI) / 180,
+    blurPx,
+    wipeX,
   };
 }
 
@@ -649,6 +659,10 @@ export function buildNativeMultiLayerState(
   const finalHueShiftDeg = modulated ? modulated.hueShiftDeg : (fx.hueShiftDeg ?? 0);
   const finalRgbSplit = modulated ? modulated.rgbSplit : (fx.rgbSplit ?? 0);
   const totalHueDeg = Math.max(-360, Math.min(360, fx.hue + finalHueShiftDeg));
+  const rawFade = Number.isFinite(layer.fadeFactor) ? Math.max(0, Math.min(1, layer.fadeFactor)) : 1;
+  const wipeX =
+    transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut ? rawFade : 1.0;
+  const blurPx = Number.isFinite(fx.blur) ? Math.max(0, Math.min(20, fx.blur)) : 0;
   const effFade = computeEffectiveFade(layer.fadeFactor, transitionType);
   const effBlendMode = computeEffectiveBlendMode(layer.blendMode, layer.fadeFactor, transitionType);
   const rawSpeed = layer.speed ?? 1;
@@ -681,6 +695,8 @@ export function buildNativeMultiLayerState(
     rgb_split: finalRgbSplit,
     invert: fx.invert,
     mirror_x: fx.mirror,
+    blur_px: blurPx,
+    wipe_x: wipeX,
     position_ms: safePosMs,
     speed: safeSpeed,
   };

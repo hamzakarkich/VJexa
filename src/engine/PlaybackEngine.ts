@@ -2255,17 +2255,24 @@ export class PlaybackEngine {
   }
 
   /**
-   * Returns true when WebGL GPU compositing should be preferred (2+ visible layers).
+   * Returns true when WebGL GPU compositing should be preferred (2+ visible layers,
+   * or a single layer using shader-only effects like RGB Split).
    */
   public shouldUseWebGL(width: number, height: number, fitMode?: FitMode): boolean {
-    if (this.blackout || this.layers.length < 2) return false;
+    if (this.blackout || this.layers.length === 0) return false;
     const fit = fitMode ?? this.fitMode;
     const { visible } = computeVisibleLayers(this.getOrderedLayers(), width, height, fit, {
       masterOpacity: this.masterOpacity,
       transitionType: this.transitionType,
       getMediaDimensions: (id) => this.getMediaDimensions(id),
     });
-    return visible.length >= 2;
+    if (visible.length >= 2) return true;
+    return visible.some(
+      (l) =>
+        (l.mediaType === 'video' || l.mediaType === 'image' || l.mediaType === 'camera') &&
+        ((l.effects?.rgbSplit ?? 0) > 0.001 ||
+          (hasActiveAudioMod(l.audioMod) && (l.audioMod?.rgbSplitAmount ?? 0) !== 0))
+    );
   }
 
   /**

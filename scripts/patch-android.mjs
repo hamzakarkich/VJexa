@@ -27,6 +27,8 @@ if (!manifest.includes('android:screenOrientation')) {
 
 const permissions = [
   'android.permission.INTERNET',
+  'android.permission.ACCESS_NETWORK_STATE',
+  'android.permission.ACCESS_WIFI_STATE',
   'android.permission.CAMERA',
   'android.permission.RECORD_AUDIO',
   'android.permission.READ_MEDIA_VIDEO',

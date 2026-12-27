@@ -464,10 +464,11 @@ pub fn transform_quad_point_ndc(p: [f32; 2], c: LayerTransformConstants) -> [f32
     ]
 }
 
-/// 32-byte, 16-byte-aligned constant buffer for premultiplied-alpha GPU effects.
+/// 48-byte, 16-byte-aligned constant buffer for premultiplied-alpha GPU effects.
 ///
 /// Defaults (`opacity = 1`, `brightness = 1`, `contrast = 1`, `saturation = 1`,
-/// `invert_flag = 0`, `hue_shift_rad = 0`, `vignette = 0`, `rgb_split = 0`)
+/// `invert_flag = 0`, `hue_shift_rad = 0`, `vignette = 0`, `rgb_split = 0`,
+/// `blur_px = 0`, `wipe_x = 1`, `tex_width = 1`, `tex_height = 1`)
 /// are exact mathematical no-ops.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -480,6 +481,10 @@ pub struct LayerEffectsConstants {
     pub hue_shift_rad: f32,
     pub vignette: f32,
     pub rgb_split: f32,
+    pub blur_px: f32,
+    pub wipe_x: f32,
+    pub tex_width: f32,
+    pub tex_height: f32,
 }
 
 impl Default for LayerEffectsConstants {
@@ -493,6 +498,10 @@ impl Default for LayerEffectsConstants {
             hue_shift_rad: 0.0,
             vignette: 0.0,
             rgb_split: 0.0,
+            blur_px: 0.0,
+            wipe_x: 1.0,
+            tex_width: 1.0,
+            tex_height: 1.0,
         }
     }
 }
@@ -554,6 +563,10 @@ cbuffer LayerEffects : register(b0) {
     float hue_shift_rad;
     float vignette;
     float rgb_split;
+    float blur_px;
+    float wipe_x;
+    float tex_width;
+    float tex_height;
 };
 
 cbuffer ColorMatrix : register(b1) {
@@ -574,6 +587,19 @@ float3 sample_nv12_rgb(float2 uv) {
     ));
 }
 
+float3 sample_nv12_rgb_blurred(float2 uv) {
+    if (blur_px <= 0.05) {
+        return sample_nv12_rgb(uv);
+    }
+    float2 step_uv = (blur_px / max(float2(tex_width, tex_height), float2(1.0, 1.0))) * 0.65;
+    float3 acc = sample_nv12_rgb(uv) * 0.36;
+    acc += sample_nv12_rgb(saturate(uv + float2(step_uv.x, 0.0))) * 0.16;
+    acc += sample_nv12_rgb(saturate(uv - float2(step_uv.x, 0.0))) * 0.16;
+    acc += sample_nv12_rgb(saturate(uv + float2(0.0, step_uv.y))) * 0.16;
+    acc += sample_nv12_rgb(saturate(uv - float2(0.0, step_uv.y))) * 0.16;
+    return acc;
+}
+
 float3 apply_hue_shift(float3 color, float angle) {
     float cos_a = cos(angle);
     float sin_a = sin(angle);
@@ -582,11 +608,14 @@ float3 apply_hue_shift(float3 color, float angle) {
 }
 
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float3 rgb = sample_nv12_rgb(uv);
+    if (wipe_x < 0.999 && uv.x > wipe_x) {
+        discard;
+    }
+    float3 rgb = sample_nv12_rgb_blurred(uv);
     if (rgb_split > 0.0001) {
         float2 d = float2(rgb_split, 0.0);
-        rgb.r = sample_nv12_rgb(saturate(uv + d)).r;
-        rgb.b = sample_nv12_rgb(saturate(uv - d)).b;
+        rgb.r = sample_nv12_rgb_blurred(saturate(uv + d)).r;
+        rgb.b = sample_nv12_rgb_blurred(saturate(uv - d)).b;
     }
     rgb *= brightness;
     rgb = (rgb - 0.5) * contrast + 0.5;
@@ -915,7 +944,7 @@ mod tests {
         let fx_size = std::mem::size_of::<LayerEffectsConstants>();
         assert_eq!(tx_size, 48);
         assert_eq!(tx_size % 16, 0);
-        assert_eq!(fx_size, 32);
+        assert_eq!(fx_size, 48);
         assert_eq!(fx_size % 16, 0);
 
         let def_tx = LayerTransformConstants::default();
@@ -946,6 +975,8 @@ mod tests {
             "hue_shift_rad",
             "vignette",
             "rgb_split",
+            "blur_px",
+            "wipe_x",
             "saturate(rgb) * a, a",
         ] {
             assert!(NV12_EFFECTS_PS_HLSL.contains(marker), "NV12 PS missing {marker}");
