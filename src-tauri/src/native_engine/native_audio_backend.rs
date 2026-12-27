@@ -636,7 +636,7 @@ impl NativeAudioController {
         let duration_ms = self.shared.duration_ms.load(Ordering::Acquire);
         let loop_enabled = self.shared.loop_enabled.load(Ordering::Acquire);
         let sample_rate_hz = self.shared.sample_rate_hz.load(Ordering::Relaxed);
-        let queued_frames = self.ring.available_read_frames();
+        let queued_frames = self.ring.effective_read_frames();
         let speed = self.shared.playback_speed();
         let played_pos_ms = compute_played_position_ms(
             decoded_pos_ms,
@@ -1041,7 +1041,7 @@ mod imp {
             let prefill_target_frames =
                 compute_prefill_target_frames(current_out_rate, ring.capacity_frames());
             if ring.available_write_frames() < 2048
-                || ring.available_read_frames() >= prefill_target_frames
+                || ring.effective_read_frames() >= prefill_target_frames
             {
                 thread::sleep(Duration::from_millis(4));
                 continue;

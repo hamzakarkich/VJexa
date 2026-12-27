@@ -297,7 +297,7 @@ describe('Settings wiring invariants (React & Rust)', () => {
     expect(audioRs).toContain('pub const AUDIO_PREFILL_TARGET_MS: u64 = 180;');
     expect(audioRs).toContain('pub fn compute_played_position_ms(');
     expect(audioRs).toContain('pub buffered_ms: u64,');
-    expect(audioRs).toContain('ring.available_read_frames() >= prefill_target_frames');
+    expect(audioRs).toContain('ring.effective_read_frames() >= prefill_target_frames');
 
     const backendRs = readProjectFile('src-tauri/src/native_engine/d3d11_backend.rs');
     expect(backendRs).toContain('pub fn layer_params_visually_differ(');

@@ -82,6 +82,24 @@ impl AudioRingBuffer {
         w.wrapping_sub(r).min(self.capacity_frames)
     }
 
+    /// Returns the number of live unread frames excluding any frames invalidated by
+    /// a pending `clear()` epoch that the audio consumer has not yet consumed.
+    /// Keeps `available_read_frames()` / `available_write_frames()` conservative for SPSC writes.
+    pub fn effective_read_frames(&self) -> usize {
+        let mut r = self.read_frame.load(Ordering::Acquire);
+        let w = self.write_frame.load(Ordering::Acquire);
+        let clear_ep = self.clear_epoch.load(Ordering::Acquire);
+        if clear_ep != self.consumer_epoch.load(Ordering::Acquire) {
+            let target = self.pending_clear_frame.load(Ordering::Acquire);
+            let used = w.wrapping_sub(r).min(self.capacity_frames);
+            let ahead = target.wrapping_sub(r);
+            if ahead > 0 && ahead <= used {
+                r = target;
+            }
+        }
+        w.wrapping_sub(r).min(self.capacity_frames)
+    }
+
     pub fn available_write_frames(&self) -> usize {
         self.capacity_frames
             .saturating_sub(self.available_read_frames())
@@ -705,9 +723,11 @@ mod tests {
         assert_eq!(rb.push_interleaved(&[0.1, -0.1, 0.2, -0.2, 0.3, -0.3]), 3);
         rb.clear();
         assert!(rb.has_pending_clear());
+        assert_eq!(rb.effective_read_frames(), 0);
 
         // New frames pushed after clear() must survive the consumer flush.
         assert_eq!(rb.push_interleaved(&[0.8, -0.8, 0.9, -0.9]), 2);
+        assert_eq!(rb.effective_read_frames(), 2);
         let mut out = [0.0f32; 6];
         let popped = rb.pop_interleaved_padded(&mut out);
         assert_eq!(popped, 2);
@@ -723,6 +743,7 @@ mod tests {
             4
         );
         rb.clear();
+        assert_eq!(rb.effective_read_frames(), 0);
         let mut out = [1.0f32; 4];
         assert_eq!(rb.pop_interleaved_padded(&mut out), 0);
         assert_eq!(out, [0.0, 0.0, 0.0, 0.0]);
