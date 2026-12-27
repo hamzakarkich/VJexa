@@ -864,7 +864,7 @@ impl NativeEngineManager {
                             {
                                 Self::reconcile_hw_fallback_if_needed(&mut g, &rs);
                             }
-                        }
+                        };
                     }
                 });
             guard.fallback_reconcile_tx = Some(tx.clone());
