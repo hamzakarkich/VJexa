@@ -517,6 +517,7 @@ cbuffer LayerTransform : register(b0) {
 struct VSOut {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
+    float  screen_x : TEXCOORD1;
 };
 
 VSOut main(uint vid : SV_VertexID) {
@@ -542,6 +543,7 @@ VSOut main(uint vid : SV_VertexID) {
     o.pos = float4(final_ndc, 0.0, 1.0);
     float u = (mirror_scale_rot.x < 0.0) ? (1.0 - p.x) : p.x;
     o.uv = float2(u, p.y);
+    o.screen_x = final_ndc.x * 0.5 + 0.5;
     return o;
 }
 "#;
@@ -607,8 +609,8 @@ float3 apply_hue_shift(float3 color, float angle) {
     return color * cos_a + cross(k, color) * sin_a + k * dot(k, color) * (1.0 - cos_a);
 }
 
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    if (wipe_x < 0.999 && uv.x > wipe_x) {
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0, float screen_x : TEXCOORD1) : SV_TARGET {
+    if (wipe_x < 0.999 && screen_x > wipe_x) {
         discard;
     }
     float3 rgb = sample_nv12_rgb_blurred(uv);

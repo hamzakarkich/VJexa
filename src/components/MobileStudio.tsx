@@ -133,6 +133,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const connectTimerRef = useRef<number | null>(null);
   const manualDisconnectRef = useRef(false);
   const everConnectedRef = useRef(false);
   const tapTimesRef = useRef<number[]>([]);
@@ -221,6 +222,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
     return () => {
       manualDisconnectRef.current = true;
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (connectTimerRef.current) window.clearTimeout(connectTimerRef.current);
       if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
       wsRef.current?.close();
     };
@@ -244,6 +246,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
+    if (connectTimerRef.current) {
+      window.clearTimeout(connectTimerRef.current);
+      connectTimerRef.current = null;
+    }
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
@@ -255,7 +261,12 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
   const connectRemote = useCallback(
     (hostOverride?: string, portOverride?: number, pinOverride?: string) => {
-      const targetHost = (hostOverride ?? remoteHost).trim();
+      const rawHost = (hostOverride ?? remoteHost).trim();
+      const targetHost = rawHost
+        .replace(/^wss?:\/\//i, '')
+        .replace(/^https?:\/\//i, '')
+        .split('/')[0]
+        .trim();
       const targetPort = portOverride ?? remotePort;
       const targetPin = (pinOverride ?? remotePin).replace(/[^0-9]/g, '');
 
@@ -274,6 +285,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       if (reconnectTimerRef.current) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
+      }
+      if (connectTimerRef.current) {
+        window.clearTimeout(connectTimerRef.current);
+        connectTimerRef.current = null;
       }
       if (wsRef.current) {
         wsRef.current.close();
@@ -301,8 +316,64 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       }
 
       wsRef.current = ws;
+      let diagnosticStarted = false;
+
+      const clearConnectTimer = () => {
+        if (connectTimerRef.current) {
+          window.clearTimeout(connectTimerRef.current);
+          connectTimerRef.current = null;
+        }
+      };
+
+      const runReachabilityHint = (timedOut: boolean) => {
+        if (diagnosticStarted || manualDisconnectRef.current) return;
+        diagnosticStarted = true;
+        const probeHost = targetHost.includes(':') ? targetHost : `${targetHost}:${targetPort}`;
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const abortId = ctrl ? window.setTimeout(() => ctrl.abort(), 2000) : 0;
+        fetch(`http://${probeHost}/ping`, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: ctrl?.signal,
+        })
+          .then((res) => {
+            if (manualDisconnectRef.current || wsRef.current === ws) return;
+            if (res.ok) {
+              setConnError(
+                `Desktop answered on ${targetHost}:${targetPort}, but WebSocket failed. Re-check the 6-digit PIN or scan a fresh QR code.`
+              );
+            }
+          })
+          .catch(() => {
+            if (manualDisconnectRef.current) return;
+            if (timedOut) {
+              setConnError(
+                `Timed out reaching ${targetHost}:${targetPort}. Confirm Desktop Remote Server is Running, both devices share the same Wi-Fi (no hotspot isolation), and Windows Firewall allows port ${targetPort}.`
+              );
+            }
+          })
+          .finally(() => {
+            if (abortId) window.clearTimeout(abortId);
+          });
+      };
+
+      connectTimerRef.current = window.setTimeout(() => {
+        if (wsRef.current === ws && ws.readyState === WebSocket.CONNECTING) {
+          setConnStatus('error');
+          setConnError(
+            `Timed out reaching ${targetHost}:${targetPort}. Check Wi-Fi, Desktop IP, and Windows Firewall (port ${targetPort}).`
+          );
+          try {
+            ws.close();
+          } catch {
+            // ignore close error
+          }
+          runReachabilityHint(true);
+        }
+      }, 6000);
 
       ws.onopen = () => {
+        clearConnectTimer();
         everConnectedRef.current = true;
         setConnStatus('connected');
         setConnError(null);
@@ -324,6 +395,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           } else if (msg.type === 'PREVIEW_FRAME' && isValidRemotePreviewDataUrl(msg.dataUrl)) {
             setRemotePreviewUrl(msg.dataUrl);
           } else if (msg.type === 'AUTH_ERROR') {
+            clearConnectTimer();
             setConnStatus('auth-error');
             setConnError(msg.message || 'Invalid PIN.');
             manualDisconnectRef.current = true;
@@ -335,13 +407,16 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       };
 
       ws.onerror = () => {
+        clearConnectTimer();
         setConnStatus((curr) => (curr === 'auth-error' ? curr : 'error'));
         setConnError(
-          `Could not reach ${targetHost}:${targetPort}. Check Wi-Fi, IP, and Windows Firewall.`
+          `Could not reach ${targetHost}:${targetPort}. Check Wi-Fi, Desktop IP, and Windows Firewall (port ${targetPort}).`
         );
+        runReachabilityHint(false);
       };
 
       ws.onclose = (ev) => {
+        clearConnectTimer();
         if (wsRef.current === ws) wsRef.current = null;
         if (ev.code === 4401) {
           everConnectedRef.current = false;

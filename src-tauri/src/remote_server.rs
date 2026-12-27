@@ -274,14 +274,17 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 fn detect_lan_ips() -> Vec<String> {
     let mut ips: Vec<String> = Vec::new();
-    // Probe common LAN/internet routing targets (UDP connect sends zero packets).
-    // Ordering prefers real internet-facing Wi-Fi/Ethernet adapters over isolated virtual subnets.
+    // Probe common LAN/hotspot/internet routing targets (UDP connect sends zero packets).
+    // Ordering prefers real internet-facing Wi-Fi/Ethernet adapters over virtual subnets.
     const PROBE_TARGETS: &[&str] = &[
         "8.8.8.8:80",
         "1.1.1.1:80",
         "192.168.1.1:80",
         "192.168.0.1:80",
         "192.168.43.1:80",
+        "192.168.137.1:80",
+        "172.20.10.1:80",
+        "10.0.0.1:80",
         "10.255.255.255:1",
     ];
     for target in PROBE_TARGETS {
@@ -289,14 +292,18 @@ fn detect_lan_ips() -> Vec<String> {
             if socket.connect(target).is_ok() {
                 if let Ok(local) = socket.local_addr() {
                     let ip = local.ip().to_string();
-                    if ip != "0.0.0.0"
-                        && ip != "127.0.0.1"
-                        && !ip.starts_with("169.254.")
-                        && !ips.contains(&ip)
-                    {
+                    if is_usable_lan_ipv4(&ip) && !ips.contains(&ip) {
                         ips.push(ip);
                     }
                 }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for ip in detect_windows_ipconfig_ipv4s() {
+            if is_usable_lan_ipv4(&ip) && !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
     }
@@ -304,6 +311,47 @@ fn detect_lan_ips() -> Vec<String> {
         ips.push("127.0.0.1".to_string());
     }
     ips
+}
+
+fn is_usable_lan_ipv4(ip: &str) -> bool {
+    let octets: Vec<u8> = ip.split('.').filter_map(|p| p.parse::<u8>().ok()).collect();
+    if octets.len() != 4 {
+        return false;
+    }
+    if octets[0] == 0 || octets[0] == 127 {
+        return false;
+    }
+    if octets[0] == 169 && octets[1] == 254 {
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn detect_windows_ipconfig_ipv4s() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(output) = std::process::Command::new("ipconfig")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("ipv4") {
+            continue;
+        }
+        if let Some((_, rhs)) = line.split_once(':') {
+            let candidate = rhs.trim().trim_end_matches("(preferred)").trim();
+            if is_usable_lan_ipv4(candidate) && !found.contains(&candidate.to_string()) {
+                found.push(candidate.to_string());
+            }
+        }
+    }
+    found
 }
 
 fn extract_query_token(request_line: &str) -> Option<String> {
@@ -531,8 +579,37 @@ fn handle_connection(
         }
     }
 
+    let req_method = request_line.split_whitespace().next().unwrap_or("");
+    let req_path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/");
+
+    if req_method.eq_ignore_ascii_case("OPTIONS") {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
     let Some(key) = ws_key else {
-        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        if req_method.eq_ignore_ascii_case("GET")
+            && (req_path == "/ping" || req_path == "/health" || req_path == "/")
+        {
+            let body = r#"{"ok":true,"app":"VJexa","protocol":1}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n");
         return;
     };
 

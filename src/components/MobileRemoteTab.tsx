@@ -241,9 +241,30 @@ export function MobileRemoteTab() {
               </div>
             </div>
 
-            <p className="text-[11px] leading-relaxed text-vj-text-muted">
-              Keep your phone and PC on the same Wi-Fi network or hotspot. When prompted by Windows Firewall, allow VJexa on Private Networks.
-            </p>
+            <div className="space-y-2 rounded-md border border-vj-border bg-vj-surface p-2.5 text-[11px] leading-relaxed text-vj-text-muted">
+              <p>
+                Keep your phone and PC on the same Wi-Fi network or hotspot. When prompted by Windows Firewall, allow VJexa on Private Networks.
+                {status.hostIps.length > 1 ? ' If the first IP fails, pick your Wi-Fi IP from the dropdown above.' : ''}
+              </p>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 truncate rounded border border-vj-border bg-vj-canvas px-2 py-1 font-mono text-[10px] text-vj-text-secondary">
+                  {`netsh advfirewall firewall add rule name="VJexa Remote" dir=in action=allow protocol=TCP localport=${status.port}`}
+                </code>
+                <button
+                  type="button"
+                  onClick={() =>
+                    copyText(
+                      `netsh advfirewall firewall add rule name="VJexa Remote" dir=in action=allow protocol=TCP localport=${status.port}`,
+                      'url'
+                    )
+                  }
+                  className="vj-btn vj-btn-secondary vj-btn-sm shrink-0"
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>Firewall Cmd</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

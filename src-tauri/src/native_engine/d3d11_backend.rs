@@ -200,8 +200,8 @@ float3 apply_hue_shift(float3 color, float angle) {
     return color * cos_a + cross(k, color) * sin_a + k * dot(k, color) * (1.0 - cos_a);
 }
 
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    if (wipe_x < 0.999 && uv.x > wipe_x) {
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0, float screen_x : TEXCOORD1) : SV_TARGET {
+    if (wipe_x < 0.999 && screen_x > wipe_x) {
         discard;
     }
     float3 rgb = sample_yuv_rgb_blurred(uv);
@@ -269,8 +269,8 @@ float3 apply_hue_shift(float3 color, float angle) {
     return color * cos_a + cross(k, color) * sin_a + k * dot(k, color) * (1.0 - cos_a);
 }
 
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    if (wipe_x < 0.999 && uv.x > wipe_x) {
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0, float screen_x : TEXCOORD1) : SV_TARGET {
+    if (wipe_x < 0.999 && screen_x > wipe_x) {
         discard;
     }
     float4 s = sample_rgba_blurred(uv);

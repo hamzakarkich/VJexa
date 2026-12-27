@@ -234,6 +234,7 @@ import {
   isNativeD3d11VideoLayer,
 } from './lib/imageOutput';
 import { resolvePerformanceProfile, resolvePreviewConfig } from './lib/performance';
+import { WebGLCompositor } from './lib/webglCompositor';
 import { PlaybackEngine } from './engine/PlaybackEngine';
 import { SceneCanvas } from './components/SceneCanvas';
 import { DeckClipCard, MediaLibraryRow } from './components/StudioListItems';
@@ -1647,7 +1648,7 @@ function VJexaStudio() {
       const currentTransition = transitionTypeRef.current;
       const currentLayers = engine.getLayers();
       const activeVideoLayers = currentLayers
-        .filter((l) => l.enabled && l.mediaType === 'video' && Boolean(l.path))
+        .filter((l) => l.enabled && isNativeD3d11VideoLayer(l))
         .sort((a, b) => a.zIndex - b.zIndex);
       const activeNativeImageLayers = currentLayers
         .filter((l) => l.enabled && isNativeD3d11StaticImageLayer(l))
@@ -1710,7 +1711,7 @@ function VJexaStudio() {
         void queue
           .enqueue(async () => {
             if (!d3d11OutputActiveRef.current || epoch !== queue.currentEpoch()) return;
-            await nativeSyncMultiLayers({
+            const poolStatus = await nativeSyncMultiLayers({
               layers: activeNativeLayers.map((l) =>
                 buildNativeMultiLayerState(l, liveAudioFrame, liveAudioPulse, currentTransition)
               ),
@@ -1722,6 +1723,9 @@ function VJexaStudio() {
               output_height: settings.height,
               fit_mode: settings.fitMode === 'cover' ? 'cover' : 'contain',
             });
+            if (!poolStatus && d3d11MultiLayerSigRef.current === sig) {
+              d3d11MultiLayerSigRef.current = '';
+            }
           }, epoch)
           .finally(() => {
             inFlight = false;
@@ -2861,6 +2865,11 @@ function VJexaStudio() {
     const previewCanvas = document.createElement('canvas');
     previewCanvas.width = 480;
     previewCanvas.height = 270;
+    const previewGlCanvas = document.createElement('canvas');
+    previewGlCanvas.width = 480;
+    previewGlCanvas.height = 270;
+    let previewGl: WebGLCompositor | null = null;
+    let glDisabled = false;
 
     const pollStatus = async () => {
       const st = await nativeGetRemoteServerStatus();
@@ -2874,12 +2883,36 @@ function VJexaStudio() {
     const frameTimer = window.setInterval(() => {
       if (disposed || !hasClients || document.visibilityState === 'hidden') return;
       try {
-        engine.renderToCanvas(previewCanvas, {
-          width: 480,
-          height: 270,
-          fitMode: settingsFitModeRef.current,
-        });
-        const dataUrl = previewCanvas.toDataURL('image/jpeg', 0.55);
+        const fitMode = settingsFitModeRef.current;
+        let sourceCanvas: HTMLCanvasElement = previewCanvas;
+        let renderedWithGl = false;
+        if (!glDisabled && engine.shouldUseWebGL(480, 270, fitMode)) {
+          if (!previewGl) {
+            const comp = new WebGLCompositor(previewGlCanvas, {
+              onContextLost: () => {
+                glDisabled = true;
+              },
+            });
+            if (comp.isAvailable()) {
+              previewGl = comp;
+            } else {
+              comp.dispose();
+              glDisabled = true;
+            }
+          }
+          if (previewGl && previewGl.isAvailable()) {
+            renderedWithGl = engine.renderWithWebGL(previewGl, 480, 270, { fitMode });
+            if (renderedWithGl) sourceCanvas = previewGlCanvas;
+          }
+        }
+        if (!renderedWithGl) {
+          engine.renderToCanvas(previewCanvas, {
+            width: 480,
+            height: 270,
+            fitMode,
+          });
+        }
+        const dataUrl = sourceCanvas.toDataURL('image/jpeg', 0.55);
         if (dataUrl.length < 480_000) {
           void nativeBroadcastRemotePreview(dataUrl, 480, 270);
         }
@@ -2892,6 +2925,7 @@ function VJexaStudio() {
       disposed = true;
       window.clearInterval(statusTimer);
       window.clearInterval(frameTimer);
+      previewGl?.dispose();
     };
   }, [engine]);
 

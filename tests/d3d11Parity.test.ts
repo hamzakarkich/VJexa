@@ -300,5 +300,28 @@ describe('Native Windows parity and stability source invariants', () => {
     expect(remoteOut).toContain("useState<'webgl' | 'canvas2d'>('canvas2d')");
     expect(remoteOut).toContain("style={{ display: visibleBackend === 'canvas2d' ? 'block' : 'none' }}");
     expect(remoteOut).toContain("style={{ display: visibleBackend === 'webgl' ? 'block' : 'none' }}");
+
+    const d3d11Renderer = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/d3d11_renderer.rs'), 'utf8');
+    expect(d3d11Renderer).toContain('float  screen_x : TEXCOORD1;');
+    expect(d3d11Renderer).toContain('o.screen_x = final_ndc.x * 0.5 + 0.5;');
+    expect(d3d11Renderer).toContain('screen_x > wipe_x');
+    expect(d3d11).toContain('screen_x > wipe_x');
+    expect(hap).toContain('screen_x > wipe_x');
+
+    const cargoToml = readFileSync(resolve(process.cwd(), 'src-tauri/Cargo.toml'), 'utf8');
+    expect(cargoToml).toMatch(/default\s*=\s*\[[^\]]*"d3d11va-mf"/);
+
+    const appxManifest = readFileSync(resolve(process.cwd(), 'src-tauri/msix/AppxManifest.xml'), 'utf8');
+    expect(appxManifest).toContain('Name="privateNetworkClientServer"');
+    expect(appxManifest).toContain('Name="internetClientServer"');
+
+    const remoteSrv = readFileSync(resolve(process.cwd(), 'src-tauri/src/remote_server.rs'), 'utf8');
+    expect(remoteSrv).toContain('req_path == "/ping"');
+    expect(remoteSrv).toContain('detect_windows_ipconfig_ipv4s');
+
+    const mobileStudio = readFileSync(resolve(process.cwd(), 'src/components/MobileStudio.tsx'), 'utf8');
+    expect(mobileStudio).toContain('runReachabilityHint');
+    expect(mobileStudio).toContain('/ping');
+    expect(appTsx).toContain('engine.renderWithWebGL(previewGl, 480, 270');
   });
 });
