@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { LayerState } from '../src/types';
 import {
+  AV_DRIFT_COOLDOWN_MS,
+  AV_DRIFT_SUSTAINED_MS,
   buildNativeAudioMixSignature,
+  computeWrapAwareDriftMs,
+  createAvDriftState,
   createNativeAudioSyncState,
+  evaluateAvDriftSync,
   isLocalNativeAudioPath,
   isLocalNativeVideoAudioPath,
   planNativeAudioSync,
@@ -264,5 +269,98 @@ describe('native WASAPI audio routing & anti-double-playback guard', () => {
     };
     expect(buildNativeAudioMixSignature(base)).toBe('1|1|800|0|900|0|0');
     expect(buildNativeAudioMixSignature({ ...base, playbackSpeed: 1.5 })).toBe('1|1|800|0|900|0|0|150');
+  });
+
+  it('computes shortest wrap-aware A/V drift across loop boundaries', () => {
+    expect(computeWrapAwareDriftMs(50, 9950, 10000, true)).toBe(100);
+    expect(computeWrapAwareDriftMs(9950, 50, 10000, true)).toBe(-100);
+    // Without loop enabled, report linear difference directly.
+    expect(computeWrapAwareDriftMs(50, 9950, 10000, false)).toBe(-9900);
+  });
+
+  it('enforces dead-band, sustained-drift hysteresis, and cooldown before hard video re-seek', () => {
+    let st = createAvDriftState();
+
+    // Small jitter inside dead-band -> no action.
+    const small = evaluateAvDriftSync(
+      st,
+      { layerId: 'vid-1', audioPosMs: 5040, videoPosMs: 5000, playing: true, durationMs: 10000, loopEnabled: true },
+      1000
+    );
+    expect(small.action).toBe('none');
+    st = small.nextState;
+
+    // Moderate drift (150ms) -> smooth audio clock follow, no hard seek.
+    const moderate = evaluateAvDriftSync(
+      st,
+      { layerId: 'vid-1', audioPosMs: 5150, videoPosMs: 5000, playing: true, durationMs: 10000, loopEnabled: true },
+      1250
+    );
+    expect(moderate.action).toBe('sync_layer_pos');
+    st = moderate.nextState;
+
+    // First large drift sample (450ms) starts sustained timer, does not seek immediately.
+    const firstHigh = evaluateAvDriftSync(
+      st,
+      { layerId: 'vid-1', audioPosMs: 5450, videoPosMs: 5000, playing: true, durationMs: 10000, loopEnabled: true },
+      2000
+    );
+    expect(firstHigh.action).toBe('sync_layer_pos');
+    st = firstHigh.nextState;
+
+    // Still sustained after AV_DRIFT_SUSTAINED_MS -> triggers hard_seek_video.
+    const sustainedHigh = evaluateAvDriftSync(
+      st,
+      { layerId: 'vid-1', audioPosMs: 5450, videoPosMs: 5000, playing: true, durationMs: 10000, loopEnabled: true },
+      2000 + AV_DRIFT_SUSTAINED_MS
+    );
+    expect(sustainedHigh.action).toBe('hard_seek_video');
+    expect(sustainedHigh.targetPosMs).toBe(5450);
+    st = sustainedHigh.nextState;
+
+    // Immediate repeated large drift stays suppressed during cooldown.
+    const coolingStart = evaluateAvDriftSync(
+      st,
+      { layerId: 'vid-1', audioPosMs: 6500, videoPosMs: 6000, playing: true, durationMs: 10000, loopEnabled: true },
+      2000 + AV_DRIFT_SUSTAINED_MS + 100
+    );
+    expect(coolingStart.action).toBe('sync_layer_pos');
+    const coolingWait = evaluateAvDriftSync(
+      coolingStart.nextState,
+      { layerId: 'vid-1', audioPosMs: 6500, videoPosMs: 6000, playing: true, durationMs: 10000, loopEnabled: true },
+      2000 + AV_DRIFT_SUSTAINED_MS + AV_DRIFT_COOLDOWN_MS - 100
+    );
+    expect(coolingWait.action).toBe('sync_layer_pos');
+
+    // After cooldown expires and drift remains sustained -> allows recovery seek again.
+    const afterCooldown = evaluateAvDriftSync(
+      coolingWait.nextState,
+      { layerId: 'vid-1', audioPosMs: 6500, videoPosMs: 6000, playing: true, durationMs: 10000, loopEnabled: true },
+      2000 + AV_DRIFT_SUSTAINED_MS + AV_DRIFT_COOLDOWN_MS + 100
+    );
+    expect(afterCooldown.action).toBe('hard_seek_video');
+  });
+
+  it('ignores drift when paused and scales hard-seek threshold cleanly at 2x speed', () => {
+    const st = createAvDriftState();
+    const paused = evaluateAvDriftSync(
+      st,
+      { layerId: 'vid-1', audioPosMs: 9000, videoPosMs: 1000, playing: false, durationMs: 10000, loopEnabled: true },
+      1000
+    );
+    expect(paused.action).toBe('none');
+
+    // At 2x speed effective hard-seek threshold is 450ms (300 * 1.5).
+    const first = evaluateAvDriftSync(
+      st,
+      { layerId: 'vid-1', audioPosMs: 5350, videoPosMs: 5000, playing: true, durationMs: 10000, loopEnabled: true, speed: 2 },
+      1000
+    );
+    const second = evaluateAvDriftSync(
+      first.nextState,
+      { layerId: 'vid-1', audioPosMs: 5350, videoPosMs: 5000, playing: true, durationMs: 10000, loopEnabled: true, speed: 2 },
+      1000 + AV_DRIFT_SUSTAINED_MS
+    );
+    expect(second.action).toBe('sync_layer_pos');
   });
 });

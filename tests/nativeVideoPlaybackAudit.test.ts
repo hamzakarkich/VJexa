@@ -52,7 +52,7 @@ describe('Native Windows Video Playback Deep Audit Regressions', () => {
     expect(d3d11Backend).toContain('pub fn compute_frame_deadline_wait_ms(');
     expect(d3d11Backend).toContain('p.compute_hw_wait_ms(&binding.source_key, Instant::now())');
     expect(d3d11Backend).not.toContain('min_sleep_ms = min_sleep_ms.min(4);');
-    expect(d3d11Backend).toContain('if topology_changed {\n                                force_mirror_capture = true;');
+    expect(d3d11Backend).toContain('if topology_changed || visual_changed {\n                                force_mirror_capture = true;');
     // Confirm Cargo.toml does not require Win32_System_Threading or Win32_Media
     expect(cargoToml).not.toContain('Win32_System_Threading');
   });

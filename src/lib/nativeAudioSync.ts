@@ -375,3 +375,178 @@ export function planNativeAudioSync(
     suppressedWebviewLayerId: target.id,
   };
 }
+
+/** Ignore tiny sub-80ms A/V jitter to avoid needless audio clicks or video judder. */
+export const AV_DRIFT_DEADBAND_MS = 80;
+/** Only trigger a hard video/audio re-seek when sustained drift reaches >= 300ms. */
+export const AV_DRIFT_HARD_SEEK_MS = 300;
+/** Drift must persist across polling samples for at least 500ms before hard re-syncing. */
+export const AV_DRIFT_SUSTAINED_MS = 500;
+/** Cooldown after any hard re-seek so playback never ping-pongs. */
+export const AV_DRIFT_COOLDOWN_MS = 2000;
+
+export interface AvDriftState {
+  layerId: string | null;
+  highDriftSinceMs: number | null;
+  lastHardSeekAtMs: number;
+}
+
+export interface AvDriftInputs {
+  layerId: string;
+  audioPosMs: number;
+  videoPosMs: number;
+  playing: boolean;
+  durationMs: number;
+  loopEnabled: boolean;
+  speed?: number;
+}
+
+export interface AvDriftDecision {
+  action: 'none' | 'sync_layer_pos' | 'hard_seek_video';
+  /** Shortest wrap-aware delta: `audioPosMs - videoPosMs` (positive = audio ahead of video). */
+  driftMs: number;
+  targetPosMs: number;
+  nextState: AvDriftState;
+}
+
+export function createAvDriftState(): AvDriftState {
+  return {
+    layerId: null,
+    highDriftSinceMs: null,
+    lastHardSeekAtMs: -AV_DRIFT_COOLDOWN_MS,
+  };
+}
+
+/**
+ * Computes shortest signed drift `audioPosMs - videoPosMs`, wrapping cleanly across
+ * loop boundaries so `audio=50ms, video=9950ms` on a `10000ms` loop reports `+100ms`
+ * instead of `-9900ms`.
+ */
+export function computeWrapAwareDriftMs(
+  audioPosMs: number,
+  videoPosMs: number,
+  durationMs: number,
+  loopEnabled: boolean
+): number {
+  const safeAudio = Number.isFinite(audioPosMs) ? Math.max(0, audioPosMs) : 0;
+  const safeVideo = Number.isFinite(videoPosMs) ? Math.max(0, videoPosMs) : 0;
+  let delta = safeAudio - safeVideo;
+  if (loopEnabled && Number.isFinite(durationMs) && durationMs > 0) {
+    const half = durationMs / 2;
+    if (delta > half) {
+      delta -= durationMs;
+    } else if (delta < -half) {
+      delta += durationMs;
+    }
+  }
+  return Math.round(delta);
+}
+
+/**
+ * Evaluates native WASAPI audio (master clock) against the mirrored video layer clock
+ * with dead-band, sustained-drift hysteresis, and cooldown to guarantee smooth lip-sync
+ * without ping-ponging or audio clicks.
+ */
+export function evaluateAvDriftSync(
+  prev: AvDriftState,
+  input: AvDriftInputs,
+  nowMs: number
+): AvDriftDecision {
+  const baseState: AvDriftState =
+    prev.layerId === input.layerId
+      ? prev
+      : {
+          layerId: input.layerId,
+          highDriftSinceMs: null,
+          lastHardSeekAtMs: -AV_DRIFT_COOLDOWN_MS,
+        };
+
+  const targetPosMs = Number.isFinite(input.audioPosMs)
+    ? Math.max(0, Math.round(input.audioPosMs))
+    : 0;
+
+  if (!input.playing) {
+    return {
+      action: 'none',
+      driftMs: 0,
+      targetPosMs,
+      nextState: {
+        ...baseState,
+        highDriftSinceMs: null,
+      },
+    };
+  }
+
+  const driftMs = computeWrapAwareDriftMs(
+    input.audioPosMs,
+    input.videoPosMs,
+    input.durationMs,
+    input.loopEnabled
+  );
+  const absDrift = Math.abs(driftMs);
+
+  // Within dead-band: keep layer position aligned smoothly without seeking.
+  if (absDrift < AV_DRIFT_DEADBAND_MS) {
+    return {
+      action: 'none',
+      driftMs,
+      targetPosMs,
+      nextState: {
+        ...baseState,
+        highDriftSinceMs: null,
+      },
+    };
+  }
+
+  // Moderate drift (>= 80ms and < 300ms): adopt authoritative audio clock smoothly (no seek).
+  if (absDrift < AV_DRIFT_HARD_SEEK_MS) {
+    return {
+      action: 'sync_layer_pos',
+      driftMs,
+      targetPosMs,
+      nextState: {
+        ...baseState,
+        highDriftSinceMs: null,
+      },
+    };
+  }
+
+  // Large drift (>= 300ms): require sustained duration AND respect cooldown before hard seek.
+  const highSince = baseState.highDriftSinceMs ?? nowMs;
+  const sustainedMs = nowMs - highSince;
+  const sinceLastSeekMs = nowMs - baseState.lastHardSeekAtMs;
+  const safeSpeed =
+    typeof input.speed === 'number' && Number.isFinite(input.speed)
+      ? Math.max(0.25, Math.min(4, input.speed))
+      : 1;
+  // Scale effective threshold slightly for high speeds where poll intervals cover more media time.
+  const effectiveHardSeekMs = Math.round(AV_DRIFT_HARD_SEEK_MS * Math.max(1, safeSpeed * 0.75));
+
+  if (
+    absDrift >= effectiveHardSeekMs &&
+    sustainedMs >= AV_DRIFT_SUSTAINED_MS &&
+    sinceLastSeekMs >= AV_DRIFT_COOLDOWN_MS
+  ) {
+    return {
+      action: 'hard_seek_video',
+      driftMs,
+      targetPosMs,
+      nextState: {
+        layerId: input.layerId,
+        highDriftSinceMs: null,
+        lastHardSeekAtMs: nowMs,
+      },
+    };
+  }
+
+  return {
+    action: 'sync_layer_pos',
+    driftMs,
+    targetPosMs,
+    nextState: {
+      ...baseState,
+      highDriftSinceMs: highSince,
+    },
+  };
+}
+

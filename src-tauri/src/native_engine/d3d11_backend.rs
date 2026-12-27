@@ -74,6 +74,30 @@ pub fn should_auto_reseek_loop_eof(is_looping: bool, last_eof: bool) -> bool {
     is_looping && last_eof
 }
 
+/// Returns `true` when any visual, transform, blend, or fit field on `LayerRenderParams`
+/// differs enough to require an immediate Preview Mirror refresh (even on paused videos or images).
+pub fn layer_params_visually_differ(a: &LayerRenderParams, b: &LayerRenderParams) -> bool {
+    const EPS: f32 = 1e-4;
+    a.invert != b.invert
+        || a.mirror_x != b.mirror_x
+        || a.cover != b.cover
+        || a.blend_mode != b.blend_mode
+        || (a.opacity - b.opacity).abs() > EPS
+        || (a.brightness - b.brightness).abs() > EPS
+        || (a.contrast - b.contrast).abs() > EPS
+        || (a.saturation - b.saturation).abs() > EPS
+        || (a.offset_x - b.offset_x).abs() > EPS
+        || (a.offset_y - b.offset_y).abs() > EPS
+        || (a.scale_x - b.scale_x).abs() > EPS
+        || (a.scale_y - b.scale_y).abs() > EPS
+        || (a.rotation_rad - b.rotation_rad).abs() > EPS
+        || (a.hue_shift_rad - b.hue_shift_rad).abs() > EPS
+        || (a.vignette - b.vignette).abs() > EPS
+        || (a.rgb_split - b.rgb_split).abs() > EPS
+        || (a.blur_px - b.blur_px).abs() > EPS
+        || (a.wipe_x - b.wipe_x).abs() > EPS
+}
+
 /// Configuration for the opt-in Single-Decode Native Preview Mirror (`D3D11 -> Preview Monitor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -5332,6 +5356,12 @@ mod win_impl {
                                         || a.hw_mf_requested != b.hw_mf_requested
                                         || a.frame_queue.is_some() != b.frame_queue.is_some()
                                 });
+                            let visual_changed = !topology_changed
+                                && layer_bindings.iter().zip(bindings.iter()).any(|(a, b)| {
+                                    a.z_index != b.z_index
+                                        || a.loop_enabled != b.loop_enabled
+                                        || layer_params_visually_differ(&a.params, &b.params)
+                                });
                             use_multi_layer = !bindings.is_empty();
                             if use_multi_layer {
                                 // Drop any stale legacy single-layer FFmpeg queue when entering
@@ -5340,7 +5370,7 @@ mod win_impl {
                             }
                             layer_bindings = bindings;
                             dirty = true;
-                            if topology_changed {
+                            if topology_changed || visual_changed {
                                 force_mirror_capture = true;
                             }
                         }
@@ -5566,6 +5596,7 @@ mod win_impl {
                                             compute_mode = new_mode;
                                             notified_hw_fallback_keys.clear();
                                             layer_clocks.clear();
+                                            layer_seek_seqs.clear();
                                             if let Some(h) = hwnd {
                                                 match new_p.attach_hwnd(h, prev_w, prev_h) {
                                                     Ok(()) => {
@@ -5604,6 +5635,7 @@ mod win_impl {
                                                         }
                                                         if active {
                                                             dirty = true;
+                                                            force_mirror_capture = true;
                                                         }
                                                     }
                                                     Err(err) => {
@@ -7085,5 +7117,31 @@ mod tests {
         assert!(!should_auto_reseek_loop_eof(false, true));
         assert!(!should_auto_reseek_loop_eof(true, false));
         assert!(should_auto_reseek_loop_eof(true, true));
+    }
+
+    #[test]
+    fn layer_params_visually_differ_detects_fx_fit_and_transform_changes() {
+        let base = LayerRenderParams::default();
+        assert!(!layer_params_visually_differ(&base, &base));
+
+        let mut same = base;
+        same.opacity = 1.0 - 1e-5;
+        assert!(!layer_params_visually_differ(&base, &same));
+
+        let mut diff_fit = base;
+        diff_fit.cover = true;
+        assert!(layer_params_visually_differ(&base, &diff_fit));
+
+        let mut diff_fx = base;
+        diff_fx.hue_shift_rad = 0.5;
+        assert!(layer_params_visually_differ(&base, &diff_fx));
+
+        let mut diff_blend = base;
+        diff_blend.blend_mode = 2;
+        assert!(layer_params_visually_differ(&base, &diff_blend));
+
+        let mut diff_opacity = base;
+        diff_opacity.opacity = 0.8;
+        assert!(layer_params_visually_differ(&base, &diff_opacity));
     }
 }

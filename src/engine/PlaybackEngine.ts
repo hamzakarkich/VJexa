@@ -2222,6 +2222,33 @@ export class PlaybackEngine {
     return this.layerSeekSeq.get(layerId) ?? 0;
   }
 
+  /**
+   * Aligns a layer's reported playback position (and optional duration) to the
+   * authoritative native WASAPI audio clock without triggering a user seek sequence.
+   * Updates `mirrorClockLastTickMs` so the mirrored clock advances smoothly from the anchor.
+   */
+  public syncAuthoritativeAudioPosition(
+    layerId: string,
+    audioPosMs: number,
+    durationMs?: number
+  ): void {
+    const layer = this.layers.find((l) => l.id === layerId);
+    if (!layer || !Number.isFinite(audioPosMs)) return;
+    if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0) {
+      layer.durationMs = Math.max(layer.durationMs, durationMs);
+    }
+    const maxPos = layer.durationMs > 0 ? layer.durationMs : Number.MAX_SAFE_INTEGER;
+    const clampedPos = Math.max(0, Math.min(maxPos, audioPosMs));
+    const prevPos = layer.positionMs;
+    layer.positionMs = clampedPos;
+    if (this.mirrorClockLastTickMs.has(layerId)) {
+      this.mirrorClockLastTickMs.set(layerId, performance.now());
+    }
+    if (Math.abs(clampedPos - prevPos) >= 40) {
+      this.emit();
+    }
+  }
+
   public pauseAll(shouldEmit = true): string[] {
     const pausedIds: string[] = [];
     for (const layer of this.layers) {

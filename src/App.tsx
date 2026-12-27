@@ -231,9 +231,12 @@ import {
 } from './lib/d3d11Sync';
 import {
   buildNativeAudioMixSignature,
+  createAvDriftState,
   createNativeAudioSyncState,
+  evaluateAvDriftSync,
   planNativeAudioSync,
   shouldSuspendMirroredVideoLayer,
+  type AvDriftState,
   type NativeAudioSyncState,
 } from './lib/nativeAudioSync';
 import {
@@ -529,6 +532,8 @@ function VJexaStudio() {
   const transitionTypeRef = useRef(transitionType);
   transitionTypeRef.current = transitionType;
   const nativeAudioSyncRef = useRef<NativeAudioSyncState>(createNativeAudioSyncState());
+  const avDriftStateRef = useRef<AvDriftState>(createAvDriftState());
+  const nativeAudioLastPosMsRef = useRef<number>(0);
   const nativeAudioBusyRef = useRef(false);
   const nativeAudioPendingRef = useRef(false);
   const [nativeAudioTick, setNativeAudioTick] = useState(0);
@@ -1659,11 +1664,14 @@ function VJexaStudio() {
     void queue.enqueue(() => nativeRendererSetFlash(flashActive), epoch);
   }, [d3d11OutputActive, flashActive]);
 
-  // Sync 4-corner output mapping to the native D3D11 presenter independently of decoder pool sync.
+  // Sync 4-corner output mapping to the native D3D11 presenter through the serialized IPC queue
+  // so mapping updates cannot race ahead of OpenOutput or live ComputeMode switches.
   useEffect(() => {
     if (!d3d11OutputActive) return;
+    const queue = d3d11IpcQueueRef.current;
+    const epoch = queue.currentEpoch();
     const mapping = normalizeOutputMapping(settings.outputMapping);
-    void nativeRendererSetOutputMapping(mapping);
+    void queue.enqueue(() => nativeRendererSetOutputMapping(mapping), epoch);
   }, [d3d11OutputActive, settings.outputMapping]);
 
   const hasActiveNativeVisualizer = hasVisibleAudioLayer(layers);
@@ -2043,36 +2051,66 @@ function VJexaStudio() {
     if (plan.kind === 'open' && plan.open && plan.targetLayerId && plan.targetPath) {
       const { targetLayerId, targetPath, open } = plan;
       const layerSeekSeq = engine.getLayerSeekSeq(targetLayerId);
+      const targetLayer = layersRef.current.find((l) => l.id === targetLayerId);
+      const alignWithD3d11Video = Boolean(
+        d3d11OutputActiveRef.current && targetLayer?.mediaType === 'video' && open.autoplay
+      );
       nativeAudioBusyRef.current = true;
-      void nativeAudioOpen(open.path, open.autoplay, open.loopEnabled, open.startMs)
-        .then(async (status) => {
-          if (status && status.available && !status.lastError) {
-            await nativeAudioControl({
-              playing: open.mix.playing,
-              loopEnabled: open.mix.loopEnabled,
-              layerVolume: open.mix.layerVolume,
-              layerMute: open.mix.layerMute,
-              masterVolume: open.mix.masterVolume,
-              masterMute: open.mix.masterMute,
-              blackout: open.mix.blackout,
-              playbackSpeed: open.mix.playbackSpeed,
-            });
-            syncState.activeLayerId = targetLayerId;
-            syncState.activePath = targetPath;
-            syncState.lastSeekSeq = layerSeekSeq;
-            syncState.lastPlaying = open.mix.playing;
-            syncState.lastLoop = open.mix.loopEnabled;
-            syncState.lastMixSig = buildNativeAudioMixSignature(open.mix);
-            syncState.failedPathKey = null;
-            engine.setNativeAudioSuppressedLayer(targetLayerId);
-          } else {
-            syncState.activeLayerId = null;
-            syncState.activePath = null;
-            syncState.failedPathKey = `${targetLayerId}::${targetPath}`;
-            engine.setNativeAudioSuppressedLayer(null);
-            engine.setExternalVisualizerFrame(targetLayerId, null);
+      void (async () => {
+        const baselineStatus = alignWithD3d11Video ? await nativeGetRendererStatus() : null;
+        const baselineFrames = baselineStatus?.presentedFrames ?? 0;
+        const status = await nativeAudioOpen(
+          open.path,
+          alignWithD3d11Video ? false : open.autoplay,
+          open.loopEnabled,
+          open.startMs
+        );
+        if (status && status.available && !status.lastError) {
+          if (alignWithD3d11Video) {
+            // Briefly wait (bounded <= 440ms) for D3D11 video frame 0 so audio does not
+            // get a 100-600ms head-start while d3d11va-mf / FFmpeg initializes.
+            const deadline = performance.now() + 440;
+            while (d3d11OutputActiveRef.current && performance.now() < deadline) {
+              const r = await nativeGetRendererStatus();
+              if (
+                r &&
+                (r.presentedFrames > baselineFrames ||
+                  (r.hwActiveSources ?? 0) > 0 ||
+                  Boolean(r.activeVideoBackend))
+              ) {
+                break;
+              }
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 40));
+            }
           }
-        })
+          await nativeAudioControl({
+            playing: open.mix.playing,
+            loopEnabled: open.mix.loopEnabled,
+            layerVolume: open.mix.layerVolume,
+            layerMute: open.mix.layerMute,
+            masterVolume: open.mix.masterVolume,
+            masterMute: open.mix.masterMute,
+            blackout: open.mix.blackout,
+            playbackSpeed: open.mix.playbackSpeed,
+          });
+          syncState.activeLayerId = targetLayerId;
+          syncState.activePath = targetPath;
+          syncState.lastSeekSeq = layerSeekSeq;
+          syncState.lastPlaying = open.mix.playing;
+          syncState.lastLoop = open.mix.loopEnabled;
+          syncState.lastMixSig = buildNativeAudioMixSignature(open.mix);
+          syncState.failedPathKey = null;
+          avDriftStateRef.current = createAvDriftState();
+          nativeAudioLastPosMsRef.current = open.startMs;
+          engine.setNativeAudioSuppressedLayer(targetLayerId);
+        } else {
+          syncState.activeLayerId = null;
+          syncState.activePath = null;
+          syncState.failedPathKey = `${targetLayerId}::${targetPath}`;
+          engine.setNativeAudioSuppressedLayer(null);
+          engine.setExternalVisualizerFrame(targetLayerId, null);
+        }
+      })()
         .catch(() => {
           syncState.activeLayerId = null;
           syncState.activePath = null;
@@ -2163,9 +2201,40 @@ function VJexaStudio() {
             syncState.activeLayerId = null;
             syncState.activePath = null;
             syncState.failedPathKey = `${activeId}::${activePath}`;
+            avDriftStateRef.current = createAvDriftState();
             engine.setNativeAudioSuppressedLayer(null);
             engine.setExternalVisualizerFrame(activeId, null);
             setNativeAudioTick((t) => t + 1);
+            return;
+          }
+          if (status && status.available && status.playing) {
+            nativeAudioLastPosMsRef.current = status.positionMs;
+            const activeLayer = layersRef.current.find((l) => l.id === activeId);
+            if (activeLayer && activeLayer.playing) {
+              const decision = evaluateAvDriftSync(
+                avDriftStateRef.current,
+                {
+                  layerId: activeId,
+                  audioPosMs: status.positionMs,
+                  videoPosMs: activeLayer.positionMs,
+                  playing: true,
+                  durationMs: status.durationMs || activeLayer.durationMs,
+                  loopEnabled: status.loopEnabled,
+                  speed: activeLayer.speed,
+                },
+                performance.now()
+              );
+              avDriftStateRef.current = decision.nextState;
+              if (decision.action === 'hard_seek_video' && d3d11OutputActiveRef.current) {
+                engine.seek(activeId, decision.targetPosMs);
+              } else {
+                engine.syncAuthoritativeAudioPosition(
+                  activeId,
+                  status.positionMs,
+                  status.durationMs
+                );
+              }
+            }
           }
         })
         .finally(() => {
@@ -4318,11 +4387,43 @@ function VJexaStudio() {
         const nextMode = normalizeComputeMode(next.computeMode);
         if (nextMode !== normalizeComputeMode(prevSettings.computeMode)) {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
-          void nativeSetComputeMode(nextMode).then((ok) => {
-            if (!ok) {
-              showStatus(`Failed to apply decoder compute mode (${nextMode})`, 4500);
-            }
-          });
+          d3d11MultiLayerSigRef.current = '';
+          d3d11TextSigRef.current = '';
+          d3d11VisualizerHadLayersRef.current = false;
+          d3d11VisualizerLastSentAtRef.current = 0;
+          const queue = d3d11IpcQueueRef.current;
+          const epoch = queue.currentEpoch();
+          const mapping = normalizeOutputMapping(next.outputMapping);
+          let ok = false;
+          void queue
+            .enqueue(async () => {
+              ok = await nativeSetComputeMode(nextMode);
+            }, epoch)
+            .then(() => {
+              if (!ok) {
+                showStatus(`Failed to apply decoder compute mode (${nextMode})`, 4500);
+                return;
+              }
+              if (d3d11OutputActiveRef.current && epoch === queue.currentEpoch()) {
+                d3d11MultiLayerSigRef.current = '';
+                d3d11TextSigRef.current = '';
+                void queue.enqueue(() => nativeRendererSetOutputMapping(mapping), epoch);
+                const activeVid = layersRef.current.find(
+                  (l) => l.enabled && isNativeD3d11VideoLayer(l) && l.playing
+                );
+                if (activeVid) {
+                  const anchorMs =
+                    nativeAudioSyncRef.current.activeLayerId === activeVid.id &&
+                    nativeAudioLastPosMsRef.current >= 200
+                      ? nativeAudioLastPosMsRef.current
+                      : Math.max(0, Math.round(activeVid.positionMs));
+                  if (anchorMs >= 200) {
+                    engine.seek(activeVid.id, anchorMs);
+                  }
+                }
+                setNativeAudioTick((t) => t + 1);
+              }
+            });
         }
 
         const extChanged =

@@ -1329,6 +1329,7 @@ export interface NativeAudioStatusPayload {
   loopEnabled: boolean;
   positionMs: number;
   durationMs: number;
+  bufferedMs?: number;
   sampleRateHz: number;
   volume: number;
   mute: boolean;

@@ -291,4 +291,23 @@ describe('Settings wiring invariants (React & Rust)', () => {
     const engine = readProjectFile('src/engine/PlaybackEngine.ts');
     expect(engine).toContain("private performanceMode: PerformanceMode = 'high';");
   });
+
+  it('enforces native A/V lip-sync, queued outputMapping, visual mirror refresh, and live computeMode reset', () => {
+    const audioRs = readProjectFile('src-tauri/src/native_engine/native_audio_backend.rs');
+    expect(audioRs).toContain('pub const AUDIO_PREFILL_TARGET_MS: u64 = 180;');
+    expect(audioRs).toContain('pub fn compute_played_position_ms(');
+    expect(audioRs).toContain('pub buffered_ms: u64,');
+    expect(audioRs).toContain('ring.available_read_frames() >= prefill_target_frames');
+
+    const backendRs = readProjectFile('src-tauri/src/native_engine/d3d11_backend.rs');
+    expect(backendRs).toContain('pub fn layer_params_visually_differ(');
+    expect(backendRs).toContain('if topology_changed || visual_changed {');
+    expect(backendRs).toContain('layer_seek_seqs.clear();');
+
+    const app = readProjectFile('src/App.tsx');
+    expect(app).toContain('void queue.enqueue(() => nativeRendererSetOutputMapping(mapping), epoch);');
+    expect(app).toContain('evaluateAvDriftSync(');
+    expect(app).toContain('engine.syncAuthoritativeAudioPosition(');
+    expect(app).toContain('ok = await nativeSetComputeMode(nextMode);');
+  });
 });

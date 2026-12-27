@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex};
 /// Default ring buffer capacity (~1.5s stereo @ 48 kHz = 65,536 frames, power of two).
 pub const AUDIO_RING_CAPACITY_FRAMES: usize = 65_536;
 
+/// Target low-latency prefill depth (~180ms) so audio starts, loops, pauses, and seeks
+/// stay tightly coupled to native D3D11 video without buffer bloat or underruns.
+pub const AUDIO_PREFILL_TARGET_MS: u64 = 180;
+
 /// Lock-free stream error codes written from the real-time WASAPI callback thread
 /// (zero allocations, zero mutex locks).
 pub const STREAM_ERR_NONE: u8 = 0;
@@ -40,6 +44,8 @@ pub struct NativeAudioStatus {
     pub loop_enabled: bool,
     pub position_ms: u64,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub buffered_ms: u64,
     pub sample_rate_hz: u32,
     pub volume: f32,
     pub mute: bool,
@@ -62,6 +68,7 @@ impl Default for NativeAudioStatus {
             loop_enabled: false,
             position_ms: 0,
             duration_ms: 0,
+            buffered_ms: 0,
             sample_rate_hz: 48_000,
             volume: 100.0,
             mute: false,
@@ -114,6 +121,63 @@ pub fn effective_resampled_src_rate(src_rate_hz: u32, speed: f32) -> u32 {
     let base = src_rate_hz.max(8_000) as f64;
     let s = clamp_audio_speed(speed) as f64;
     (base * s).round().clamp(8_000.0, 384_000.0) as u32
+}
+
+/// Computes the low-latency decode prefill threshold (frames) bounded safely within the ring.
+#[inline]
+pub fn compute_prefill_target_frames(out_rate_hz: u32, ring_capacity_frames: usize) -> usize {
+    let max_cap = ring_capacity_frames.saturating_sub(2_048).max(1);
+    let min_cap = 4_096usize.min(max_cap);
+    let target = ((out_rate_hz.max(8_000) as u64).saturating_mul(AUDIO_PREFILL_TARGET_MS) / 1000)
+        as usize;
+    target.clamp(min_cap, max_cap)
+}
+
+/// Converts queued output ring frames into media milliseconds accounting for playback speed.
+#[inline]
+pub fn compute_buffered_ms(queued_frames: usize, out_rate_hz: u32, speed: f32) -> u64 {
+    if queued_frames == 0 {
+        return 0;
+    }
+    let safe_rate = out_rate_hz.max(8_000) as f64;
+    let eff_speed = clamp_audio_speed(speed) as f64;
+    let queued_ms = ((queued_frames as f64) / safe_rate) * 1000.0 * eff_speed;
+    if queued_ms.is_finite() && queued_ms > 0.0 {
+        queued_ms.round() as u64
+    } else {
+        0
+    }
+}
+
+/// Computes the truthful played-out audio timestamp by subtracting unplayed samples sitting
+/// in the output ring buffer from the decoder write cursor, wrapping cleanly on loop EOF.
+#[inline]
+pub fn compute_played_position_ms(
+    decoded_pos_ms: u64,
+    duration_ms: u64,
+    loop_enabled: bool,
+    queued_frames: usize,
+    out_rate_hz: u32,
+    speed: f32,
+) -> u64 {
+    let queued_ms = compute_buffered_ms(queued_frames, out_rate_hz, speed);
+    let played = if decoded_pos_ms >= queued_ms {
+        decoded_pos_ms - queued_ms
+    } else if loop_enabled && duration_ms > 0 {
+        let rem = (queued_ms - decoded_pos_ms) % duration_ms;
+        if rem == 0 {
+            0
+        } else {
+            duration_ms - rem
+        }
+    } else {
+        0
+    };
+    if duration_ms > 0 {
+        played.min(duration_ms)
+    } else {
+        played
+    }
 }
 
 /// Lock-free atomic audio mix state read inside the real-time WASAPI callback
@@ -568,6 +632,22 @@ impl NativeAudioController {
             .or_else(|| self.shared.stream_error_message())
             .or_else(|| self.last_error.clone());
 
+        let decoded_pos_ms = self.shared.position_ms.load(Ordering::Acquire);
+        let duration_ms = self.shared.duration_ms.load(Ordering::Acquire);
+        let loop_enabled = self.shared.loop_enabled.load(Ordering::Acquire);
+        let sample_rate_hz = self.shared.sample_rate_hz.load(Ordering::Relaxed);
+        let queued_frames = self.ring.available_read_frames();
+        let speed = self.shared.playback_speed();
+        let played_pos_ms = compute_played_position_ms(
+            decoded_pos_ms,
+            duration_ms,
+            loop_enabled,
+            queued_frames,
+            sample_rate_hz,
+            speed,
+        );
+        let buffered_ms = compute_buffered_ms(queued_frames, sample_rate_hz, speed);
+
         NativeAudioStatus {
             compiled_with_native_audio: cfg!(feature = "native-audio"),
             available,
@@ -578,10 +658,11 @@ impl NativeAudioController {
             },
             active_path: self.active_path.clone(),
             playing: self.shared.playing.load(Ordering::Acquire),
-            loop_enabled: self.shared.loop_enabled.load(Ordering::Acquire),
-            position_ms: self.shared.position_ms.load(Ordering::Acquire),
-            duration_ms: self.shared.duration_ms.load(Ordering::Acquire),
-            sample_rate_hz: self.shared.sample_rate_hz.load(Ordering::Relaxed),
+            loop_enabled,
+            position_ms: played_pos_ms,
+            duration_ms,
+            buffered_ms,
+            sample_rate_hz,
             volume: f32::from_bits(self.shared.layer_volume_bits.load(Ordering::Relaxed)),
             mute: self.shared.layer_mute.load(Ordering::Relaxed),
             blackout: self.shared.blackout.load(Ordering::Relaxed),
@@ -956,7 +1037,12 @@ mod imp {
                 continue;
             }
 
-            if ring.available_write_frames() < 2048 {
+            let current_out_rate = shared.sample_rate_hz.load(Ordering::Relaxed).max(8_000);
+            let prefill_target_frames =
+                compute_prefill_target_frames(current_out_rate, ring.capacity_frames());
+            if ring.available_write_frames() < 2048
+                || ring.available_read_frames() >= prefill_target_frames
+            {
                 thread::sleep(Duration::from_millis(4));
                 continue;
             }
@@ -1297,5 +1383,69 @@ mod tests {
         assert_eq!(effective_resampled_src_rate(48_000, 1.0), 48_000);
         assert_eq!(effective_resampled_src_rate(48_000, 1.5), 72_000);
         assert_eq!(effective_resampled_src_rate(48_000, 0.5), 24_000);
+    }
+
+    #[test]
+    fn played_position_subtracts_ring_buffer_latency_and_wraps_on_loop() {
+        // 9,600 frames @ 48 kHz = 200ms buffered at 1.0x.
+        assert_eq!(compute_buffered_ms(9_600, 48_000, 1.0), 200);
+        assert_eq!(
+            compute_played_position_ms(5_200, 10_000, false, 9_600, 48_000, 1.0),
+            5_000
+        );
+        // At 2.0x speed, 9,600 output frames correspond to 400ms of media time.
+        assert_eq!(compute_buffered_ms(9_600, 48_000, 2.0), 400);
+        assert_eq!(
+            compute_played_position_ms(5_200, 10_000, false, 9_600, 48_000, 2.0),
+            4_800
+        );
+        // At 0.5x speed, 9,600 output frames correspond to 100ms of media time.
+        assert_eq!(compute_buffered_ms(9_600, 48_000, 0.5), 100);
+        assert_eq!(
+            compute_played_position_ms(5_200, 10_000, false, 9_600, 48_000, 0.5),
+            5_100
+        );
+        // Loop wrap: decoder reset to 50ms while 200ms tail is still queued => 9,850ms.
+        assert_eq!(
+            compute_played_position_ms(50, 10_000, true, 9_600, 48_000, 1.0),
+            9_850
+        );
+        // Non-looping near start clamps cleanly to 0ms.
+        assert_eq!(
+            compute_played_position_ms(50, 10_000, false, 9_600, 48_000, 1.0),
+            0
+        );
+    }
+
+    #[test]
+    fn prefill_target_frames_keeps_low_latency_bounds() {
+        assert_eq!(
+            compute_prefill_target_frames(48_000, AUDIO_RING_CAPACITY_FRAMES),
+            8_640
+        );
+        assert_eq!(
+            compute_prefill_target_frames(44_100, AUDIO_RING_CAPACITY_FRAMES),
+            7_938
+        );
+        // Tiny test rings clamp safely inside capacity.
+        assert_eq!(compute_prefill_target_frames(48_000, 4_096), 2_048);
+    }
+
+    #[test]
+    fn controller_status_reports_buffered_ms_and_played_position() {
+        let ctrl = NativeAudioController::new();
+        ctrl.shared.duration_ms.store(10_000, Ordering::Release);
+        ctrl.shared.position_ms.store(2_500, Ordering::Release);
+        // Queue 4,800 stereo frames @ 48 kHz = 100ms.
+        let frames = vec![0.0_f32; 4_800 * 2];
+        assert_eq!(ctrl.ring.push_interleaved(&frames), 4_800);
+        let st = ctrl.status();
+        assert_eq!(st.buffered_ms, 100);
+        assert_eq!(st.position_ms, 2_400);
+        // Seek clears ring buffer so position immediately reflects seek target.
+        ctrl.seek(6_000);
+        let after_seek = ctrl.status();
+        assert_eq!(after_seek.buffered_ms, 0);
+        assert_eq!(after_seek.position_ms, 6_000);
     }
 }
