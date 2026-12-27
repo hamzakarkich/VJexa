@@ -23,7 +23,7 @@ on:
         description: "Also submit the MSIX package to Microsoft Store"
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -1107,7 +1107,7 @@ jobs:
 
       - name: Submit MSIX to Microsoft Store
         if: |
-          (startsWith(github.ref, 'refs/tags/v') || inputs.publish_to_store == true) &&
+          (github.event_name != 'workflow_dispatch' || inputs.publish_to_store != false) &&
           steps.creds.outputs.ready == 'true'
         shell: pwsh
         env:

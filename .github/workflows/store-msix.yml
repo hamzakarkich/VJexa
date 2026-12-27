@@ -4,13 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       publish_to_store:
-        description: "Publish MSIX update to Microsoft Store (use only after first manual submission is live)"
+        description: "Publish MSIX update to Microsoft Store (manual fallback; build.yml auto-publishes on push to main/tags)"
         required: false
         type: boolean
         default: false
-  push:
-    tags:
-      - "v*.*.*"
 
 permissions:
   contents: read
@@ -55,15 +52,24 @@ jobs:
       - name: Resolve & validate 4-part MSIX version
         id: ver
         shell: pwsh
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           $ErrorActionPreference = "Stop"
           $raw = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version.Trim()
           if ($raw -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
             throw "MSIX packaging requires a strict X.Y.Z version in src-tauri/tauri.conf.json, got '$raw'."
           }
-          $msixVersion = "$raw.0"
-          Write-Host "Packaging VJexa MSIX version: $msixVersion"
-          "app_version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $major = [int]$Matches[1]
+          $minor = [int]$Matches[2]
+          $runNumber = [int]$env:RUN_NUMBER
+          if ($runNumber -gt 65535) {
+            throw "MSIX build segment exceeded 65535 ($runNumber)."
+          }
+          $appVersion = "$major.$minor.$runNumber"
+          $msixVersion = "$appVersion.0"
+          Write-Host "Packaging VJexa MSIX version: $msixVersion (base $raw, run #$runNumber)"
+          "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "msix_version=$msixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Download, verify & stage bundled LGPL FFmpeg (Windows x64)
@@ -303,7 +309,7 @@ jobs:
 
       - name: Publish MSIX update to Microsoft Store
         if: |
-          (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_to_store == true) &&
+          inputs.publish_to_store == true &&
           steps.creds.outputs.ready == 'true'
         shell: pwsh
         env:
