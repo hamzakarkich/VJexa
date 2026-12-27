@@ -3,6 +3,7 @@
 //! Designed for both integrated GPUs (tight memory budgets) and dedicated GPUs
 //! (deeper lookahead without unbounded heap growth).
 
+use super::d3d11_renderer::YuvColorSpace;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -78,6 +79,7 @@ pub struct DecodedFrame {
     pub seek_epoch: u64,
     pub hardware_surface: bool,
     pub byte_len: usize,
+    pub color_space: YuvColorSpace,
     pub data: Option<Vec<u8>>,
 }
 
@@ -132,8 +134,14 @@ impl DecodedFrame {
             seek_epoch,
             hardware_surface: false,
             byte_len,
+            color_space: YuvColorSpace::Bt709Limited,
             data: Some(data),
         }
+    }
+
+    pub fn with_color_space(mut self, color_space: YuvColorSpace) -> Self {
+        self.color_space = color_space;
+        self
     }
 
     pub fn gpu_surface_ref(
@@ -155,6 +163,7 @@ impl DecodedFrame {
             seek_epoch,
             hardware_surface: true,
             byte_len: 0,
+            color_space: YuvColorSpace::Bt709Limited,
             data: None,
         }
     }

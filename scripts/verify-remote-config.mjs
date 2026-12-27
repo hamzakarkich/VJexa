@@ -29,6 +29,16 @@ if (!policy || typeof policy !== 'object') {
   if (policy.recommendedVersion !== null && !SEMVER_RE.test(String(policy.recommendedVersion))) {
     errors.push('updatePolicy.recommendedVersion must be null or valid semver');
   }
+  const expectedRecommended = (process.env.EXPECTED_RECOMMENDED_VERSION || '').trim();
+  if (expectedRecommended) {
+    if (!SEMVER_RE.test(expectedRecommended)) {
+      errors.push(`EXPECTED_RECOMMENDED_VERSION env var is not valid semver: ${expectedRecommended}`);
+    } else if (policy.recommendedVersion !== expectedRecommended) {
+      errors.push(
+        `updatePolicy.recommendedVersion (${String(policy.recommendedVersion)}) does not match expected version (${expectedRecommended})`
+      );
+    }
+  }
   if (policy.minimumSafeVersion !== null && !SEMVER_RE.test(String(policy.minimumSafeVersion))) {
     errors.push('updatePolicy.minimumSafeVersion must be null or valid semver');
   }

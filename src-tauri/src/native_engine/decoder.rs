@@ -1173,6 +1173,12 @@ impl DecoderWorker {
                     active.next_pts_us += active.frame_duration_us;
                     active.frames_from_child = active.frames_from_child.saturating_add(1);
 
+                    let frame_cs = super::d3d11_renderer::color_space_from_metadata(
+                        active.stream.color_space.as_deref(),
+                        active.stream.color_range.as_deref(),
+                        active.stream.width,
+                        active.stream.height,
+                    );
                     let frame = DecodedFrame::cpu_frame_us(
                         pts_us,
                         dur_us,
@@ -1181,7 +1187,8 @@ impl DecoderWorker {
                         active.format,
                         clock.seek_epoch(),
                         buf,
-                    );
+                    )
+                    .with_color_space(frame_cs);
 
                     fps_window_frames = fps_window_frames.saturating_add(1);
                     let window_elapsed = fps_window_start.elapsed().as_secs_f64();

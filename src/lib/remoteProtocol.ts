@@ -219,7 +219,15 @@ export function buildRemoteWsUrl(host: string, port: number, pin: string): strin
     .trim();
   const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : REMOTE_DEFAULT_PORT;
   const cleanPin = pin.replace(/[^0-9]/g, '').slice(0, 8);
-  const hostWithPort = cleanHost.includes(':') ? cleanHost : `${cleanHost}:${safePort}`;
+  let isBracketedIpv6 = cleanHost.startsWith('[') && cleanHost.endsWith(']');
+  const colonCount = (cleanHost.match(/:/g) ?? []).length;
+  const hostWithPort = isBracketedIpv6
+    ? `${cleanHost}:${safePort}`
+    : colonCount > 1
+      ? `[${cleanHost}]:${safePort}`
+      : cleanHost.includes(':')
+        ? cleanHost
+        : `${cleanHost}:${safePort}`;
   return `ws://${hostWithPort}/ws?token=${encodeURIComponent(cleanPin)}`;
 }
 
@@ -256,3 +264,27 @@ export function isValidRemotePreviewDataUrl(url: unknown): url is string {
     /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(url)
   );
 }
+
+export function computeRemoteDeckThumbSignature(decks: RemoteDeckSummary[]): string {
+  return decks
+    .map(
+      (d) =>
+        `${d.id}:${d.clips.map((c) => `${c.id}:${c.thumbnail ? c.thumbnail.length : 0}`).join(',')}`
+    )
+    .join('|');
+}
+
+export function omitRemoteThumbnails(snapshot: RemoteStateSnapshot): RemoteStateSnapshot {
+  return {
+    ...snapshot,
+    decks: snapshot.decks.map((d) => ({
+      ...d,
+      clips: d.clips.map((c) => {
+        if (!c.thumbnail) return c;
+        const { thumbnail: _omit, ...rest } = c;
+        return rest;
+      }),
+    })),
+  };
+}
+

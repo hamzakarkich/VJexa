@@ -7,7 +7,11 @@ import {
   nativeStartRemoteServer,
   nativeStopRemoteServer,
 } from '../lib/tauriBridge';
-import { REMOTE_DEFAULT_PORT, type RemoteServerStatus } from '../lib/remoteProtocol';
+import {
+  buildRemoteWsUrl,
+  REMOTE_DEFAULT_PORT,
+  type RemoteServerStatus,
+} from '../lib/remoteProtocol';
 
 export function MobileRemoteTab() {
   const isTauri = isTauriRuntime();
@@ -24,7 +28,7 @@ export function MobileRemoteTab() {
       : (status?.primaryIp ?? status?.hostIps?.[0] ?? '127.0.0.1');
 
   const activeWsUrl = status?.running
-    ? `ws://${activeIp}:${status.port}/ws?token=${status.pin}`
+    ? buildRemoteWsUrl(activeIp, status.port, status.pin)
     : null;
 
   const refreshStatus = useCallback(async () => {

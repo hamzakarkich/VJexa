@@ -48,7 +48,10 @@ jobs:
           node-version: "22"
 
       - name: Install dependencies
-        run: npm install
+        run: |
+          set -euo pipefail
+          test -f package-lock.json || { echo "ERROR: package-lock.json is required for reproducible builds."; exit 1; }
+          npm ci
 
       - name: Check version consistency
         run: npm run check:version
@@ -56,9 +59,10 @@ jobs:
       - name: Check remote config
         run: npm run check:remote-config
 
-      - name: Verify tag matches package version
+      - name: Verify tag matches package version and remote config
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
+          set -euo pipefail
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           PKG_VERSION="$(node -p "require('./package.json').version")"
           echo "Tag version: ${TAG_VERSION} | package.json version: ${PKG_VERSION}"
@@ -66,6 +70,7 @@ jobs:
             echo "ERROR: Git tag v${TAG_VERSION} does not match package.json version ${PKG_VERSION}"
             exit 1
           fi
+          EXPECTED_RECOMMENDED_VERSION="${TAG_VERSION}" node scripts/verify-remote-config.mjs
 
       - name: Type check
         run: npm run lint
@@ -117,7 +122,14 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Install dependencies
-        run: npm install
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "package-lock.json")) {
+            throw "package-lock.json is required for reproducible Windows builds."
+          }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Check version consistency
         run: npm run check:version
@@ -743,11 +755,12 @@ jobs:
       - name: Install dependencies
         shell: pwsh
         run: |
-          if (Test-Path "package-lock.json") {
-            npm ci
-          } else {
-            npm install
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "package-lock.json")) {
+            throw "package-lock.json is required for reproducible MSIX builds."
           }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Resolve MSIX version
         id: ver
@@ -765,7 +778,11 @@ jobs:
             $appVersion = $raw
             $msixVersion = "$raw.0"
           } else {
-            $appVersion = "$major.$minor.${{ github.run_number }}"
+            $runNumber = [int]"${{ github.run_number }}"
+            if ($runNumber -gt 65535) {
+              throw "MSIX build segment exceeded 65535 ($runNumber)."
+            }
+            $appVersion = "$major.$minor.$runNumber"
             $msixVersion = "$appVersion.0"
           }
           Write-Host "Packaging VJexa MSIX app version: $appVersion (MSIX: $msixVersion)"
@@ -1357,7 +1374,7 @@ jobs:
           fs.writeFileSync(path, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
           JS
 
-          node scripts/verify-remote-config.mjs
+          EXPECTED_RECOMMENDED_VERSION="${BUILD_VER}" node scripts/verify-remote-config.mjs
 
           if git diff --quiet remote-config/vjexa-config.json; then
             echo "remote-config/vjexa-config.json is already up to date for ${BUILD_VER}."

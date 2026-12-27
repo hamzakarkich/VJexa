@@ -198,6 +198,8 @@ import {
   subscribeSceneSync,
 } from './lib/tauriBridge';
 import {
+  computeRemoteDeckThumbSignature,
+  omitRemoteThumbnails,
   REMOTE_PROTOCOL_VERSION,
   sanitizeRemoteCommand,
   type RemoteStateSnapshot,
@@ -2847,10 +2849,19 @@ function VJexaStudio() {
   );
   remoteStateRef.current = remoteStateSnapshot;
 
+  const lastRemoteThumbSigRef = useRef<string>('');
+  const lastRemoteServerRunningRef = useRef<boolean>(false);
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    if (!lastRemoteServerRunningRef.current) return;
     const timer = window.setTimeout(() => {
-      void nativeBroadcastRemoteState(remoteStateSnapshot);
+      const thumbSig = computeRemoteDeckThumbSignature(remoteStateSnapshot.decks);
+      const shouldSendThumbs = thumbSig !== lastRemoteThumbSigRef.current;
+      lastRemoteThumbSigRef.current = thumbSig;
+      const payload = shouldSendThumbs
+        ? remoteStateSnapshot
+        : omitRemoteThumbnails(remoteStateSnapshot);
+      void nativeBroadcastRemoteState(payload);
     }, 80);
     return () => window.clearTimeout(timer);
   }, [remoteStateSnapshot]);
@@ -2862,6 +2873,9 @@ function VJexaStudio() {
     if (!isTauriRuntime()) return;
     let disposed = false;
     let hasClients = false;
+    let prevClientCount = 0;
+    let captureInFlight = false;
+    let lastVisualSig = '';
     const previewCanvas = document.createElement('canvas');
     previewCanvas.width = 480;
     previewCanvas.height = 270;
@@ -2873,7 +2887,20 @@ function VJexaStudio() {
 
     const pollStatus = async () => {
       const st = await nativeGetRemoteServerStatus();
-      if (!disposed) hasClients = Boolean(st?.running && st.clientCount > 0);
+      if (disposed) return;
+      const running = Boolean(st?.running);
+      const clientCount = running ? st?.clientCount ?? 0 : 0;
+      lastRemoteServerRunningRef.current = running;
+      hasClients = running && clientCount > 0;
+      if (clientCount > prevClientCount && remoteStateRef.current) {
+        // Send full snapshot including thumbnails once when a client connects.
+        lastRemoteThumbSigRef.current = computeRemoteDeckThumbSignature(
+          remoteStateRef.current.decks
+        );
+        lastVisualSig = '';
+        void nativeBroadcastRemoteState(remoteStateRef.current);
+      }
+      prevClientCount = clientCount;
     };
     void pollStatus();
     const statusTimer = window.setInterval(() => {
@@ -2881,7 +2908,13 @@ function VJexaStudio() {
     }, 2500);
 
     const frameTimer = window.setInterval(() => {
-      if (disposed || !hasClients || document.visibilityState === 'hidden') return;
+      if (disposed || !hasClients || captureInFlight || document.visibilityState === 'hidden') {
+        return;
+      }
+      const sig = engine.getVisualSignature();
+      if (!engine.hasActiveMotion() && sig === lastVisualSig) {
+        return;
+      }
       try {
         const fitMode = settingsFitModeRef.current;
         let sourceCanvas: HTMLCanvasElement = previewCanvas;
@@ -2912,14 +2945,42 @@ function VJexaStudio() {
             fitMode,
           });
         }
-        const dataUrl = sourceCanvas.toDataURL('image/jpeg', 0.55);
-        if (dataUrl.length < 480_000) {
-          void nativeBroadcastRemotePreview(dataUrl, 480, 270);
+        lastVisualSig = sig;
+        captureInFlight = true;
+        if (typeof sourceCanvas.toBlob === 'function') {
+          sourceCanvas.toBlob(
+            (blob) => {
+              if (disposed || !blob) {
+                captureInFlight = false;
+                return;
+              }
+              const reader = new FileReader();
+              reader.onloadend = () => {
+                captureInFlight = false;
+                if (disposed || typeof reader.result !== 'string') return;
+                if (reader.result.length < 480_000) {
+                  void nativeBroadcastRemotePreview(reader.result, 480, 270);
+                }
+              };
+              reader.onerror = () => {
+                captureInFlight = false;
+              };
+              reader.readAsDataURL(blob);
+            },
+            'image/jpeg',
+            0.55
+          );
+        } else {
+          const dataUrl = sourceCanvas.toDataURL('image/jpeg', 0.55);
+          captureInFlight = false;
+          if (dataUrl.length < 480_000) {
+            void nativeBroadcastRemotePreview(dataUrl, 480, 270);
+          }
         }
       } catch {
-        // ignore transient canvas capture error
+        captureInFlight = false;
       }
-    }, 150);
+    }, 300);
 
     return () => {
       disposed = true;
@@ -2946,6 +3007,9 @@ function VJexaStudio() {
       switch (cmd.type) {
         case 'REQUEST_STATE':
           if (remoteStateRef.current) {
+            lastRemoteThumbSigRef.current = computeRemoteDeckThumbSignature(
+              remoteStateRef.current.decks
+            );
             void nativeBroadcastRemoteState(remoteStateRef.current);
           }
           break;
@@ -4291,13 +4355,20 @@ function VJexaStudio() {
   const previewConfig = useMemo(
     () =>
       resolvePreviewConfig({
-        outputOpen,
+        outputOpen: outputOpen || d3d11OutputActive,
         ecoPreviewWhileOutputOpen: settings.ecoPreviewWhileOutputOpen,
         width: settings.width,
         height: settings.height,
         profile: perfProfile,
       }),
-    [outputOpen, settings.ecoPreviewWhileOutputOpen, settings.width, settings.height, perfProfile]
+    [
+      outputOpen,
+      d3d11OutputActive,
+      settings.ecoPreviewWhileOutputOpen,
+      settings.width,
+      settings.height,
+      perfProfile,
+    ]
   );
 
   const deckGridRef = useRef<HTMLDivElement | null>(null);

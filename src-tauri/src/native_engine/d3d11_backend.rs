@@ -700,12 +700,10 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
-        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
-        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
-        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM,
+        DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
-    #[cfg(feature = "d3d11va-mf")]
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory1,
         IDXGIFactory2, IDXGIFactory6, IDXGISwapChain1, IDXGISwapChain2,
@@ -800,6 +798,7 @@ mod win_impl {
 
     struct FrameTextures {
         format: PixelFormat,
+        color_space: YuvColorSpace,
         width: u32,
         height: u32,
         plane0: DynamicTexture,
@@ -1058,6 +1057,7 @@ mod win_impl {
         cb_transform: ID3D11Buffer,
         cb_effects: ID3D11Buffer,
         cb_color_matrix: ID3D11Buffer,
+        active_color_space: std::cell::Cell<YuvColorSpace>,
         flash_tex: Option<FrameTextures>,
         visualizer_pass: Option<VisualizerGpuPass>,
         visualizer_init_error: Option<String>,
@@ -1099,6 +1099,7 @@ mod win_impl {
         gpu_class: GpuClass,
         is_hardware: bool,
         nv12_srv_supported: bool,
+        p010_srv_supported: bool,
         has_frame: bool,
     }
 
@@ -1602,12 +1603,24 @@ mod win_impl {
             let factory2: IDXGIFactory2 = unsafe { adapter.GetParent() }
                 .map_err(|e| format!("GetParent IDXGIFactory2 failed: {}", e))?;
 
+            let nv12_support =
+                unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }.unwrap_or(0);
             let r8_support = unsafe { device.CheckFormatSupport(DXGI_FORMAT_R8_UNORM) }.unwrap_or(0);
             let r8g8_support =
                 unsafe { device.CheckFormatSupport(DXGI_FORMAT_R8G8_UNORM) }.unwrap_or(0);
+            let p010_support =
+                unsafe { device.CheckFormatSupport(DXGI_FORMAT_P010) }.unwrap_or(0);
+            let r16_support =
+                unsafe { device.CheckFormatSupport(DXGI_FORMAT_R16_UNORM) }.unwrap_or(0);
+            let r16g16_support =
+                unsafe { device.CheckFormatSupport(DXGI_FORMAT_R16G16_UNORM) }.unwrap_or(0);
             let tex2d_flag = D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32;
-            let nv12_srv_supported =
-                (r8_support & tex2d_flag) != 0 && (r8g8_support & tex2d_flag) != 0;
+            let nv12_srv_supported = (nv12_support & tex2d_flag) != 0
+                && (r8_support & tex2d_flag) != 0
+                && (r8g8_support & tex2d_flag) != 0;
+            let p010_srv_supported = (p010_support & tex2d_flag) != 0
+                && (r16_support & tex2d_flag) != 0
+                && (r16g16_support & tex2d_flag) != 0;
 
             let vs_blob = compile_hlsl(COMPOSITE_LAYER_VS_HLSL, s!("vs_5_0"))?;
             let ps_nv12_blob = compile_hlsl(NV12_EFFECTS_PS_HLSL, s!("ps_5_0"))?;
@@ -1795,6 +1808,7 @@ mod win_impl {
                 cb_transform,
                 cb_effects,
                 cb_color_matrix,
+                active_color_space: std::cell::Cell::new(YuvColorSpace::Bt709Limited),
                 flash_tex,
                 visualizer_pass,
                 visualizer_init_error,
@@ -1836,6 +1850,7 @@ mod win_impl {
                 gpu_class,
                 is_hardware,
                 nv12_srv_supported,
+                p010_srv_supported,
                 has_frame: false,
             })
         }
@@ -2421,6 +2436,7 @@ mod win_impl {
             match format {
                 PixelFormat::Nv12 => Ok(FrameTextures {
                     format,
+                    color_space: YuvColorSpace::Bt709Limited,
                     width,
                     height,
                     plane0: create_dynamic_texture(device, width, height, DXGI_FORMAT_R8_UNORM)?,
@@ -2434,6 +2450,7 @@ mod win_impl {
                 }),
                 PixelFormat::P010 => Ok(FrameTextures {
                     format,
+                    color_space: YuvColorSpace::Bt709Limited,
                     width,
                     height,
                     plane0: create_dynamic_texture(device, width, height, DXGI_FORMAT_R16_UNORM)?,
@@ -2447,6 +2464,7 @@ mod win_impl {
                 }),
                 PixelFormat::Yuv420p => Ok(FrameTextures {
                     format,
+                    color_space: YuvColorSpace::Bt709Limited,
                     width,
                     height,
                     plane0: create_dynamic_texture(device, width, height, DXGI_FORMAT_R8_UNORM)?,
@@ -2465,6 +2483,7 @@ mod win_impl {
                 }),
                 PixelFormat::Bgra8 => Ok(FrameTextures {
                     format,
+                    color_space: YuvColorSpace::Bt709Limited,
                     width,
                     height,
                     plane0: create_dynamic_texture(
@@ -2478,6 +2497,7 @@ mod win_impl {
                 }),
                 PixelFormat::Rgba8 => Ok(FrameTextures {
                     format,
+                    color_space: YuvColorSpace::Bt709Limited,
                     width,
                     height,
                     plane0: create_dynamic_texture(
@@ -2491,6 +2511,7 @@ mod win_impl {
                 }),
                 PixelFormat::HapBc1 => Ok(FrameTextures {
                     format,
+                    color_space: YuvColorSpace::Bt709Limited,
                     width,
                     height,
                     plane0: create_dynamic_texture(
@@ -2504,6 +2525,7 @@ mod win_impl {
                 }),
                 PixelFormat::HapBc3 | PixelFormat::HapYcocg => Ok(FrameTextures {
                     format,
+                    color_space: YuvColorSpace::Bt709Limited,
                     width,
                     height,
                     plane0: create_dynamic_texture(
@@ -2627,9 +2649,10 @@ mod win_impl {
                 return Ok(());
             }
             self.ensure_frame_textures(frame.width, frame.height, frame.format)?;
-            let Some(ft) = self.frame_tex.as_ref() else {
+            let Some(ft) = self.frame_tex.as_mut() else {
                 return Ok(());
             };
+            ft.color_space = frame.color_space;
             Self::upload_frame_into(&self.context, ft, frame, data)?;
             self.has_frame = true;
             Ok(())
@@ -2663,9 +2686,10 @@ mod win_impl {
                 )?;
                 self.layer_textures.insert(source_key.to_string(), created);
             }
-            let Some(ft) = self.layer_textures.get(source_key) else {
+            let Some(ft) = self.layer_textures.get_mut(source_key) else {
                 return Ok(());
             };
+            ft.color_space = frame.color_space;
             Self::upload_frame_into(&self.context, ft, frame, data)?;
             Ok(())
         }
@@ -2845,6 +2869,7 @@ mod win_impl {
             width: u32,
             height: u32,
             hw_format: D3d11vaSurfaceFormat,
+            color_space: YuvColorSpace,
         ) -> Result<FrameTextures, String> {
             let (tex_fmt, y_fmt, uv_fmt) = match hw_format {
                 D3d11vaSurfaceFormat::P010 => (
@@ -2907,6 +2932,7 @@ mod win_impl {
             let half_h = (h / 2).max(1);
             Ok(FrameTextures {
                 format: hw_format_to_pixel_format(hw_format),
+                color_space,
                 width: w,
                 height: h,
                 plane0: DynamicTexture {
@@ -2935,6 +2961,22 @@ mod win_impl {
             playing: bool,
             loop_enabled: bool,
         ) -> HwPollResult {
+            let desired_loop_mode = if loop_enabled {
+                self.hw_loop_mode
+            } else {
+                LoopMode::Once
+            };
+            // Reverse/Bounce are unsupported by sequential IMFSourceReader; release any
+            // active HW reader without permanently blacklisting `path` so Forward mode
+            // resumes hardware decoding automatically.
+            if matches!(desired_loop_mode, LoopMode::Reverse | LoopMode::Bounce) {
+                if self.hw_sources.remove(source_key).is_some() {
+                    self.hw_surface_formats.remove(source_key);
+                    self.d3d11va_pool.release_session(source_key);
+                }
+                return HwPollResult::FallbackToFfmpeg;
+            }
+
             // Skip WARP software mode, HAP codec files, and paths that already fell back.
             if !self.is_hardware
                 || !self.nv12_srv_supported
@@ -2955,7 +2997,8 @@ mod win_impl {
             }
 
             if !self.hw_sources.contains_key(source_key) {
-                let allow_p010 = self.d3d11va_pool.status().budget.allow_p010;
+                let allow_p010 =
+                    self.p010_srv_supported && self.d3d11va_pool.status().budget.allow_p010;
                 // Reserve conservatively for 1080p NV12 first; re-check actual dimensions below.
                 if self
                     .d3d11va_pool
@@ -3062,6 +3105,7 @@ mod win_impl {
                             hw.width,
                             hw.height,
                             hw.format,
+                            hw.yuv_color_space,
                         ) {
                             Ok(ft) => {
                                 self.layer_textures.insert(source_key.to_string(), ft);
@@ -3077,7 +3121,8 @@ mod win_impl {
                             }
                         }
                     }
-                    if let Some(ft) = self.layer_textures.get(source_key) {
+                    if let Some(ft) = self.layer_textures.get_mut(source_key) {
+                        ft.color_space = hw.yuv_color_space;
                         unsafe {
                             self.context.CopySubresourceRegion(
                                 &ft.plane0.tex,
@@ -3214,6 +3259,17 @@ mod win_impl {
 
                 match ft.format {
                     PixelFormat::Nv12 | PixelFormat::P010 => {
+                        if ft.color_space != self.active_color_space.get() {
+                            if write_constant_buffer(
+                                &self.context,
+                                &self.cb_color_matrix,
+                                &yuv_color_params(ft.color_space),
+                            )
+                            .is_ok()
+                            {
+                                self.active_color_space.set(ft.color_space);
+                            }
+                        }
                         self.context.PSSetShader(&self.ps_nv12, None);
                         let srvs = [
                             Some(ft.plane0.srv.clone()),
@@ -3223,6 +3279,17 @@ mod win_impl {
                         self.context.PSSetShaderResources(0, Some(&srvs));
                     }
                     PixelFormat::Yuv420p => {
+                        if ft.color_space != self.active_color_space.get() {
+                            if write_constant_buffer(
+                                &self.context,
+                                &self.cb_color_matrix,
+                                &yuv_color_params(ft.color_space),
+                            )
+                            .is_ok()
+                            {
+                                self.active_color_space.set(ft.color_space);
+                            }
+                        }
                         self.context.PSSetShader(&self.ps_yuv420p, None);
                         let srvs = [
                             Some(ft.plane0.srv.clone()),
@@ -3518,6 +3585,7 @@ mod win_impl {
                 s.ndi_active = false;
                 s.ndi_error = None;
                 s.hw_active_sources = 0;
+                s.hw_decode_verified = false;
                 s.vram_used_bytes = pipeline.as_ref().map(D3d11Pipeline::vram_used_bytes).unwrap_or(0);
                 s.last_error = None;
             }
@@ -4278,6 +4346,7 @@ mod win_impl {
                             s.swapchain_active = false;
                             s.output_hwnd_active = false;
                             s.hw_active_sources = 0;
+                            s.hw_decode_verified = false;
                             s.presented_fps = 0.0;
                             s.last_error = None;
                         }
@@ -4437,14 +4506,22 @@ mod win_impl {
                                         }
                                         HwPollResult::DeviceLost(err) => {
                                             if let Ok(mut s) = status.lock() {
-                                                s.hw_active_sources = p.hw_active_sources();
+                                                let active = p.hw_active_sources();
+                                                s.hw_active_sources = active;
+                                                if active == 0 {
+                                                    s.hw_decode_verified = false;
+                                                }
                                                 s.hw_failed_paths = p.hw_failed_paths_snapshot();
                                                 s.last_error = Some(err);
                                             }
                                         }
                                         HwPollResult::FallbackToFfmpeg => {
                                             if let Ok(mut s) = status.lock() {
-                                                s.hw_active_sources = p.hw_active_sources();
+                                                let active = p.hw_active_sources();
+                                                s.hw_active_sources = active;
+                                                if active == 0 {
+                                                    s.hw_decode_verified = false;
+                                                }
                                                 s.hw_failed_paths = p.hw_failed_paths_snapshot();
                                             }
                                         }
@@ -4575,6 +4652,9 @@ mod win_impl {
                                     s.ndi_active = io_state.ndi_active;
                                     s.ndi_error = io_state.ndi_error;
                                     s.hw_active_sources = hw_active;
+                                    if hw_active == 0 {
+                                        s.hw_decode_verified = false;
+                                    }
                                     s.hw_failed_paths = hw_failed;
                                     s.vram_used_bytes = vram_used;
                                     if let Some(fps) = updated_fps {
@@ -4593,6 +4673,7 @@ mod win_impl {
                                         s.spout_active = false;
                                         s.ndi_active = false;
                                         s.hw_active_sources = 0;
+                                        s.hw_decode_verified = false;
                                         s.hw_failed_paths.clear();
                                         s.vram_used_bytes = 0;
                                         s.last_error = Some(format!(

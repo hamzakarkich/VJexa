@@ -62,7 +62,10 @@ jobs:
           fi
 
       - name: Install npm dependencies
-        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+        run: |
+          set -euo pipefail
+          test -f package-lock.json || { echo "ERROR: package-lock.json is required for reproducible Android CI builds."; exit 1; }
+          npm ci
 
       - name: Resolve Android version
         id: ver
@@ -107,19 +110,29 @@ jobs:
 
       - name: Generate App Icons & Splash Screens
         run: |
+          set -euo pipefail
+          SOURCE_LOGO="public/assets/logo.png"
+          test -f "$SOURCE_LOGO" || { echo "ERROR: Required branding asset missing: $SOURCE_LOGO"; exit 1; }
           mkdir -p assets
-          npx -y sharp-cli --input public/assets/logo.png --output assets/icon-only.png resize 1024 1024
-          npx -y sharp-cli --input public/assets/logo.png --output assets/icon-foreground.png resize 1024 1024
-          npx -y sharp-cli --input public/assets/logo.png --output assets/icon-background.png resize 1024 1024
-          npx -y sharp-cli --input public/assets/logo.png --output assets/splash.png resize 2732 2732 --fit contain --background "#0d0f12"
-          npx -y sharp-cli --input public/assets/logo.png --output assets/splash-dark.png resize 2732 2732 --fit contain --background "#0d0f12"
-          npx -y @capacitor/assets generate --android --iconBackgroundColor "#15171b" --splashBackgroundColor "#0d0f12" || echo "Icon generation skipped"
+          # NOTE: Consider pinning third-party npx tool versions once verified in Android CI.
+          npx -y sharp-cli --input "$SOURCE_LOGO" --output assets/icon-only.png resize 1024 1024
+          npx -y sharp-cli --input "$SOURCE_LOGO" --output assets/icon-foreground.png resize 1024 1024
+          npx -y sharp-cli --input "$SOURCE_LOGO" --output assets/icon-background.png resize 1024 1024
+          npx -y sharp-cli --input "$SOURCE_LOGO" --output assets/splash.png resize 2732 2732 --fit contain --background "#0d0f12"
+          npx -y sharp-cli --input "$SOURCE_LOGO" --output assets/splash-dark.png resize 2732 2732 --fit contain --background "#0d0f12"
+          npx -y @capacitor/assets generate --android --iconBackgroundColor "#15171b" --splashBackgroundColor "#0d0f12"
           rm -rf android/app/src/main/res/drawable-land* android/app/src/main/res/drawable-night* android/app/src/main/res/drawable-*-night*
           for f in android/app/src/main/res/drawable*/splash.png; do
             [ -f "$f" ] || continue
             npx -y sharp-cli -i "$f" -o "${f%.png}.webp" -f webp -q 82
             rm -f "$f"
           done
+          ICON_COUNT=$(find android/app/src/main/res -type f \( -path "*/mipmap-*/ic_launcher.png" -o -path "*/mipmap-*/ic_launcher.webp" \) | wc -l | tr -d '[:space:]')
+          if [ "${ICON_COUNT:-0}" -eq 0 ]; then
+            echo "ERROR: Android launcher icons were not generated in android/app/src/main/res/mipmap-*/"
+            exit 1
+          fi
+          echo "Verified ${ICON_COUNT} generated Android launcher icon asset(s)."
 
       - name: Sync web assets to Android
         run: npx cap sync android
@@ -201,8 +214,11 @@ jobs:
           SIGNED_APK: ${{ steps.sign_apk.outputs.signedReleaseFile }}
           SIGNED_AAB: ${{ steps.sign_aab.outputs.signedReleaseFile }}
         run: |
+          set -euo pipefail
           mkdir -p release-builds
           if [ "$CAN_SIGN" = "true" ]; then
+            test -n "$SIGNED_APK" && test -f "$SIGNED_APK" || { echo "ERROR: Signed APK output is missing."; exit 1; }
+            test -n "$SIGNED_AAB" && test -f "$SIGNED_AAB" || { echo "ERROR: Signed AAB output is missing."; exit 1; }
             cp "$SIGNED_APK" release-builds/vjexa.apk
             cp "$SIGNED_AAB" release-builds/vjexa.aab
             ls -lh release-builds/
@@ -212,6 +228,7 @@ jobs:
             grep -i "SHA256:" release-builds/sha1-keys.txt || true
             echo "========================================="
           else
+            test -f android/app/build/outputs/apk/debug/app-debug.apk || { echo "ERROR: Debug APK output is missing."; exit 1; }
             cp android/app/build/outputs/apk/debug/app-debug.apk release-builds/vjexa-debug.apk
             ls -lh release-builds/
           fi

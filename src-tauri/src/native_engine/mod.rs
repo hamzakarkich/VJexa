@@ -1,9 +1,10 @@
-//! Isolated Native Media Engine backend foundation for VJexa (Windows).
+//! Isolated Native Media Engine backend for VJexa (Windows).
 //!
-//! Preserves the existing WebView2/HTML5/Canvas2D engine as the active default
-//! while exposing a clean Rust abstraction, GPU vendor tuning, bounded frame
-//! queues, dedicated decoder worker management, and Direct3D 11 shader/renderer
-//! seams behind the `VJEXA_MEDIA_ENGINE` environment variable.
+//! Runs the native Rust FFmpeg + Direct3D 11 presenter as the Windows default
+//! (with Media Foundation D3D11VA hardware decode, HAP, DirectWrite, WASAPI,
+//! Spout, and NDI enabled in `Cargo.toml` default features), while preserving
+//! clean fallback to the WebView2/HTML5/Canvas2D engine and honoring the
+//! `VJEXA_MEDIA_ENGINE` environment variable.
 
 pub mod audio_engine;
 pub mod audio_pipeline;
@@ -48,9 +49,9 @@ pub const MEDIA_ENGINE_ENV: &str = "VJEXA_MEDIA_ENGINE";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineBackend {
-    /// Default working engine using WebView2 HTML5 video and Canvas2D.
+    /// WebView2 HTML5 video and Canvas2D fallback engine (default outside Windows).
     Webview2Html5,
-    /// Native Rust FFmpeg + Direct3D 11 backend (inactive until C libs are linked).
+    /// Native Rust FFmpeg/Media Foundation + Direct3D 11 backend (default on Windows).
     NativeFfmpegD3d11,
 }
 
@@ -1093,11 +1094,17 @@ impl NativeEngineManager {
         let managed_dir = guard.app_managed_dir.clone();
         let prefer_hw = guard.config.prefer_hw_decode;
         let presenter_status = guard.presenter.as_ref().map(NativeD3d11Presenter::status);
-        // Bug B fix: skip duplicate FFmpeg worker spawns only when d3d11va-mf is compiled
-        // and actively eligible on a hardware GPU with NV12 SRV support.
+        // Bug B fix: skip duplicate FFmpeg worker spawns only when d3d11va-mf is compiled,
+        // actively eligible on a hardware GPU with NV12 SRV support, and in a forward-compatible
+        // loop mode (Reverse/Bounce explicitly use the FFmpeg fallback path).
+        let loop_mode_hw_supported = !matches!(
+            guard.last_loop_mode,
+            d3d11va_decoder::LoopMode::Reverse | d3d11va_decoder::LoopMode::Bounce
+        );
         let hw_mf_eligible = cfg!(all(windows, feature = "d3d11va-mf"))
             && guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11
             && prefer_hw
+            && loop_mode_hw_supported
             && presenter_status
                 .as_ref()
                 .map(|rs| rs.is_hardware_adapter && rs.nv12_srv_supported && rs.swapchain_active)

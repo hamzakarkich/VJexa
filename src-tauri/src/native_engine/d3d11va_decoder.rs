@@ -3,13 +3,14 @@
 //! Enforces per-`GpuClass` VRAM, concurrent session, 4K, and P010 budgets,
 //! frame-accurate loop/reverse/bounce position math, BPM-quantized clip
 //! trigger alignment, and transparent fallback to the existing `ffmpeg.exe` pipe
-//! when hardware decode is unavailable, hits budget limits, or loses device.
+//! when hardware decode is unavailable, hits budget limits, uses unsupported
+//! reverse/bounce transport, or loses device.
 //!
 //! The live Windows Media Foundation backend (`IMFDXGIDeviceManager` +
-//! `IMFSourceReader`) compiles behind `--features d3d11va-mf` so default CI
-//! builds stay green and unaffected (`available = false`) until validated on
-//! Windows CI + GPU hardware.
+//! `IMFSourceReader`) is enabled in default Windows builds via feature
+//! `d3d11va-mf` in `Cargo.toml`.
 
+use super::d3d11_renderer::YuvColorSpace;
 use super::GpuClass;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -507,14 +508,90 @@ impl HwPtsPacer {
     }
 }
 
+/// Detects likely 10-bit streams from Media Foundation metadata (compressed `MF_MT_SUBTYPE`
+/// GUIDs such as HEVC/H.264/AV1 are rarely `MFVideoFormat_P010` directly).
+pub fn infer_mf_is_10bit(
+    subtype_is_p010: bool,
+    video_primaries: Option<u32>,
+    transfer_function: Option<u32>,
+    mpeg2_profile: Option<u32>,
+) -> bool {
+    // MFVideoPrimaries_BT2020 = 9
+    // MFVideoTransFunc_2084 = 15 (PQ), MFVideoTransFunc_HLG = 16
+    // HEVC Main10 = 2 (eAVEncH265VProfile_Main_420_10), H.264 High10 = 110 (eAVEncH264VProfile_High10)
+    subtype_is_p010
+        || video_primaries == Some(9)
+        || matches!(transfer_function, Some(15 | 16))
+        || matches!(mpeg2_profile, Some(2 | 110))
+}
+
+/// Maps Media Foundation YUV matrix, nominal range, and primaries attributes to `YuvColorSpace`.
+pub fn resolve_mf_yuv_color_space(
+    yuv_matrix: Option<u32>,
+    nominal_range: Option<u32>,
+    video_primaries: Option<u32>,
+    width: u32,
+    height: u32,
+) -> YuvColorSpace {
+    // MFNominalRange_0_255 = 1 (full), MFNominalRange_16_235 = 2 (studio/limited)
+    let is_full = nominal_range == Some(1);
+    // MFVideoTransferMatrix_BT709 = 1, BT601 = 2, BT2020_10 = 4, BT2020_12 = 5
+    // MFVideoPrimaries_BT2020 = 9
+    match yuv_matrix {
+        Some(4 | 5) => {
+            if is_full {
+                YuvColorSpace::Bt2020Full
+            } else {
+                YuvColorSpace::Bt2020Limited
+            }
+        }
+        Some(2) => {
+            if is_full {
+                YuvColorSpace::Bt601Full
+            } else {
+                YuvColorSpace::Bt601Limited
+            }
+        }
+        Some(1) => {
+            if is_full {
+                YuvColorSpace::Bt709Full
+            } else {
+                YuvColorSpace::Bt709Limited
+            }
+        }
+        _ if video_primaries == Some(9) => {
+            if is_full {
+                YuvColorSpace::Bt2020Full
+            } else {
+                YuvColorSpace::Bt2020Limited
+            }
+        }
+        _ if width > 0 && height > 0 && height <= 576 && width <= 768 => {
+            if is_full {
+                YuvColorSpace::Bt601Full
+            } else {
+                YuvColorSpace::Bt601Limited
+            }
+        }
+        _ => {
+            if is_full {
+                YuvColorSpace::Bt709Full
+            } else {
+                YuvColorSpace::Bt709Limited
+            }
+        }
+    }
+}
+
 #[cfg(all(windows, feature = "d3d11va-mf"))]
 pub mod mf_win {
     //! Live Windows Media Foundation `IMFDXGIDeviceManager` + `IMFSourceReader`
     //! zero-copy D3D11VA hardware decoder backend (`NV12` / `P010`).
 
     use super::{
-        clamp_playback_speed, resolve_loop_restart_100ns, select_preferred_surface_format,
-        D3d11vaSurfaceFormat, HwFallbackReason, LoopMode,
+        clamp_playback_speed, infer_mf_is_10bit, resolve_loop_restart_100ns,
+        resolve_mf_yuv_color_space, select_preferred_surface_format, D3d11vaSurfaceFormat,
+        HwFallbackReason, LoopMode, YuvColorSpace,
     };
     use std::ffi::c_void;
     use windows::core::{Interface, GUID, HRESULT, HSTRING};
@@ -526,11 +603,12 @@ pub mod mf_win {
         MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
         MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup,
         MFVideoFormat_NV12, MFVideoFormat_P010, MFSTARTUP_FULL, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
-        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_ENDOFSTREAM,
-        MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+        MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
+        MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -622,6 +700,7 @@ pub mod mf_win {
         pub width: u32,
         pub height: u32,
         pub pts_100ns: i64,
+        pub yuv_color_space: YuvColorSpace,
     }
 
     /// Active hardware-accelerated `IMFSourceReader` bound to the caller's D3D11 device.
@@ -633,6 +712,7 @@ pub mod mf_win {
         #[allow(dead_code)]
         reset_token: u32,
         format: D3d11vaSurfaceFormat,
+        yuv_color_space: YuvColorSpace,
         width: u32,
         height: u32,
         frame_rate_num: u32,
@@ -646,6 +726,10 @@ pub mod mf_win {
     impl MfHwReader {
         pub fn format(&self) -> D3d11vaSurfaceFormat {
             self.format
+        }
+
+        pub fn yuv_color_space(&self) -> YuvColorSpace {
+            self.yuv_color_space
         }
 
         pub fn dimensions(&self) -> (u32, u32) {
@@ -706,6 +790,12 @@ pub mod mf_win {
         /// Returns `Err(HwFallbackReason::DecoderInitFailed)` if Media Foundation emits
         /// a CPU system-memory buffer so callers fall back honestly to the FFmpeg pipe.
         pub fn read_next_frame(&mut self) -> Result<Option<D3d11vaFrame>, HwFallbackReason> {
+            // IMFSourceReader only decodes sequentially forward; fall back cleanly for
+            // Reverse/Bounce instead of seeking repeatedly to EOF.
+            if matches!(self.loop_mode, LoopMode::Reverse | LoopMode::Bounce) {
+                return Err(HwFallbackReason::UnsupportedFormat);
+            }
+
             let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
             let mut actual_stream = 0u32;
             let mut stream_flags = 0u32;
@@ -765,6 +855,7 @@ pub mod mf_win {
                     width: self.width,
                     height: self.height,
                     pts_100ns: timestamp,
+                    yuv_color_space: self.yuv_color_space,
                 }))
             }
         }
@@ -864,7 +955,18 @@ pub mod mf_win {
             .map_err(|e| map_mf_hresult(e.code()))?;
         let native_subtype =
             unsafe { native_type.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or(MFVideoFormat_NV12);
-        let native_is_10bit = native_subtype == MFVideoFormat_P010;
+        let native_primaries = unsafe { native_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
+        let native_transfer = unsafe { native_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION) }.ok();
+        let native_profile = unsafe { native_type.GetUINT32(&MF_MT_MPEG2_PROFILE) }.ok();
+        let mut yuv_matrix = unsafe { native_type.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+        let mut nominal_range = unsafe { native_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+        let mut primaries = native_primaries;
+        let native_is_10bit = infer_mf_is_10bit(
+            native_subtype == MFVideoFormat_P010,
+            native_primaries,
+            native_transfer,
+            native_profile,
+        );
         let mut width = 0u32;
         let mut height = 0u32;
         if let Ok(packed) = unsafe { native_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
@@ -910,7 +1012,19 @@ pub mod mf_win {
                     frame_rate_den = d;
                 }
             }
+            if yuv_matrix.is_none() {
+                yuv_matrix = unsafe { cur_type.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+            }
+            if nominal_range.is_none() {
+                nominal_range = unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+            }
+            if primaries.is_none() {
+                primaries = unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
+            }
         }
+
+        let yuv_color_space =
+            resolve_mf_yuv_color_space(yuv_matrix, nominal_range, primaries, width, height);
 
         let mut duration_100ns = 0i64;
         if let Ok(mut dur_var) = unsafe {
@@ -931,6 +1045,7 @@ pub mod mf_win {
             dxgi_manager,
             reset_token,
             format,
+            yuv_color_space,
             width,
             height,
             frame_rate_num,
@@ -1170,6 +1285,38 @@ mod tests {
         assert!((compute_bpm_trigger_delay_ms(200.0, 120.0, 1.0) - 300.0).abs() < 1e-6);
         assert_eq!(compute_bpm_trigger_delay_ms(500.0, 120.0, 1.0), 0.0);
         assert_eq!(compute_bpm_trigger_delay_ms(f64::NAN, 120.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn infers_10bit_and_color_space_from_mf_metadata() {
+        assert!(!infer_mf_is_10bit(false, Some(1), Some(5), Some(1)));
+        assert!(infer_mf_is_10bit(true, None, None, None));
+        assert!(infer_mf_is_10bit(false, Some(9), None, None)); // BT.2020
+        assert!(infer_mf_is_10bit(false, None, Some(15), None)); // PQ
+        assert!(infer_mf_is_10bit(false, None, Some(16), None)); // HLG
+        assert!(infer_mf_is_10bit(false, None, None, Some(2))); // HEVC Main10
+        assert!(infer_mf_is_10bit(false, None, None, Some(110))); // H.264 High10
+
+        assert_eq!(
+            resolve_mf_yuv_color_space(Some(4), Some(2), None, 3840, 2160),
+            YuvColorSpace::Bt2020Limited
+        );
+        assert_eq!(
+            resolve_mf_yuv_color_space(Some(2), Some(1), None, 720, 480),
+            YuvColorSpace::Bt601Full
+        );
+        assert_eq!(
+            resolve_mf_yuv_color_space(None, None, None, 640, 480),
+            YuvColorSpace::Bt601Limited
+        );
+        assert_eq!(
+            resolve_mf_yuv_color_space(None, Some(1), None, 1920, 1080),
+            YuvColorSpace::Bt709Full
+        );
+        assert_eq!(
+            resolve_mf_yuv_color_space(None, None, None, 1920, 1080),
+            YuvColorSpace::Bt709Limited
+        );
     }
 
     #[test]

@@ -134,6 +134,8 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const connectTimerRef = useRef<number | null>(null);
+  const heartbeatTimerRef = useRef<number | null>(null);
+  const activeAttemptIdRef = useRef(0);
   const manualDisconnectRef = useRef(false);
   const everConnectedRef = useRef(false);
   const tapTimesRef = useRef<number[]>([]);
@@ -221,8 +223,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   useEffect(() => {
     return () => {
       manualDisconnectRef.current = true;
+      activeAttemptIdRef.current += 1;
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       if (connectTimerRef.current) window.clearTimeout(connectTimerRef.current);
+      if (heartbeatTimerRef.current) window.clearInterval(heartbeatTimerRef.current);
       if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
       wsRef.current?.close();
     };
@@ -250,6 +254,11 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       window.clearTimeout(connectTimerRef.current);
       connectTimerRef.current = null;
     }
+    if (heartbeatTimerRef.current) {
+      window.clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
+    activeAttemptIdRef.current += 1;
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
@@ -290,6 +299,12 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         window.clearTimeout(connectTimerRef.current);
         connectTimerRef.current = null;
       }
+      if (heartbeatTimerRef.current) {
+        window.clearInterval(heartbeatTimerRef.current);
+        heartbeatTimerRef.current = null;
+      }
+      const attemptId = activeAttemptIdRef.current + 1;
+      activeAttemptIdRef.current = attemptId;
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -317,6 +332,8 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
       wsRef.current = ws;
       let diagnosticStarted = false;
+      let opened = false;
+      let lastMessageAt = Date.now();
 
       const clearConnectTimer = () => {
         if (connectTimerRef.current) {
@@ -325,10 +342,27 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         }
       };
 
+      const clearHeartbeatTimer = () => {
+        if (heartbeatTimerRef.current) {
+          window.clearInterval(heartbeatTimerRef.current);
+          heartbeatTimerRef.current = null;
+        }
+      };
+
       const runReachabilityHint = (timedOut: boolean) => {
-        if (diagnosticStarted || manualDisconnectRef.current) return;
+        if (diagnosticStarted || manualDisconnectRef.current || activeAttemptIdRef.current !== attemptId) {
+          return;
+        }
         diagnosticStarted = true;
-        const probeHost = targetHost.includes(':') ? targetHost : `${targetHost}:${targetPort}`;
+        const isBracketedIpv6 = targetHost.startsWith('[') && targetHost.endsWith(']');
+        const colonCount = (targetHost.match(/:/g) ?? []).length;
+        const probeHost = isBracketedIpv6
+          ? `${targetHost}:${targetPort}`
+          : colonCount > 1
+            ? `[${targetHost}]:${targetPort}`
+            : targetHost.includes(':')
+              ? targetHost
+              : `${targetHost}:${targetPort}`;
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const abortId = ctrl ? window.setTimeout(() => ctrl.abort(), 2000) : 0;
         fetch(`http://${probeHost}/ping`, {
@@ -337,15 +371,27 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           signal: ctrl?.signal,
         })
           .then((res) => {
-            if (manualDisconnectRef.current || wsRef.current === ws) return;
+            if (
+              manualDisconnectRef.current ||
+              activeAttemptIdRef.current !== attemptId ||
+              opened
+            ) {
+              return;
+            }
             if (res.ok) {
               setConnError(
-                `Desktop answered on ${targetHost}:${targetPort}, but WebSocket failed. Re-check the 6-digit PIN or scan a fresh QR code.`
+                `Desktop answered on ${targetHost}:${targetPort}, but WebSocket was rejected. Re-check the 6-digit PIN, wait briefly if locked out, or scan a fresh QR code.`
               );
             }
           })
           .catch(() => {
-            if (manualDisconnectRef.current) return;
+            if (
+              manualDisconnectRef.current ||
+              activeAttemptIdRef.current !== attemptId ||
+              opened
+            ) {
+              return;
+            }
             if (timedOut) {
               setConnError(
                 `Timed out reaching ${targetHost}:${targetPort}. Confirm Desktop Remote Server is Running, both devices share the same Wi-Fi (no hotspot isolation), and Windows Firewall allows port ${targetPort}.`
@@ -358,7 +404,11 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       };
 
       connectTimerRef.current = window.setTimeout(() => {
-        if (wsRef.current === ws && ws.readyState === WebSocket.CONNECTING) {
+        if (
+          activeAttemptIdRef.current === attemptId &&
+          wsRef.current === ws &&
+          ws.readyState === WebSocket.CONNECTING
+        ) {
           setConnStatus('error');
           setConnError(
             `Timed out reaching ${targetHost}:${targetPort}. Check Wi-Fi, Desktop IP, and Windows Firewall (port ${targetPort}).`
@@ -373,20 +423,72 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       }, 6000);
 
       ws.onopen = () => {
+        if (activeAttemptIdRef.current !== attemptId) {
+          ws.close();
+          return;
+        }
         clearConnectTimer();
+        clearHeartbeatTimer();
+        opened = true;
+        lastMessageAt = Date.now();
         everConnectedRef.current = true;
         setConnStatus('connected');
         setConnError(null);
         setMode('remote');
         sendRemote({ type: 'REQUEST_STATE' });
         showNotice('Connected to VJexa Desktop');
+        heartbeatTimerRef.current = window.setInterval(() => {
+          if (activeAttemptIdRef.current !== attemptId || ws.readyState !== WebSocket.OPEN) {
+            clearHeartbeatTimer();
+            return;
+          }
+          if (Date.now() - lastMessageAt > 40_000) {
+            clearHeartbeatTimer();
+            try {
+              ws.close();
+            } catch {
+              // ignore close error
+            }
+            return;
+          }
+          try {
+            ws.send(JSON.stringify({ type: 'COMMAND', command: { type: 'PING' } }));
+          } catch {
+            clearHeartbeatTimer();
+          }
+        }, 15_000);
       };
 
       ws.onmessage = (event) => {
+        if (activeAttemptIdRef.current !== attemptId) return;
+        lastMessageAt = Date.now();
         try {
           const msg = JSON.parse(String(event.data)) as RemoteServerMessage;
+          if (msg.type === 'PONG') {
+            return;
+          }
           if (msg.type === 'STATE' && msg.payload) {
-            setRemoteState(msg.payload);
+            setRemoteState((prev) => {
+              // Preserve previously received clip thumbnails when desktop omits unchanged blobs.
+              if (!prev) return msg.payload;
+              const prevThumbs = new Map<string, string>();
+              for (const d of prev.decks) {
+                for (const c of d.clips) {
+                  if (c.thumbnail) prevThumbs.set(c.id, c.thumbnail);
+                }
+              }
+              return {
+                ...msg.payload,
+                decks: msg.payload.decks.map((d) => ({
+                  ...d,
+                  clips: d.clips.map((c) =>
+                    c.thumbnail || !prevThumbs.has(c.id)
+                      ? c
+                      : { ...c, thumbnail: prevThumbs.get(c.id) }
+                  ),
+                })),
+              };
+            });
             setActiveRemoteDeckId((curr) =>
               curr && msg.payload.decks.some((d) => d.id === curr)
                 ? curr
@@ -396,6 +498,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             setRemotePreviewUrl(msg.dataUrl);
           } else if (msg.type === 'AUTH_ERROR') {
             clearConnectTimer();
+            clearHeartbeatTimer();
             setConnStatus('auth-error');
             setConnError(msg.message || 'Invalid PIN.');
             manualDisconnectRef.current = true;
@@ -407,7 +510,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       };
 
       ws.onerror = () => {
+        if (activeAttemptIdRef.current !== attemptId) return;
         clearConnectTimer();
+        clearHeartbeatTimer();
         setConnStatus((curr) => (curr === 'auth-error' ? curr : 'error'));
         setConnError(
           `Could not reach ${targetHost}:${targetPort}. Check Wi-Fi, Desktop IP, and Windows Firewall (port ${targetPort}).`
@@ -417,6 +522,8 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
       ws.onclose = (ev) => {
         clearConnectTimer();
+        clearHeartbeatTimer();
+        if (activeAttemptIdRef.current !== attemptId) return;
         if (wsRef.current === ws) wsRef.current = null;
         if (ev.code === 4401) {
           everConnectedRef.current = false;
@@ -431,12 +538,13 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         }
         if (!everConnectedRef.current) {
           setConnStatus((curr) => (curr === 'auth-error' ? curr : 'error'));
+          runReachabilityHint(false);
           return;
         }
         setConnStatus('disconnected');
         if (autoReconnect) {
           reconnectTimerRef.current = window.setTimeout(() => {
-            if (!manualDisconnectRef.current) {
+            if (!manualDisconnectRef.current && activeAttemptIdRef.current === attemptId) {
               connectRemote(targetHost, targetPort, targetPin);
             }
           }, 2500);

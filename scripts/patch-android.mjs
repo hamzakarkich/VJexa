@@ -8,14 +8,40 @@ if (!buildVer || !versionCode || !/^\d+$/.test(versionCode)) {
   process.exit(1);
 }
 
-// 1. Patch AndroidManifest.xml (portrait lock, cleartext LAN WS, camera/mic/media permissions)
+// 1. Generate res/xml/network_security_config.xml for scoped transport security.
+// Note: Android XML `<domain-config>` does not support RFC1918 CIDR wildcards (e.g. 192.168.*.*),
+// so cleartext LAN pairing to arbitrary user router IPs requires base cleartextTrafficPermitted="true".
+// We still lock TLS trust anchors strictly to system CAs (no user-installed certificate trust).
+const nscDir = 'android/app/src/main/res/xml';
+const nscPath = `${nscDir}/network_security_config.xml`;
+fs.mkdirSync(nscDir, { recursive: true });
+fs.writeFileSync(
+  nscPath,
+  `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>
+`,
+  'utf8'
+);
+
+// 2. Patch AndroidManifest.xml (portrait lock, network security config, camera/mic/media permissions)
 const manifestPath = 'android/app/src/main/AndroidManifest.xml';
 let manifest = fs.readFileSync(manifestPath, 'utf8');
 
-if (!manifest.includes('android:usesCleartextTraffic')) {
+manifest = manifest.replace(/\s*android:usesCleartextTraffic="(?:true|false)"/g, '');
+if (!manifest.includes('android:networkSecurityConfig')) {
   manifest = manifest.replace(
     '<application',
-    '<application\n        android:usesCleartextTraffic="true"'
+    '<application\n        android:networkSecurityConfig="@xml/network_security_config"'
   );
 }
 if (!manifest.includes('android:screenOrientation')) {
@@ -41,6 +67,23 @@ for (const perm of permissions) {
     manifest = manifest.replace('</manifest>', `    ${tag}\n</manifest>`);
   }
 }
+
+// Legacy Android <= 12 (API 32) media access compatibility without broad storage permission on API 33+.
+if (!manifest.includes('android.permission.READ_EXTERNAL_STORAGE')) {
+  manifest = manifest.replace(
+    '</manifest>',
+    '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n</manifest>'
+  );
+}
+
+// Allow installation on devices without a camera while still supporting QR scanning where present.
+if (!manifest.includes('android.hardware.camera')) {
+  manifest = manifest.replace(
+    '</manifest>',
+    '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>'
+  );
+}
+
 fs.writeFileSync(manifestPath, manifest, 'utf8');
 
 // 2. Patch app/build.gradle versionName and versionCode (signing handled cleanly by sign-android-release action)
