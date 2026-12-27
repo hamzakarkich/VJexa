@@ -75,7 +75,10 @@ describe('Always-On Native D3D11 Engine (Phase 1 & Phase 2)', () => {
     expect(d3d11Backend).toContain('unsafe extern "system" fn preview_wnd_proc(');
     expect(d3d11Backend).toContain('lpfnWndProc: Some(preview_wnd_proc),');
     expect(d3d11Backend).not.toContain('lpfnWndProc: Some(DefWindowProcW)');
+    expect(d3d11Backend).toContain('const ALLOW_CROSS_THREAD_PREVIEW_HWND: bool = false;');
+    expect(d3d11Backend).toContain('if hwnd.is_some() || has_preview_hwnd {');
     expect(d3d11Backend).toContain('preview_surface_error: Option<String>');
+    expect(libRs).toMatch(/fn native_renderer_attach_preview_surface\([\s\S]{0,600}Ok\(false\)/);
 
     const parkStart = d3d11Backend.indexOf('fn park_output_closed(');
     const parkEnd = d3d11Backend.indexOf('fn render_loop(', parkStart);

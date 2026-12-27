@@ -6458,6 +6458,22 @@ mod win_impl {
                             }
                         }
                         PresenterCommand::AttachPreviewSurface { parent_hwnd, rect } => {
+                            // Never create/mutate a WS_CHILD of Tauri's main UI-thread HWND from
+                            // the background D3D11 thread: Win32 implicitly attaches thread input
+                            // queues (AttachThreadInput) and deadlocks on synchronous SendMessage,
+                            // freezing the app as "(Not Responding)". Fall back cleanly to Phase 1
+                            // offscreen Preview Mirror instead.
+                            const ALLOW_CROSS_THREAD_PREVIEW_HWND: bool = false;
+                            if !ALLOW_CROSS_THREAD_PREVIEW_HWND {
+                                let _ = (parent_hwnd, rect);
+                                if let Ok(mut s) = status.lock() {
+                                    s.preview_surface_active = false;
+                                    s.preview_surface_error = Some(
+                                        "Cross-thread child preview HWND disabled to prevent Win32 deadlock; using offscreen Preview Mirror".to_string(),
+                                    );
+                                }
+                                continue;
+                            }
                             if pipeline.is_none() {
                                 match D3d11Pipeline::new(compute_mode) {
                                     Ok(p) => {
@@ -6762,10 +6778,16 @@ mod win_impl {
                     }
                 }
 
-                // Always pump Win32 messages (even when parked/hidden) so Windows never
-                // marks the output HWND as "Not Responding".
-                if let Some(h) = hwnd {
+                // Always pump Win32 messages (even when Screen 2 is parked/hidden or a preview
+                // child HWND exists) so Windows never marks owned HWNDs as "Not Responding".
+                let has_preview_hwnd = pipeline
+                    .as_ref()
+                    .map(|p| p.preview_surface.is_some())
+                    .unwrap_or(false);
+                if hwnd.is_some() || has_preview_hwnd {
                     pump_window_messages();
+                }
+                if let Some(h) = hwnd {
                     if !unsafe { IsWindow(h).as_bool() } {
                         if let Some(p) = pipeline.as_mut() {
                             p.detach_swapchain();

@@ -1878,25 +1878,13 @@ fn native_renderer_attach_preview_surface(
     state: tauri::State<'_, NativeEngineManager>,
     rect: native_engine::d3d11_backend::PreviewSurfaceRect,
 ) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        let Some(main_win) = app.get_webview_window("main") else {
-            return Ok(false);
-        };
-        let Ok(raw_hwnd) = main_win.hwnd() else {
-            return Ok(false);
-        };
-        let parent_hwnd = raw_hwnd.0 as isize;
-        if parent_hwnd == 0 {
-            return Ok(false);
-        }
-        return state.attach_preview_surface(parent_hwnd, rect);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (app, state, rect);
-        Ok(false)
-    }
+    // Do NOT attach a cross-thread WS_CHILD HWND to Tauri's main WebView2 window from the
+    // background D3D11 presenter thread: Win32 implicitly attaches thread input queues and
+    // deadlocks synchronously, causing "(Not Responding)". Returning Ok(false) keeps Preview
+    // on the always-on offscreen D3D11 Preview Mirror with full 1:1 HLSL FX parity and zero
+    // overlay airspace occlusion.
+    let _ = (app, state, rect);
+    Ok(false)
 }
 
 #[tauri::command]
