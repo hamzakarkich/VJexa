@@ -4456,6 +4456,8 @@ mod win_impl {
                                                     &[],
                                                     &output_mapping,
                                                     &external_io_cfg,
+                                                    &PreviewMirrorConfig::default(),
+                                                    &preview_encoder,
                                                     0,
                                                 );
                                             }
@@ -4520,6 +4522,8 @@ mod win_impl {
                                                         &[],
                                                         &output_mapping,
                                                         &external_io_cfg,
+                                                        &PreviewMirrorConfig::default(),
+                                                        &preview_encoder,
                                                         0,
                                                     );
                                                     show_output_noactivate(
