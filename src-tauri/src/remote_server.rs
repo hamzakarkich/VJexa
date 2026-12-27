@@ -59,15 +59,22 @@ struct ClientHandle {
     removed: Arc<AtomicBool>,
 }
 
+#[inline]
+fn atomic_saturating_dec(counter: &AtomicUsize, success: Ordering, failure: Ordering) {
+    let mut current = counter.load(failure);
+    while current > 0 {
+        match counter.compare_exchange_weak(current, current - 1, success, failure) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 struct HandshakeGuard(Arc<AtomicUsize>);
 
 impl Drop for HandshakeGuard {
     fn drop(&mut self) {
-        let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                Some(c.saturating_sub(1))
-            });
+        atomic_saturating_dec(&self.0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
@@ -285,10 +292,10 @@ impl RemoteServerState {
                         if accept_in_flight.fetch_add(1, Ordering::AcqRel)
                             >= MAX_IN_FLIGHT_HANDSHAKES
                         {
-                            let _ = accept_in_flight.fetch_update(
+                            atomic_saturating_dec(
+                                &accept_in_flight,
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
-                                |c| Some(c.saturating_sub(1)),
                             );
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
@@ -393,9 +400,7 @@ impl RemoteServerState {
             };
             if !ok {
                 if !client.removed.swap(true, Ordering::Relaxed) {
-                    let _ = count_arc.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                        Some(c.saturating_sub(1))
-                    });
+                    atomic_saturating_dec(&count_arc, Ordering::Relaxed, Ordering::Relaxed);
                 }
                 if let Ok(s) = client.writer.lock() {
                     let _ = s.shutdown(Shutdown::Both);
@@ -476,20 +481,20 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 fn detect_lan_ips() -> Vec<String> {
     let mut ips: Vec<String> = Vec::new();
-    let mut excluded_virtual: Vec<String> = Vec::new();
-
     // Prefer structured Windows adapter enumeration first so physical Wi-Fi/Ethernet
     // adapters with a default gateway outrank virtual/VPN adapters (WSL, Hyper-V, Tailscale).
     #[cfg(windows)]
-    {
+    let excluded_virtual: Vec<String> = {
         let (preferred, virtual_ips) = detect_windows_ipconfig_ipv4s();
         for ip in preferred {
             if is_usable_lan_ipv4(&ip) && !ips.contains(&ip) {
                 ips.push(ip);
             }
         }
-        excluded_virtual = virtual_ips;
-    }
+        virtual_ips
+    };
+    #[cfg(not(windows))]
+    let excluded_virtual: Vec<String> = Vec::new();
 
     // Probe common LAN/hotspot/internet routing targets (UDP connect sends zero packets).
     const PROBE_TARGETS: &[&str] = &[
@@ -1471,13 +1476,9 @@ fn handle_connection(
         list.retain(|c| c.id != client_id);
     }
     if !removed.swap(true, Ordering::Relaxed) {
-        let _ = client_count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-            Some(c.saturating_sub(1))
-        });
+        atomic_saturating_dec(&client_count, Ordering::Relaxed, Ordering::Relaxed);
     }
-    if let Ok(s) = writer.lock() {
-        let _ = s.shutdown(Shutdown::Both);
-    }
+    let _ = writer.lock().map(|s| s.shutdown(Shutdown::Both));
 }
 
 #[cfg(test)]
