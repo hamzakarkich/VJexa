@@ -1881,4 +1881,21 @@ mod tests {
         let wn = pneg.compute_next_wait_ms(-416_667, 100_000, 1.0);
         assert!((wn as i64 - 42).abs() <= 1, "negative pts wait={wn}");
     }
+
+    #[test]
+    fn hw_pts_pacer_resets_cleanly_on_loop_wrap_and_large_pts_jump() {
+        let mut p = HwPtsPacer::new(30, 1);
+        let _ = p.compute_next_wait_ms(0, 0, 1.0);
+        let _ = p.compute_next_wait_ms(29_666_667, 29_666_667, 1.0);
+        // Loop wrap back to 0 must re-anchor and return a normal ~33ms frame delay.
+        let wrap_wait = p.compute_next_wait_ms(0, 29_700_000, 1.0);
+        assert!((wrap_wait as i64 - 33).abs() <= 1, "loop wrap wait={wrap_wait}");
+        // Huge forward PTS jump (>2s) must also re-anchor and never exceed 100ms.
+        let jump_wait = p.compute_next_wait_ms(100_000_000, 29_733_000, 1.0);
+        assert!((jump_wait as i64 - 33).abs() <= 1, "large jump wait={jump_wait}");
+        assert!(jump_wait <= 100);
+        // Severely late wall clock (>250ms behind) must re-anchor instead of rushing.
+        let late_wait = p.compute_next_wait_ms(100_033_333, 35_000_000, 1.0);
+        assert!((late_wait as i64 - 33).abs() <= 1, "late resume wait={late_wait}");
+    }
 }

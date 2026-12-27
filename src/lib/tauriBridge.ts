@@ -189,6 +189,8 @@ interface RawNativeRendererStatus {
   ndi_error?: string | null;
   hw_decode_verified?: boolean;
   hw_active_sources?: number;
+  hw_eof_sources?: number;
+  hw_max_watchdog_empty_polls?: number;
   hw_failed_paths?: string[];
   hw_fallback_reason?: string | null;
   active_video_backend?: string | null;
@@ -228,6 +230,8 @@ function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDi
     ndiError: raw.ndi_error ?? null,
     hwDecodeVerified: Boolean(raw.hw_decode_verified),
     hwActiveSources: raw.hw_active_sources ?? 0,
+    hwEofSources: raw.hw_eof_sources ?? 0,
+    hwMaxWatchdogEmptyPolls: raw.hw_max_watchdog_empty_polls ?? 0,
     hwFailedPaths: Array.isArray(raw.hw_failed_paths) ? raw.hw_failed_paths : [],
     hwFallbackReason: raw.hw_fallback_reason ?? null,
     activeVideoBackend: raw.active_video_backend ?? null,

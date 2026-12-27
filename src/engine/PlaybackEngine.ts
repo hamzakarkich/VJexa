@@ -138,6 +138,8 @@ export class PlaybackEngine {
   >();
   private reloadingLayerIds = new Set<string>();
   private mirroredSuspendedLayerIds = new Set<string>();
+  private suppressPauseEventUntil = new Map<string, number>();
+  private mirrorClockLastTickMs = new Map<string, number>();
   private lastBroadcastSignature = '';
   private filterCache = new Map<string, { key: string; value: string }>();
   private audioAnalyser = new MediaElementAudioAnalyser();
@@ -377,12 +379,62 @@ export class PlaybackEngine {
         if (!el || typeof HTMLMediaElement === 'undefined' || !(el instanceof HTMLMediaElement)) {
           continue;
         }
-        if (
-          this.reloadingLayerIds.has(layer.id) ||
-          (layer.mediaType === 'video' && this.mirroredSuspendedLayerIds.has(layer.id))
-        ) {
+        if (this.reloadingLayerIds.has(layer.id)) {
           continue;
         }
+        if (layer.mediaType === 'video' && this.mirroredSuspendedLayerIds.has(layer.id)) {
+          // Keep logical positionMs advancing smoothly while local WebView2 <video> decode is suspended
+          // so timelines, loop boundaries, and non-looping clip end states stay accurate without needing Space.
+          const prevTickMs = this.mirrorClockLastTickMs.get(layer.id) ?? tickNowMs;
+          this.mirrorClockLastTickMs.set(layer.id, tickNowMs);
+          if (layer.playing && !layer.ended && !this.blackout) {
+            const dtMs = Math.max(0, Math.min(1000, tickNowMs - prevTickMs));
+            const speed = normalizeSpeed(layer.speed);
+            const inSec =
+              typeof layer.inPointSec === 'number' && layer.inPointSec >= 0 ? layer.inPointSec : 0;
+            const inMs = Math.max(0, Math.floor(inSec * 1000));
+            const rawOutSec =
+              typeof layer.outPointSec === 'number' && layer.outPointSec > inSec + 0.1
+                ? layer.outPointSec
+                : Number.isFinite(el.duration) && el.duration > 0
+                ? el.duration
+                : 0;
+            const effectiveOutMs =
+              rawOutSec > inSec + 0.1
+                ? Math.floor(rawOutSec * 1000)
+                : layer.durationMs > inMs + 100
+                ? layer.durationMs
+                : 0;
+            let nextPosMs = Math.max(inMs, layer.positionMs + dtMs * speed);
+            if (effectiveOutMs > inMs + 100 && nextPosMs >= effectiveOutMs) {
+              if (layer.loop) {
+                const spanMs = Math.max(100, effectiveOutMs - inMs);
+                nextPosMs = inMs + ((nextPosMs - effectiveOutMs) % spanMs);
+              } else {
+                nextPosMs = effectiveOutMs;
+                layer.playing = false;
+                layer.ended = true;
+                stateChanged = true;
+              }
+            }
+            const roundedPos = Math.floor(nextPosMs);
+            if (Math.abs(roundedPos - layer.positionMs) > 0) {
+              layer.positionMs = roundedPos;
+              changed = true;
+            }
+            const durMs =
+              Number.isFinite(el.duration) && el.duration > 0
+                ? Math.floor(el.duration * 1000)
+                : layer.durationMs;
+            if (durMs > 0 && durMs !== layer.durationMs) {
+              layer.durationMs = durMs;
+              changed = true;
+              stateChanged = true;
+            }
+          }
+          continue;
+        }
+        this.mirrorClockLastTickMs.delete(layer.id);
         // Enforce custom in/out loop points when configured
         const inSec = typeof layer.inPointSec === 'number' && layer.inPointSec >= 0 ? layer.inPointSec : 0;
         const rawOut =
@@ -1114,7 +1166,7 @@ export class PlaybackEngine {
         video.addEventListener(
           'pause',
           () => {
-            if (this.reloadingLayerIds.has(layerId)) return;
+            if (this.isPauseEventSuppressed(layerId)) return;
             const cur = this.layers.find((l) => l.id === layerId);
             if (cur) {
               cur.playing = false;
@@ -1127,17 +1179,34 @@ export class PlaybackEngine {
         video.addEventListener(
           'ended',
           () => {
+            if (this.mirroredSuspendedLayerIds.has(layerId)) return;
             const cur = this.layers.find((l) => l.id === layerId);
-            if (cur && !cur.loop) {
-              // Hold the final decoded video frame on screen until stopped or re-triggered
-              cur.playing = false;
-              cur.ended = true;
-              if (Number.isFinite(video.duration) && video.duration > 0) {
-                cur.durationMs = Math.floor(video.duration * 1000);
-                cur.positionMs = cur.durationMs;
+            if (!cur) return;
+            if (cur.loop) {
+              const restartSec =
+                typeof cur.inPointSec === 'number' && cur.inPointSec > 0 ? cur.inPointSec : 0;
+              try {
+                video.currentTime = restartSec;
+              } catch {
+                // ignore seek race on loop wrap
+              }
+              cur.positionMs = Math.floor(restartSec * 1000);
+              cur.ended = false;
+              if (!this.blackout) {
+                cur.playing = true;
+                video.play?.()?.catch?.(() => {});
               }
               this.emit();
+              return;
             }
+            // Hold the final decoded video frame on screen until stopped or re-triggered
+            cur.playing = false;
+            cur.ended = true;
+            if (Number.isFinite(video.duration) && video.duration > 0) {
+              cur.durationMs = Math.floor(video.duration * 1000);
+              cur.positionMs = cur.durationMs;
+            }
+            this.emit();
           },
           { signal }
         );
@@ -1182,7 +1251,14 @@ export class PlaybackEngine {
           'canplay',
           () => {
             const cur = this.layers.find((l) => l.id === layerId);
-            if (cur && cur.playing && !cur.ended && !this.blackout && video.paused) {
+            if (
+              cur &&
+              cur.playing &&
+              !cur.ended &&
+              !this.blackout &&
+              !this.mirroredSuspendedLayerIds.has(layerId) &&
+              video.paused
+            ) {
               video.play?.()?.catch?.(() => {});
             }
             emitFrameReady();
@@ -1193,6 +1269,7 @@ export class PlaybackEngine {
 
         // Track buffering/stalling events so recovery kicks in promptly on WebView2 asset.localhost
         const onBuffering = () => {
+          if (this.mirroredSuspendedLayerIds.has(layerId)) return;
           const cur = this.layers.find((l) => l.id === layerId);
           if (!cur || !cur.playing || cur.ended || this.blackout) return;
           if (!this.videoProgress.has(layerId)) {
@@ -1212,6 +1289,9 @@ export class PlaybackEngine {
           () => {
             this.reloadingLayerIds.delete(layerId);
             if (!this.elements.has(layerId)) return;
+            // When Native D3D11 is actively decoding this layer, ignore WebView2 DOM decode/protocol errors
+            // so a hidden suspended <video> element cannot kill live Output Screen 2 playback.
+            if (this.mirroredSuspendedLayerIds.has(layerId)) return;
             this.totalErrors += 1;
             const code = video.error?.code;
             const reason =
@@ -1236,6 +1316,7 @@ export class PlaybackEngine {
           if (playPromise && typeof playPromise.catch === 'function') {
             playPromise.catch((err: unknown) => {
               if (!this.elements.has(layerId)) return;
+              if (this.mirroredSuspendedLayerIds.has(layerId)) return;
               const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
               if (name === 'NotAllowedError' && !video.muted) {
                 video.muted = true;
@@ -1305,6 +1386,7 @@ export class PlaybackEngine {
             'pause',
             () => {
               if (this.elements.get(layerId) !== audio) return;
+              if (this.isPauseEventSuppressed(layerId)) return;
               const cur = this.layers.find((l) => l.id === layerId);
               if (cur) {
                 cur.playing = false;
@@ -1318,15 +1400,31 @@ export class PlaybackEngine {
             () => {
               if (this.elements.get(layerId) !== audio) return;
               const cur = this.layers.find((l) => l.id === layerId);
-              if (cur && !cur.loop) {
-                cur.playing = false;
-                cur.ended = true;
-                if (Number.isFinite(audio.duration) && audio.duration > 0) {
-                  cur.durationMs = Math.floor(audio.duration * 1000);
-                  cur.positionMs = cur.durationMs;
+              if (!cur) return;
+              if (cur.loop) {
+                const restartSec =
+                  typeof cur.inPointSec === 'number' && cur.inPointSec > 0 ? cur.inPointSec : 0;
+                try {
+                  audio.currentTime = restartSec;
+                } catch {
+                  // ignore seek race on audio loop wrap
+                }
+                cur.positionMs = Math.floor(restartSec * 1000);
+                cur.ended = false;
+                if (!this.blackout) {
+                  cur.playing = true;
+                  audio.play?.()?.catch?.(() => {});
                 }
                 this.emit();
+                return;
               }
+              cur.playing = false;
+              cur.ended = true;
+              if (Number.isFinite(audio.duration) && audio.duration > 0) {
+                cur.durationMs = Math.floor(audio.duration * 1000);
+                cur.positionMs = cur.durationMs;
+              }
+              this.emit();
             },
             { signal: elSignal }
           );
@@ -2066,6 +2164,7 @@ export class PlaybackEngine {
           layer.playing = true;
         }
       } else {
+        this.suppressPauseEventUntil.delete(layerId);
         el.pause?.();
         layer.playing = false;
       }
@@ -2156,7 +2255,12 @@ export class PlaybackEngine {
         continue;
       }
       const el = this.elements.get(id);
-      if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
+      if (
+        el &&
+        !this.mirroredSuspendedLayerIds.has(id) &&
+        typeof HTMLMediaElement !== 'undefined' &&
+        el instanceof HTMLMediaElement
+      ) {
         el.play?.()?.catch?.(() => {});
       }
       layer.playing = true;
@@ -2199,6 +2303,8 @@ export class PlaybackEngine {
     this.videoProgress.delete(layerId);
     this.reloadingLayerIds.delete(layerId);
     this.mirroredSuspendedLayerIds.delete(layerId);
+    this.suppressPauseEventUntil.delete(layerId);
+    this.mirrorClockLastTickMs.delete(layerId);
     this.heldPlayingLayerIds = this.heldPlayingLayerIds.filter((id) => id !== layerId);
     this.layerSeekSeq.delete(layerId);
     this.filterCache.delete(layerId);
@@ -2803,8 +2909,21 @@ export class PlaybackEngine {
    * Never modifies `layer.playing`, never pauses audio layers, and smoothly resumes local
    * playback when a layer leaves the suspended set (fallback, close, camera active, etc.).
    */
+  private isPauseEventSuppressed(layerId: string): boolean {
+    if (this.reloadingLayerIds.has(layerId) || this.mirroredSuspendedLayerIds.has(layerId)) {
+      return true;
+    }
+    const until = this.suppressPauseEventUntil.get(layerId);
+    if (until === undefined) return false;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (until > nowMs) return true;
+    this.suppressPauseEventUntil.delete(layerId);
+    return false;
+  }
+
   public setMirroredLayerSuspend(layerIds: Iterable<string>): void {
     const next = new Set<string>();
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     for (const id of layerIds) {
       const layer = this.layers.find((l) => l.id === id);
       if (layer && layer.mediaType === 'video') {
@@ -2818,6 +2937,7 @@ export class PlaybackEngine {
       const layer = this.layers.find((l) => l.id === id);
       const el = this.elements.get(id);
       this.videoProgress.delete(id);
+      this.mirrorClockLastTickMs.delete(id);
       if (
         layer &&
         layer.mediaType === 'video' &&
@@ -2836,7 +2956,20 @@ export class PlaybackEngine {
           }
         }
         if (layer.playing && !layer.ended && !this.blackout) {
-          el.play?.()?.catch?.(() => {});
+          const resumePromise = el.play?.();
+          if (resumePromise && typeof resumePromise.catch === 'function') {
+            resumePromise.catch((err: unknown) => {
+              if (this.elements.get(id) !== el || this.mirroredSuspendedLayerIds.has(id)) return;
+              const name =
+                err && typeof err === 'object' && 'name' in err
+                  ? String((err as { name: unknown }).name)
+                  : '';
+              if (name === 'NotAllowedError' && !el.muted) {
+                el.muted = true;
+                el.play?.()?.catch?.(() => {});
+              }
+            });
+          }
         }
       }
     }
@@ -2846,8 +2979,11 @@ export class PlaybackEngine {
       if (this.mirroredSuspendedLayerIds.has(id)) continue;
       const el = this.elements.get(id);
       this.videoProgress.delete(id);
+      this.mirrorClockLastTickMs.set(id, nowMs);
       if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
         if (!el.paused) {
+          // Guard against the asynchronous DOM 'pause' event triggered by el.pause() below.
+          this.suppressPauseEventUntil.set(id, nowMs + 350);
           try {
             el.pause();
           } catch {
@@ -2870,6 +3006,8 @@ export class PlaybackEngine {
     this.videoProgress.clear();
     this.reloadingLayerIds.clear();
     this.mirroredSuspendedLayerIds.clear();
+    this.suppressPauseEventUntil.clear();
+    this.mirrorClockLastTickMs.clear();
     this.nativeAudioSuppressedLayerId = null;
     this.externalVisualizerFrames.clear();
     this.layerSeekSeq.clear();

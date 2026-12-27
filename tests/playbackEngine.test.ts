@@ -556,4 +556,208 @@ describe('PlaybackEngine', () => {
     engine.dispose();
     host.remove();
   });
+
+  it('ignores async DOM pause, ended, error, waiting, and play rejections while mirrored-suspended and within grace window', async () => {
+    vi.useFakeTimers();
+    try {
+      const layer = engine.triggerClip(
+        { ...makeClip('mirror-race', 'video'), loop: true, durationSec: 5 },
+        'http://asset.localhost/C%3A%5Cshow.mp4'
+      );
+      const videoEl = host.querySelector('video')!;
+      let paused = false;
+      const playSpy = vi.fn(() => {
+        paused = false;
+        return Promise.resolve();
+      });
+      const pauseSpy = vi.fn(() => {
+        paused = true;
+        // Simulate async DOM pause event arriving after setMirroredLayerSuspend returns.
+        setTimeout(() => {
+          videoEl.dispatchEvent(new Event('pause'));
+        }, 16);
+      });
+
+      Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => paused });
+      Object.defineProperty(videoEl, 'ended', { configurable: true, get: () => false });
+      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => 5 });
+      videoEl.play = playSpy;
+      videoEl.pause = pauseSpy;
+
+      // Enter suspend (triggers el.pause() -> delayed 'pause' event).
+      engine.setMirroredLayerSuspend([layer.id]);
+      expect(pauseSpy).toHaveBeenCalledTimes(1);
+      expect(engine.getLayers()[0].playing).toBe(true);
+
+      // Even if the layer briefly leaves suspend BEFORE the delayed 'pause' event lands,
+      // the grace window prevents flipping logical playing to false.
+      vi.advanceTimersByTime(10);
+      engine.setMirroredLayerSuspend([]);
+      vi.advanceTimersByTime(20);
+      expect(engine.getLayers()[0].playing).toBe(true);
+
+      // Re-suspend and fire ended / waiting / stalled / error / canplay — none may stop or kill the layer.
+      engine.setMirroredLayerSuspend([layer.id]);
+      const playCallsWhileSuspended = playSpy.mock.calls.length;
+      videoEl.dispatchEvent(new Event('ended'));
+      videoEl.dispatchEvent(new Event('waiting'));
+      videoEl.dispatchEvent(new Event('stalled'));
+      videoEl.dispatchEvent(new Event('error'));
+      videoEl.dispatchEvent(new Event('canplay'));
+      expect(engine.getLayers()).toHaveLength(1);
+      expect(engine.getLayers()[0].playing).toBe(true);
+      expect(engine.getLayers()[0].ended).toBe(false);
+      // canplay while suspended must NOT restart local decode.
+      expect(playSpy.mock.calls.length).toBe(playCallsWhileSuspended);
+
+      // resumeByIds while suspended must keep playing=true without calling el.play().
+      engine.resumeByIds([layer.id]);
+      expect(engine.getLayers()[0].playing).toBe(true);
+      expect(playSpy.mock.calls.length).toBe(playCallsWhileSuspended);
+
+      // Intentional user pause via togglePlayPause MUST clear grace window and pause immediately.
+      engine.togglePlayPause(layer.id);
+      expect(engine.getLayers()[0].playing).toBe(false);
+    } finally {
+      engine.dispose();
+      host.remove();
+      vi.useRealTimers();
+    }
+  });
+
+  it('advances positionMs and wraps loops continuously while mirrored-suspended without needing Space', () => {
+    vi.useFakeTimers();
+    try {
+      const layer = engine.triggerClip(
+        { ...makeClip('mirror-loop', 'video'), loop: true, inPointSec: 1, outPointSec: 3, durationSec: 10 },
+        'http://asset.localhost/C%3A%5Cloop.mp4'
+      );
+      const videoEl = host.querySelector('video')!;
+      let paused = false;
+      Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => paused });
+      Object.defineProperty(videoEl, 'ended', { configurable: true, get: () => false });
+      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => 10 });
+      videoEl.pause = () => {
+        paused = true;
+      };
+      videoEl.play = () => {
+        paused = false;
+        return Promise.resolve();
+      };
+
+      engine.setMirroredLayerSuspend([layer.id]);
+      engine.startClock();
+
+      // Advance 2.5s (across 2s loop window 1s..3s) — should stay playing and wrap cleanly into [1000, 3000).
+      vi.advanceTimersByTime(2500);
+      const afterWrap = engine.getLayers()[0];
+      expect(afterWrap.playing).toBe(true);
+      expect(afterWrap.ended).toBe(false);
+      expect(afterWrap.positionMs).toBeGreaterThanOrEqual(1000);
+      expect(afterWrap.positionMs).toBeLessThan(3000);
+
+      // Unrelated effect/volume/opacity updates must NEVER bump seekSeq or pause playback.
+      const seekSeqBefore = engine.getLayerSeekSeq(layer.id);
+      engine.updateLayer(layer.id, { volume: 40, opacity: 75, effects: { brightness: 120 } });
+      expect(engine.getLayerSeekSeq(layer.id)).toBe(seekSeqBefore);
+      expect(engine.getLayers()[0].playing).toBe(true);
+    } finally {
+      engine.dispose();
+      host.remove();
+      vi.useRealTimers();
+    }
+  });
+
+  it('auto-loops video and audio elements if ended fires unexpectedly while loop=true', () => {
+    const vid = engine.triggerClip(
+      { ...makeClip('unexpected-ended-v', 'video'), loop: true, inPointSec: 2 },
+      'http://asset.localhost/C%3A%5Cauto.mp4'
+    );
+    const videoEl = host.querySelector('video')!;
+    let vCurrentTime = 9.9;
+    const vPlaySpy = vi.fn(() => Promise.resolve());
+    Object.defineProperty(videoEl, 'currentTime', {
+      configurable: true,
+      get: () => vCurrentTime,
+      set: (v: number) => {
+        vCurrentTime = v;
+      },
+    });
+    videoEl.play = vPlaySpy;
+    videoEl.dispatchEvent(new Event('ended'));
+    expect(vCurrentTime).toBe(2);
+    expect(engine.getLayers().find((l) => l.id === vid.id)?.playing).toBe(true);
+    expect(engine.getLayers().find((l) => l.id === vid.id)?.ended).toBe(false);
+    expect(vPlaySpy).toHaveBeenCalled();
+
+    engine.setParallel(true);
+    const aud = engine.triggerClip(
+      {
+        ...makeClip('unexpected-ended-a', 'video'),
+        mediaType: 'audio',
+        extension: '.mp3',
+        path: 'C:\\Media\\loop.mp3',
+        loop: true,
+        inPointSec: 1.5,
+      },
+      'blob:mock-loop-audio'
+    );
+    const audioEl = host.querySelector('audio')!;
+    let aCurrentTime = 12;
+    const aPlaySpy = vi.fn(() => Promise.resolve());
+    Object.defineProperty(audioEl, 'currentTime', {
+      configurable: true,
+      get: () => aCurrentTime,
+      set: (v: number) => {
+        aCurrentTime = v;
+      },
+    });
+    audioEl.play = aPlaySpy;
+    audioEl.dispatchEvent(new Event('ended'));
+    expect(aCurrentTime).toBe(1.5);
+    expect(engine.getLayers().find((l) => l.id === aud.id)?.playing).toBe(true);
+    expect(engine.getLayers().find((l) => l.id === aud.id)?.ended).toBe(false);
+    expect(aPlaySpy).toHaveBeenCalled();
+
+    engine.dispose();
+    host.remove();
+  });
+
+  it('retries muted on NotAllowedError when leaving mirrored suspend so playing state is preserved', async () => {
+    const layer = engine.triggerClip(
+      { ...makeClip('mirror-resume-mute', 'video'), loop: true },
+      'http://asset.localhost/C%3A%5Cresume.mp4'
+    );
+    const videoEl = host.querySelector('video')!;
+    let paused = false;
+    let calls = 0;
+    Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => paused });
+    videoEl.pause = () => {
+      paused = true;
+    };
+    videoEl.play = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error('blocked');
+        err.name = 'NotAllowedError';
+        return Promise.reject(err);
+      }
+      paused = false;
+      return Promise.resolve();
+    });
+
+    engine.setMirroredLayerSuspend([layer.id]);
+    expect(videoEl.muted).toBe(false);
+
+    engine.setMirroredLayerSuspend([]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(videoEl.muted).toBe(true);
+    expect(videoEl.play).toHaveBeenCalledTimes(2);
+    expect(engine.getLayers()[0].playing).toBe(true);
+
+    engine.dispose();
+    host.remove();
+  });
 });

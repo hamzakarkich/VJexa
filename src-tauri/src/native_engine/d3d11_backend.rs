@@ -56,6 +56,24 @@ pub fn should_poll_hw_mf(hw_mf_requested: bool, has_frame_queue: bool) -> bool {
     hw_mf_requested || !has_frame_queue
 }
 
+/// Bounds any hardware frame-pacer sleep interval so a rogue PTS or speed spike
+/// can never stall rendering for seconds.
+pub fn clamp_hw_next_frame_wait_ms(wait_ms: u64) -> u64 {
+    wait_ms.clamp(1, 100)
+}
+
+/// Returns `true` only when a binding carries a strictly newer explicit user seek sequence.
+/// Routine effect/volume/opacity/audioMod binding updates must never re-seek or reset pacers.
+pub fn should_queue_layer_seek(prev_seq: u64, next_seq: u64) -> bool {
+    next_seq > 0 && next_seq > prev_seq
+}
+
+/// Returns `true` when a looping source unexpectedly reports EOF (for instance right after
+/// a loop-mode toggle or retry boundary) and should be auto-reseeked instead of stalling.
+pub fn should_auto_reseek_loop_eof(is_looping: bool, last_eof: bool) -> bool {
+    is_looping && last_eof
+}
+
 /// Configuration for the opt-in Single-Decode Native Preview Mirror (`D3D11 -> Preview Monitor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -552,6 +570,10 @@ pub struct NativeRendererStatus {
     #[serde(default)]
     pub hw_active_sources: usize,
     #[serde(default)]
+    pub hw_eof_sources: usize,
+    #[serde(default)]
+    pub hw_max_watchdog_empty_polls: u32,
+    #[serde(default)]
     pub hw_failed_paths: Vec<String>,
     #[serde(default)]
     pub hw_fallback_reason: Option<String>,
@@ -890,8 +912,8 @@ mod win_impl {
     #[cfg(feature = "d3d11va-mf")]
     use crate::native_engine::d3d11va_decoder::{
         mf_win::{try_activate_hw_reader_detailed, D3d11vaFrame, MfHwReader},
-        D3d11vaDecoderPool, D3d11vaSurfaceFormat, HwFallbackReason, HwPtsPacer,
-        HwStuckWatchdog, HW_STUCK_HARD_MIN_POLLS, HW_STUCK_HARD_TIMEOUT_MS,
+        resolve_loop_restart_100ns, D3d11vaDecoderPool, D3d11vaSurfaceFormat, HwFallbackReason,
+        HwPtsPacer, HwStuckWatchdog, HW_STUCK_HARD_MIN_POLLS, HW_STUCK_HARD_TIMEOUT_MS,
         HW_STUCK_MAX_ELAPSED_MS, HW_STUCK_MAX_EMPTY_POLLS,
     };
     #[cfg(feature = "native-directwrite")]
@@ -3733,6 +3755,30 @@ mod win_impl {
         }
 
         #[cfg(feature = "d3d11va-mf")]
+        fn hw_eof_sources(&self) -> usize {
+            self.hw_sources.values().filter(|e| e.eof_reached).count()
+        }
+
+        #[cfg(not(feature = "d3d11va-mf"))]
+        fn hw_eof_sources(&self) -> usize {
+            0
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn hw_max_watchdog_empty_polls(&self) -> u32 {
+            self.hw_sources
+                .values()
+                .map(|e| e.stuck_watchdog.consecutive_empty_polls)
+                .max()
+                .unwrap_or(0)
+        }
+
+        #[cfg(not(feature = "d3d11va-mf"))]
+        fn hw_max_watchdog_empty_polls(&self) -> u32 {
+            0
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
         fn hw_failed_paths_snapshot(&self) -> Vec<String> {
             let mut v: Vec<String> = self.hw_failed_paths.iter().cloned().collect();
             v.sort();
@@ -4141,6 +4187,24 @@ mod win_impl {
                     return HwPollResult::Waiting;
                 } else if entry.eof_reached && desired_loop == LoopMode::Once {
                     return HwPollResult::Ended;
+                } else if should_auto_reseek_loop_eof(
+                    desired_loop != LoopMode::Once,
+                    entry.reader.last_eof(),
+                ) {
+                    // Self-heal looping clips that latched EOF across loop-toggle or retry boundaries
+                    // without requiring the user to press Space.
+                    let restart_100ns =
+                        resolve_loop_restart_100ns(entry.reader.duration_100ns(), desired_loop)
+                            .unwrap_or(0);
+                    entry.pacer.reset();
+                    entry.stuck_watchdog.reset();
+                    entry.stall_started_at = None;
+                    entry.eof_reached = false;
+                    entry.next_frame_at = now;
+                    match entry.reader.seek_100ns(restart_100ns) {
+                        Ok(()) => entry.reader.read_next_frame(),
+                        Err(reason) => Err(reason),
+                    }
                 } else if now < entry.next_frame_at {
                     return HwPollResult::Waiting;
                 } else {
@@ -4268,10 +4332,12 @@ mod win_impl {
                                 let now_wall_us =
                                     now.saturating_duration_since(entry.wall_origin).as_micros()
                                         as u64;
-                                let wait_ms = entry.pacer.compute_next_wait_ms(
-                                    hw.pts_100ns,
-                                    now_wall_us,
-                                    safe_speed,
+                                let wait_ms = clamp_hw_next_frame_wait_ms(
+                                    entry.pacer.compute_next_wait_ms(
+                                        hw.pts_100ns,
+                                        now_wall_us,
+                                        safe_speed,
+                                    ),
                                 );
                                 entry.next_frame_at = now + Duration::from_millis(wait_ms);
                             }
@@ -4297,6 +4363,23 @@ mod win_impl {
                             entry.stuck_watchdog.reset();
                             entry.stall_started_at = None;
                             return HwPollResult::Ended;
+                        }
+                        if should_auto_reseek_loop_eof(
+                            desired_loop != LoopMode::Once,
+                            entry.reader.last_eof(),
+                        ) {
+                            let restart_100ns = resolve_loop_restart_100ns(
+                                entry.reader.duration_100ns(),
+                                desired_loop,
+                            )
+                            .unwrap_or(0);
+                            entry.eof_reached = false;
+                            entry.pacer.reset();
+                            entry.stuck_watchdog.reset();
+                            entry.stall_started_at = None;
+                            entry.next_frame_at = now;
+                            entry.pending_seek_100ns = Some(restart_100ns);
+                            return HwPollResult::Waiting;
                         }
                         if playing {
                             let started = *entry.stall_started_at.get_or_insert(now);
@@ -4819,6 +4902,8 @@ mod win_impl {
                 s.ndi_active = false;
                 s.ndi_error = None;
                 s.hw_active_sources = 0;
+                s.hw_eof_sources = 0;
+                s.hw_max_watchdog_empty_polls = 0;
                 s.hw_decode_verified = false;
                 s.active_video_backend = None;
                 s.decoded_width = 0;
@@ -5206,7 +5291,7 @@ mod win_impl {
                                             .get(&b.source_key)
                                             .copied()
                                             .unwrap_or(0);
-                                        if b.seek_seq > prev_seq {
+                                        if should_queue_layer_seek(prev_seq, b.seek_seq) {
                                             layer_seek_seqs.insert(b.source_key.clone(), b.seek_seq);
                                             #[cfg(feature = "d3d11va-mf")]
                                             p.queue_hw_seek_100ns_for_source(
@@ -5888,6 +5973,9 @@ mod win_impl {
                                                 s.surface_height = surface_h;
                                                 s.hw_decode_verified = true;
                                                 s.hw_active_sources = p.hw_active_sources();
+                                                s.hw_eof_sources = p.hw_eof_sources();
+                                                s.hw_max_watchdog_empty_polls =
+                                                    p.hw_max_watchdog_empty_polls();
                                                 s.hw_failed_paths = p.hw_failed_paths_snapshot();
                                                 s.hw_fallback_reason = p.hw_fallback_reason_snapshot();
                                                 s.vram_used_bytes = p.vram_used_bytes();
@@ -5908,6 +5996,9 @@ mod win_impl {
                                             if let Ok(mut s) = status.lock() {
                                                 let active = p.hw_active_sources();
                                                 s.hw_active_sources = active;
+                                                s.hw_eof_sources = p.hw_eof_sources();
+                                                s.hw_max_watchdog_empty_polls =
+                                                    p.hw_max_watchdog_empty_polls();
                                                 if active == 0 {
                                                     s.hw_decode_verified = false;
                                                 }
@@ -5920,6 +6011,9 @@ mod win_impl {
                                             if let Ok(mut s) = status.lock() {
                                                 let active = p.hw_active_sources();
                                                 s.hw_active_sources = active;
+                                                s.hw_eof_sources = p.hw_eof_sources();
+                                                s.hw_max_watchdog_empty_polls =
+                                                    p.hw_max_watchdog_empty_polls();
                                                 if active == 0 {
                                                     s.hw_decode_verified = false;
                                                 }
@@ -6093,6 +6187,8 @@ mod win_impl {
                                 p.sync_vram_accounting();
                                 let vram_used = p.vram_used_bytes();
                                 let hw_active = p.hw_active_sources();
+                                let hw_eof = p.hw_eof_sources();
+                                let hw_max_wd = p.hw_max_watchdog_empty_polls();
                                 let hw_failed = p.hw_failed_paths_snapshot();
                                 let hw_reason = p.hw_fallback_reason_snapshot();
                                 if let Ok(mut s) = status.lock() {
@@ -6104,6 +6200,8 @@ mod win_impl {
                                     s.ndi_active = io_state.ndi_active;
                                     s.ndi_error = io_state.ndi_error;
                                     s.hw_active_sources = hw_active;
+                                    s.hw_eof_sources = hw_eof;
+                                    s.hw_max_watchdog_empty_polls = hw_max_wd;
                                     if hw_active == 0 {
                                         s.hw_decode_verified = false;
                                     }
@@ -6126,6 +6224,8 @@ mod win_impl {
                                         s.spout_active = false;
                                         s.ndi_active = false;
                                         s.hw_active_sources = 0;
+                                        s.hw_eof_sources = 0;
+                                        s.hw_max_watchdog_empty_polls = 0;
                                         s.hw_decode_verified = false;
                                         s.hw_failed_paths.clear();
                                         s.hw_fallback_reason = None;
@@ -6960,5 +7060,30 @@ mod tests {
         assert!(should_poll_hw_mf(true, true));
         assert!(should_poll_hw_mf(false, false));
         assert!(!should_poll_hw_mf(false, true));
+    }
+
+    #[test]
+    fn clamp_hw_next_frame_wait_ms_bounds_pacer_delays() {
+        assert_eq!(clamp_hw_next_frame_wait_ms(0), 1);
+        assert_eq!(clamp_hw_next_frame_wait_ms(16), 16);
+        assert_eq!(clamp_hw_next_frame_wait_ms(100), 100);
+        assert_eq!(clamp_hw_next_frame_wait_ms(5_000), 100);
+    }
+
+    #[test]
+    fn should_queue_layer_seek_ignores_unrelated_binding_updates() {
+        assert!(!should_queue_layer_seek(0, 0));
+        assert!(!should_queue_layer_seek(3, 3));
+        assert!(!should_queue_layer_seek(4, 2));
+        assert!(should_queue_layer_seek(0, 1));
+        assert!(should_queue_layer_seek(3, 4));
+    }
+
+    #[test]
+    fn should_auto_reseek_loop_eof_never_latches_looping_clips() {
+        assert!(!should_auto_reseek_loop_eof(false, false));
+        assert!(!should_auto_reseek_loop_eof(false, true));
+        assert!(!should_auto_reseek_loop_eof(true, false));
+        assert!(should_auto_reseek_loop_eof(true, true));
     }
 }

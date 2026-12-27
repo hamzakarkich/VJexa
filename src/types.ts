@@ -309,6 +309,8 @@ export interface NativeRendererDiagnostics {
   ndiError?: string | null;
   hwDecodeVerified?: boolean;
   hwActiveSources?: number;
+  hwEofSources?: number;
+  hwMaxWatchdogEmptyPolls?: number;
   hwFailedPaths?: string[];
   hwFallbackReason?: string | null;
   activeVideoBackend?: string | null;
