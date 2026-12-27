@@ -2,6 +2,16 @@ import { useEffect, useRef } from 'react';
 import type { PlaybackEngine } from '../engine/PlaybackEngine';
 import type { FitMode } from '../types';
 import { createVsyncRenderScheduler } from '../lib/imageOutput';
+import {
+  acceptMirrorFrame,
+  createPreviewMirrorState,
+  evaluateMirrorHealth,
+  setMirrorEnabled,
+} from '../lib/previewMirror';
+import {
+  nativeRendererGetPreviewFrame,
+  nativeRendererSetPreviewMirror,
+} from '../lib/tauriBridge';
 import { WebGLCompositor } from '../lib/webglCompositor';
 
 interface SceneCanvasProps {
@@ -13,6 +23,12 @@ interface SceneCanvasProps {
   maxWidth?: number;
   maxHeight?: number;
   className?: string;
+  /** Opt-in: mirror final composited D3D11 backbuffer frames into this Preview Monitor. */
+  nativeMirrorActive?: boolean;
+  nativeMirrorMaxWidth?: number;
+  nativeMirrorMaxHeight?: number;
+  nativeMirrorFpsCap?: number;
+  onNativeMirrorHealthChange?: (healthy: boolean) => void;
 }
 
 /**
@@ -22,6 +38,9 @@ interface SceneCanvasProps {
  *   `createVsyncRenderScheduler` (eliminating multi-video rVFC redraw storms).
  * - Uses the GPU `WebGLCompositor` when 2+ visible layers are active, with automatic
  *   transparent fallback to Canvas2D if WebGL is unavailable or context is lost.
+ * - When `nativeMirrorActive` is true on Preview Monitor, displays throttled mirrored
+ *   frames from the native D3D11 presenter so videos decode once instead of twice,
+ *   automatically falling back to local WebGL/Canvas2D if frames stop arriving.
  * - Pauses completely while the window is hidden/minimized and honors `previewFpsCap`.
  */
 export function SceneCanvas({
@@ -33,6 +52,11 @@ export function SceneCanvas({
   maxWidth = 3840,
   maxHeight = 2160,
   className = '',
+  nativeMirrorActive = false,
+  nativeMirrorMaxWidth = 0,
+  nativeMirrorMaxHeight = 0,
+  nativeMirrorFpsCap = 0,
+  onNativeMirrorHealthChange,
 }: SceneCanvasProps) {
   const canvas2dRef = useRef<HTMLCanvasElement | null>(null);
   const canvasGlRef = useRef<HTMLCanvasElement | null>(null);
@@ -40,6 +64,10 @@ export function SceneCanvas({
   const glDisabledRef = useRef(false);
   const activeBackendRef = useRef<'webgl' | 'canvas2d'>('canvas2d');
   const scheduleDirtyRef = useRef<() => void>(() => {});
+  const mirrorHealthCbRef = useRef(onNativeMirrorHealthChange);
+  mirrorHealthCbRef.current = onNativeMirrorHealthChange;
+  const mirrorStateRef = useRef(createPreviewMirrorState());
+  const mirrorServingRef = useRef(false);
 
   const safeW = Math.max(320, Math.min(Math.max(320, maxWidth), Math.round(width)));
   const safeH = Math.max(180, Math.min(Math.max(180, maxHeight), Math.round(height)));
@@ -50,6 +78,128 @@ export function SceneCanvas({
       glCompositorRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    let pollTimer: number | null = null;
+    let inFlight = false;
+    let decodeSeq = 0;
+
+    const notifyHealth = (healthy: boolean) => {
+      if (mirrorServingRef.current === healthy) return;
+      mirrorServingRef.current = healthy;
+      mirrorHealthCbRef.current?.(healthy);
+      if (!healthy && active) {
+        scheduleDirtyRef.current();
+      }
+    };
+
+    if (!nativeMirrorActive) {
+      mirrorStateRef.current = setMirrorEnabled(mirrorStateRef.current, false, Date.now());
+      notifyHealth(false);
+      void nativeRendererSetPreviewMirror(false);
+      return;
+    }
+
+    const nowInit = Date.now();
+    mirrorStateRef.current = setMirrorEnabled(mirrorStateRef.current, true, nowInit);
+    void nativeRendererSetPreviewMirror(
+      true,
+      nativeMirrorMaxWidth,
+      nativeMirrorMaxHeight,
+      nativeMirrorFpsCap
+    );
+
+    const drawMirroredDataUrl = (dataUrl: string, seq: number, frameW: number, frameH: number) => {
+      if (typeof Image === 'undefined') return;
+      const img = new Image();
+      img.decoding = 'async';
+      img.onload = () => {
+        if (!active || !mirrorStateRef.current.enabled || seq < decodeSeq) return;
+        decodeSeq = seq;
+        const c2d = canvas2dRef.current;
+        const cgl = canvasGlRef.current;
+        if (!c2d) return;
+        const ctx = c2d.getContext('2d');
+        if (!ctx) return;
+        if (activeBackendRef.current !== 'canvas2d') {
+          activeBackendRef.current = 'canvas2d';
+          c2d.style.display = 'block';
+          if (cgl) cgl.style.display = 'none';
+        }
+        const cw = c2d.width;
+        const ch = c2d.height;
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, cw, ch);
+        const srcW = frameW > 0 ? frameW : img.naturalWidth || cw;
+        const srcH = frameH > 0 ? frameH : img.naturalHeight || ch;
+        const scale = Math.min(cw / srcW, ch / srcH);
+        const dw = Math.round(srcW * scale);
+        const dh = Math.round(srcH * scale);
+        const dx = Math.floor((cw - dw) / 2);
+        const dy = Math.floor((ch - dh) / 2);
+        ctx.drawImage(img, dx, dy, dw, dh);
+      };
+      img.src = dataUrl;
+    };
+
+    const pollIntervalMs =
+      nativeMirrorFpsCap > 0
+        ? Math.max(33, Math.round(1000 / Math.min(30, nativeMirrorFpsCap)))
+        : 50;
+
+    const tick = async () => {
+      if (!active) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const frame = await nativeRendererGetPreviewFrame(mirrorStateRef.current.lastSeq);
+        if (!active) return;
+        const now = Date.now();
+        const accepted = acceptMirrorFrame(mirrorStateRef.current, frame, now);
+        mirrorStateRef.current = accepted.state;
+        if (accepted.accepted && frame) {
+          drawMirroredDataUrl(frame.data_url, frame.seq, frame.width, frame.height);
+        }
+        const checked = evaluateMirrorHealth(
+          mirrorStateRef.current,
+          now,
+          engine.hasActiveMotion()
+        );
+        mirrorStateRef.current = checked.state;
+        notifyHealth(checked.useMirror);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void tick();
+    pollTimer = window.setInterval(() => {
+      void tick();
+    }, pollIntervalMs);
+
+    return () => {
+      active = false;
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
+      mirrorStateRef.current = setMirrorEnabled(mirrorStateRef.current, false, Date.now());
+      if (mirrorServingRef.current) {
+        mirrorServingRef.current = false;
+        mirrorHealthCbRef.current?.(false);
+      }
+      void nativeRendererSetPreviewMirror(false);
+    };
+  }, [
+    nativeMirrorActive,
+    nativeMirrorMaxWidth,
+    nativeMirrorMaxHeight,
+    nativeMirrorFpsCap,
+    engine,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -99,6 +249,10 @@ export function SceneCanvas({
 
     const renderFrame = () => {
       if (!active || isHidden()) return;
+      // Skip redundant local WebGL/Canvas2D compositing while healthy D3D11 mirror frames own the viewport.
+      if (mirrorServingRef.current) {
+        return;
+      }
       const c2d = canvas2dRef.current;
       let renderedWithGl = false;
 
@@ -138,7 +292,7 @@ export function SceneCanvas({
     });
 
     const onEngineUpdate = () => {
-      if (!active || isHidden()) return;
+      if (!active || isHidden() || mirrorServingRef.current) return;
       if (!engine.hasActiveMotion()) {
         const nextSig = engine.getVisualSignature();
         if (nextSig === lastVisualSig) {
@@ -152,18 +306,18 @@ export function SceneCanvas({
       if (!active) return;
       if (isHidden()) {
         scheduler.cancel();
-      } else {
+      } else if (!mirrorServingRef.current) {
         scheduler.markDirty();
       }
     };
 
     scheduleDirtyRef.current = () => {
-      if (!active || isHidden()) return;
+      if (!active || isHidden() || mirrorServingRef.current) return;
       scheduler.markDirty();
     };
 
     // Initial paint + subscribe for state changes and visibility pauses
-    if (!isHidden()) {
+    if (!isHidden() && !mirrorServingRef.current) {
       scheduler.markDirty();
     }
     const unsub = engine.subscribe(onEngineUpdate);

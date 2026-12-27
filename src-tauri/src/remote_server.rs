@@ -524,6 +524,9 @@ fn detect_lan_ips() -> Vec<String> {
         }
     }
 
+    // Sort deterministically: (0) real Wi-Fi/Ethernet LAN, (1) Mobile Hotspot, (2) USB/other.
+    ips.sort_by_key(|ip| lan_ip_rank(ip));
+
     // Only include virtual/VPN adapters as a last resort when no physical LAN IP exists.
     if ips.is_empty() {
         for ip in excluded_virtual {
@@ -562,6 +565,30 @@ fn is_private_lan_ipv4(ip: &str) -> bool {
         return false;
     };
     addr.is_private()
+}
+
+fn is_hotspot_subnet_ipv4(ip: &str) -> bool {
+    let Ok(addr) = ip.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let [a, b, c, _] = addr.octets();
+    // Windows Mobile Hotspot (192.168.137.*), Android Hotspot (192.168.43.*, 192.168.225.*),
+    // and iPhone Personal Hotspot (172.20.10.*).
+    (a == 192 && b == 168 && matches!(c, 137 | 43 | 225)) || (a == 172 && b == 20 && c == 10)
+}
+
+/// Deterministic fallback priority for detected desktop IPv4 addresses:
+/// 0 = regular private Wi-Fi/Ethernet LAN
+/// 1 = common mobile hotspot subnets
+/// 2 = USB tethering / remaining usable IPv4 addresses
+fn lan_ip_rank(ip: &str) -> u8 {
+    if is_hotspot_subnet_ipv4(ip) {
+        1
+    } else if is_private_lan_ipv4(ip) {
+        0
+    } else {
+        2
+    }
 }
 
 fn is_virtual_or_vpn_adapter(name: &str) -> bool {
@@ -717,6 +744,7 @@ fn parse_windows_ipconfig_output(text: &str) -> (Vec<String>, Vec<String>) {
             }
         }
     }
+    preferred.sort_by_key(|ip| lan_ip_rank(ip));
     (preferred, virtual_ips)
 }
 
@@ -782,13 +810,42 @@ fn is_valid_host_header(host: Option<&str>) -> bool {
         .all(|b| b > 0x20 && b < 0x7F && b != b'/' && b != b'\\' && b != b'@')
 }
 
-fn extract_authority_host(authority: &str) -> &str {
-    if authority.starts_with('[') {
-        if let Some(end) = authority.find(']') {
-            return &authority[..=end];
-        }
+fn is_valid_origin_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(1..=65535))
+}
+
+fn parse_origin_host(authority: &str) -> Option<&str> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return None;
     }
-    authority.split(':').next().unwrap_or(authority)
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let host = &authority[..=end];
+        let rest = &authority[end + 1..];
+        if !rest.is_empty() {
+            let port = rest.strip_prefix(':')?;
+            if !is_valid_origin_port(port) {
+                return None;
+            }
+        }
+        return Some(host);
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            if host.is_empty() || !is_valid_origin_port(port) {
+                return None;
+            }
+            Some(host)
+        }
+        None => Some(authority),
+    }
 }
 
 fn is_allowed_origin(origin: Option<&str>, server_ips: &[String]) -> bool {
@@ -797,15 +854,27 @@ fn is_allowed_origin(origin: Option<&str>, server_ips: &[String]) -> bool {
         return true;
     };
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
         return false;
     }
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return false;
     };
+    // RFC 6454 Origin headers contain scheme://host[:port] with no path/query/fragment
+    // (tolerate at most a single trailing slash).
+    let authority = match rest.split_once('/') {
+        Some((auth, "")) => auth,
+        Some(_) => return false,
+        None => rest,
+    };
+    let origin_host = match parse_origin_host(authority) {
+        Some(h) => h.to_ascii_lowercase(),
+        None => return false,
+    };
     let scheme_lower = scheme.to_ascii_lowercase();
-    let authority = rest.split('/').next().unwrap_or("");
-    let origin_host = extract_authority_host(authority).to_ascii_lowercase();
 
     if matches!(scheme_lower.as_str(), "capacitor" | "ionic") && origin_host == "localhost" {
         return true;
@@ -1391,12 +1460,38 @@ fn handle_connection(
         limiter.record_success(peer_ip);
     }
 
+    // Atomically reserve a client slot before completing the upgrade so concurrent
+    // handshakes cannot race past MAX_CLIENTS.
+    let reserved = loop {
+        let current = client_count.load(Ordering::Relaxed);
+        if current >= MAX_CLIENTS {
+            break false;
+        }
+        if client_count
+            .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            break true;
+        }
+    };
+    if !reserved {
+        write_http_response(
+            &mut stream,
+            "503 Service Unavailable",
+            Some("application/json"),
+            "",
+            r#"{"type":"AUTH_ERROR","message":"Maximum connected remotes reached"}"#,
+        );
+        return;
+    }
+
     let accept = compute_ws_accept(&key);
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
         accept
     );
     if stream.write_all(resp.as_bytes()).is_err() {
+        atomic_saturating_dec(&client_count, Ordering::AcqRel, Ordering::Relaxed);
         return;
     }
 
@@ -1412,7 +1507,6 @@ fn handle_connection(
 
     let writer = Arc::new(Mutex::new(stream));
     let removed = Arc::new(AtomicBool::new(false));
-    client_count.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut list) = clients.lock() {
         list.push(ClientHandle {
             id: client_id,
@@ -1562,6 +1656,15 @@ mod tests {
         assert!(is_allowed_origin(Some("http://192.168.1.25:3000"), &server_ips));
         assert!(!is_allowed_origin(Some("https://evil.example.com"), &server_ips));
         assert!(!is_allowed_origin(Some("http://evil.example.com"), &server_ips));
+        assert!(!is_allowed_origin(Some("http://localhost@evil.example.com"), &server_ips));
+        assert!(!is_allowed_origin(Some("http://localhost\\evil.example.com"), &server_ips));
+        assert!(!is_allowed_origin(Some("http://localhost:99999"), &server_ips));
+        assert!(!is_allowed_origin(Some("http://localhost:0"), &server_ips));
+        assert!(!is_allowed_origin(Some("http://localhost\r\nX-Test: 1"), &server_ips));
+        assert!(!is_allowed_origin(Some("http://localhost/path"), &server_ips));
+        assert!(!is_allowed_origin(Some("http://localhost?a=1"), &server_ips));
+        assert!(!is_allowed_origin(Some("http://[::1]:bad"), &server_ips));
+        assert!(is_allowed_origin(Some("http://[::1]:8787"), &server_ips));
         assert!(!is_allowed_origin(Some("null"), &server_ips));
     }
 
@@ -1743,5 +1846,49 @@ Wireless LAN adapter Wi-Fi:
         assert_eq!(strip_ipconfig_preferred_suffix("192.168.1.42 (preferred)"), "192.168.1.42");
         assert_eq!(strip_ipconfig_preferred_suffix("192.168.1.42(Bevorzugt)"), "192.168.1.42");
         assert_eq!(strip_ipconfig_preferred_suffix("192.168.1.42 (préféré)"), "192.168.1.42");
+    }
+
+    #[test]
+    fn ranks_lan_before_hotspot_before_other_ipv4s() {
+        assert_eq!(lan_ip_rank("192.168.1.42"), 0);
+        assert_eq!(lan_ip_rank("10.0.0.15"), 0);
+        assert_eq!(lan_ip_rank("172.16.4.12"), 0);
+        assert_eq!(lan_ip_rank("192.168.137.1"), 1);
+        assert_eq!(lan_ip_rank("192.168.43.100"), 1);
+        assert_eq!(lan_ip_rank("192.168.225.25"), 1);
+        assert_eq!(lan_ip_rank("172.20.10.2"), 1);
+        assert_eq!(lan_ip_rank("203.0.113.10"), 2);
+
+        let sample = "\
+Wireless LAN adapter Local Area Connection* 10:
+
+   IPv4 Address. . . . . . . . . . . : 192.168.137.1(Preferred)
+   Default Gateway . . . . . . . . . :
+
+Ethernet adapter Remote NDIS:
+
+   IPv4 Address. . . . . . . . . . . : 203.0.113.10(Preferred)
+   Default Gateway . . . . . . . . . : 203.0.113.1
+
+Wireless LAN adapter Wi-Fi:
+
+   IPv4 Address. . . . . . . . . . . : 192.168.1.42(Preferred)
+   Default Gateway . . . . . . . . . : 192.168.1.1
+
+Wireless LAN adapter Hotspot Client:
+
+   IPv4 Address. . . . . . . . . . . : 172.20.10.2(Preferred)
+   Default Gateway . . . . . . . . . : 172.20.10.1
+";
+        let (preferred, _virtual_ips) = parse_windows_ipconfig_output(sample);
+        assert_eq!(
+            preferred,
+            vec![
+                "192.168.1.42".to_string(),
+                "172.20.10.2".to_string(),
+                "192.168.137.1".to_string(),
+                "203.0.113.10".to_string(),
+            ]
+        );
     }
 }

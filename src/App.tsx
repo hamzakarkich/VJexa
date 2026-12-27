@@ -397,6 +397,7 @@ function VJexaStudio() {
   const [outputOpen, setOutputOpen] = useState(false);
   const [nativeOutputActive, setNativeOutputActive] = useState(false);
   const [d3d11OutputActive, setD3d11OutputActive] = useState(false);
+  const [d3d11MirrorHealthy, setD3d11MirrorHealthy] = useState(false);
   const [d3d11VisualizerReady, setD3d11VisualizerReady] = useState(false);
   const [d3d11TextReady, setD3d11TextReady] = useState(false);
 
@@ -1507,6 +1508,38 @@ function VJexaStudio() {
     engine,
     showStatus,
   ]);
+
+  const hasVisibleCameraLayer = useMemo(
+    () =>
+      layers.some(
+        (l) => l.enabled && l.mediaType === 'camera' && l.opacity > 0.001 && l.fadeFactor > 0.001
+      ),
+    [layers]
+  );
+
+  const previewMirrorEligible =
+    d3d11OutputActive &&
+    showInspector &&
+    !hasVisibleCameraLayer &&
+    !hasNonNativeD3d11VideoLayer(layers);
+
+  // Suspend redundant local WebView2 <video> decode only while the D3D11 mirror is actively healthy.
+  useEffect(() => {
+    if (!previewMirrorEligible || !d3d11MirrorHealthy) {
+      engine.setMirroredLayerSuspend([]);
+      return;
+    }
+    const ids = layers
+      .filter((l) => l.enabled && isNativeD3d11VideoLayer(l))
+      .map((l) => l.id);
+    engine.setMirroredLayerSuspend(ids);
+  }, [previewMirrorEligible, d3d11MirrorHealthy, layers, engine]);
+
+  useEffect(() => {
+    return () => {
+      engine.setMirroredLayerSuspend([]);
+    };
+  }, [engine]);
 
   // Sync full-screen Flash overlay (0.92 white alpha) to the native D3D11 presenter.
   useEffect(() => {
@@ -5378,6 +5411,11 @@ function VJexaStudio() {
                 previewFpsCap={previewConfig.fpsCap}
                 maxWidth={perfProfile.maxOutputCanvasWidth}
                 maxHeight={perfProfile.maxOutputCanvasHeight}
+                nativeMirrorActive={previewMirrorEligible}
+                nativeMirrorMaxWidth={perfProfile.tier === 'low-end' ? 640 : 960}
+                nativeMirrorMaxHeight={perfProfile.tier === 'low-end' ? 360 : 540}
+                nativeMirrorFpsCap={perfProfile.tier === 'low-end' ? 15 : 24}
+                onNativeMirrorHealthChange={setD3d11MirrorHealthy}
                 className="h-full w-full"
               />
               {blackout && (

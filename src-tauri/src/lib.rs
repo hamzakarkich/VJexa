@@ -14,7 +14,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::window::Color;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 use walkdir::WalkDir;
@@ -41,6 +41,15 @@ const ALLOWED_UPDATER_HOSTS: &[&str] = &[
 ];
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static FFMPEG_INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct FfmpegInstallGuard;
+
+impl Drop for FfmpegInstallGuard {
+    fn drop(&mut self) {
+        FFMPEG_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct MonitorInfo {
@@ -124,7 +133,10 @@ fn is_allowed_https_updater_url(raw: &str) -> bool {
     }
     let host = match authority.split_once(':') {
         Some((h, port)) => {
-            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || !matches!(port.parse::<u16>(), Ok(1..=65535))
+            {
                 return false;
             }
             h
@@ -365,6 +377,13 @@ async fn install_ffmpeg_runtime(
                 .to_string(),
         );
     }
+    if FFMPEG_INSTALL_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("FFmpeg installation is already in progress.".to_string());
+    }
+    let _install_guard = FfmpegInstallGuard;
 
     let managed_dir = resolve_app_managed_ffmpeg_dir(&app)
         .ok_or_else(|| "Could not resolve app local data directory for FFmpeg runtime.".to_string())?;
@@ -1210,6 +1229,9 @@ fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
 }
 
 fn save_project_file_atomic(file_path: &str, contents: &str) -> Result<(), String> {
+    if (contents.len() as u64) > MAX_PROJECT_BYTES {
+        return Err("Project file exceeds the 50 MB safety limit.".into());
+    }
     let target = validate_json_path(file_path)?;
     save_file_atomic(&target, contents)
 }
@@ -1258,6 +1280,9 @@ pub(crate) fn read_preferences_raw(app: &AppHandle) -> Option<String> {
 }
 
 pub(crate) fn write_preferences_raw(app: &AppHandle, contents: &str) -> Result<(), String> {
+    if (contents.len() as u64) > MAX_PREFERENCES_BYTES {
+        return Err("Preferences file exceeds the 1 MB safety limit.".into());
+    }
     let path = prefs_path(app)?;
     save_file_atomic(&path, contents)
 }
@@ -1538,6 +1563,30 @@ fn native_renderer_sync_clock(
 }
 
 #[tauri::command]
+fn native_renderer_set_preview_mirror(
+    state: tauri::State<'_, NativeEngineManager>,
+    enabled: bool,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    max_fps: Option<u32>,
+) -> Result<(), String> {
+    state.set_preview_mirror(native_engine::d3d11_backend::PreviewMirrorConfig {
+        enabled,
+        max_width: max_width.unwrap_or(0),
+        max_height: max_height.unwrap_or(0),
+        max_fps: max_fps.unwrap_or(0),
+    })
+}
+
+#[tauri::command]
+fn native_renderer_get_preview_frame(
+    state: tauri::State<'_, NativeEngineManager>,
+    since_seq: Option<u64>,
+) -> Option<native_engine::d3d11_backend::PreviewMirrorFrame> {
+    state.latest_preview_frame(since_seq.unwrap_or(0))
+}
+
+#[tauri::command]
 fn get_external_video_io_status(
     state: tauri::State<'_, NativeEngineManager>,
 ) -> Result<native_engine::video_io::ExternalVideoIoStatus, String> {
@@ -1750,6 +1799,8 @@ pub fn run() {
             native_renderer_set_effects,
             native_renderer_set_output_mapping,
             native_renderer_sync_clock,
+            native_renderer_set_preview_mirror,
+            native_renderer_get_preview_frame,
             get_external_video_io_status,
             set_external_video_io_config,
             native_audio_status,

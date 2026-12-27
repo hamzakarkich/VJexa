@@ -234,7 +234,10 @@ pub fn is_allowed_ffmpeg_download_url(raw: &str) -> bool {
     }
     let host = match authority.split_once(':') {
         Some((h, port)) => {
-            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || !matches!(port.parse::<u16>(), Ok(1..=65535))
+            {
                 return false;
             }
             h

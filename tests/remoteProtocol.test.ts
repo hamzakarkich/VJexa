@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildRemoteConnectionUrl,
   buildRemoteWsUrl,
+  classifyLanHostKind,
   computeRemoteDeckThumbSignature,
   isValidRemotePreviewDataUrl,
+  normalizeRemoteHost,
   omitRemoteThumbnails,
   parseRemoteConnectionString,
+  REMOTE_MAX_HOST_CANDIDATES,
   sanitizeRemoteCommand,
   type RemoteStateSnapshot,
 } from '../src/lib/remoteProtocol';
@@ -33,6 +37,7 @@ describe('remoteProtocol', () => {
     const parsed = parseRemoteConnectionString(url);
     expect(parsed).toEqual({
       host: '192.168.1.15',
+      hosts: ['192.168.1.15'],
       port: 8787,
       pin: '482913',
     });
@@ -43,6 +48,73 @@ describe('remoteProtocol', () => {
     );
     expect(buildRemoteWsUrl('::1', 8787, '654321')).toBe('ws://[::1]:8787/ws?token=654321');
     expect(buildRemoteWsUrl('[::1]', 8787, '654321')).toBe('ws://[::1]:8787/ws?token=654321');
+  });
+
+  it('encodes and parses multi-IP fallback candidates with dedup, cap, and strict filtering', () => {
+    const encoded = buildRemoteConnectionUrl('192.168.1.10', 8787, '123456', [
+      '192.168.1.10',
+      '192.168.137.1',
+      '169.254.12.34',
+      '127.0.0.1',
+      'user@evil.example.com',
+      '192.168.43.10?x=1',
+      '192.168.43.11#frag',
+      '192.168.43.12\\bad',
+      '10.0.0.5',
+    ]);
+    expect(encoded).toBe(
+      'ws://192.168.1.10:8787/ws?token=123456&hosts=192.168.1.10,192.168.137.1,10.0.0.5'
+    );
+
+    expect(parseRemoteConnectionString(encoded)).toEqual({
+      host: '192.168.1.10',
+      hosts: ['192.168.1.10', '192.168.137.1', '10.0.0.5'],
+      port: 8787,
+      pin: '123456',
+    });
+
+    // Caps candidate list at REMOTE_MAX_HOST_CANDIDATES (8)
+    const many = Array.from({ length: 12 }, (_, i) => `192.168.1.${i + 10}`);
+    const cappedUrl = buildRemoteConnectionUrl(many[0], 8787, '654321', many.slice(1));
+    const cappedParsed = parseRemoteConnectionString(cappedUrl);
+    expect(cappedParsed?.hosts).toHaveLength(REMOTE_MAX_HOST_CANDIDATES);
+    expect(cappedParsed?.hosts[0]).toBe('192.168.1.10');
+    expect(cappedParsed?.hosts[REMOTE_MAX_HOST_CANDIDATES - 1]).toBe('192.168.1.17');
+
+    // Keeps loopback when it is the only host
+    expect(parseRemoteConnectionString('ws://127.0.0.1:8787/ws?token=111111')).toEqual({
+      host: '127.0.0.1',
+      hosts: ['127.0.0.1'],
+      port: 8787,
+      pin: '111111',
+    });
+
+    // Rejects adversarial and invalid inputs
+    expect(normalizeRemoteHost('user@192.168.1.10')).toBe('');
+    expect(normalizeRemoteHost('192.168.1.10\\evil')).toBe('');
+    expect(normalizeRemoteHost('192.168.1.10?foo=bar')).toBe('');
+    expect(normalizeRemoteHost('192.168.1.10#frag')).toBe('');
+    expect(normalizeRemoteHost('192.168.1.10\r\nX')).toBe('');
+    expect(normalizeRemoteHost('192.168.1.10 11')).toBe('');
+    expect(parseRemoteConnectionString('ws://user@192.168.1.10:8787/ws?token=123456')).toBeNull();
+    expect(parseRemoteConnectionString('ws://@192.168.1.10:8787/ws?token=123456')).toBeNull();
+    expect(parseRemoteConnectionString('ws://192.168.1.10\\@evil.com:8787/ws?token=123456')).toBeNull();
+    expect(parseRemoteConnectionString('ws://192.168.1.10:0/ws?token=123456')).toBeNull();
+    expect(parseRemoteConnectionString('ws://192.168.1.10:99999/ws?token=123456')).toBeNull();
+    expect(parseRemoteConnectionString('ws://169.254.1.5:8787/ws?token=123456')).toBeNull();
+    expect(parseRemoteConnectionString('ws://192.168.1.10:8787/ws\n?token=123456')).toBeNull();
+  });
+
+  it('classifies LAN, mobile hotspot, and USB/other IPv4 addresses', () => {
+    expect(classifyLanHostKind('192.168.1.42')).toBe('lan');
+    expect(classifyLanHostKind('10.0.0.15')).toBe('lan');
+    expect(classifyLanHostKind('172.16.4.12')).toBe('lan');
+    expect(classifyLanHostKind('172.31.255.1')).toBe('lan');
+    expect(classifyLanHostKind('192.168.137.1')).toBe('hotspot');
+    expect(classifyLanHostKind('192.168.43.100')).toBe('hotspot');
+    expect(classifyLanHostKind('192.168.225.25')).toBe('hotspot');
+    expect(classifyLanHostKind('172.20.10.2')).toBe('hotspot');
+    expect(classifyLanHostKind('203.0.113.10')).toBe('usb-or-other');
   });
 
   it('validates preview frame image data URLs strictly', () => {

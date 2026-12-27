@@ -1346,7 +1346,7 @@ fn index_avi_hap_reader<R: Read + Seek>(
     let fps = (1_000_000.0 / (frame_dur_us as f64)).clamp(1.0, 240.0);
     let duration_ms = samples
         .last()
-        .map(|s| (s.pts_us + s.duration_us) / 1000)
+        .map(|s| s.pts_us.saturating_add(s.duration_us) / 1000)
         .unwrap_or(0);
 
     Ok(HapStreamIndex {

@@ -758,11 +758,12 @@ pub mod dwrite_win {
             } else {
                 1.0
             };
+            let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
             let fg = D2D1_COLOR_F {
-                r: spec.color_rgba[0].clamp(0.0, 1.0),
-                g: spec.color_rgba[1].clamp(0.0, 1.0),
-                b: spec.color_rgba[2].clamp(0.0, 1.0),
-                a: (spec.color_rgba[3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
+                r: clamp01(spec.color_rgba[0]),
+                g: clamp01(spec.color_rgba[1]),
+                b: clamp01(spec.color_rgba[2]),
+                a: clamp01(clamp01(spec.color_rgba[3]) * opacity),
             };
             let fg_brush = unsafe { rt.CreateSolidColorBrush(&fg, None) }
                 .map_err(|e| format!("CreateSolidColorBrush(fg) failed: {}", e))?;
@@ -770,10 +771,10 @@ pub mod dwrite_win {
             let draw_bg = should_draw_text_background(spec);
             let bg_brush = if draw_bg {
                 let bg = D2D1_COLOR_F {
-                    r: spec.bg_color_rgba[0].clamp(0.0, 1.0),
-                    g: spec.bg_color_rgba[1].clamp(0.0, 1.0),
-                    b: spec.bg_color_rgba[2].clamp(0.0, 1.0),
-                    a: (spec.bg_color_rgba[3].clamp(0.0, 1.0) * opacity).clamp(0.0, 1.0),
+                    r: clamp01(spec.bg_color_rgba[0]),
+                    g: clamp01(spec.bg_color_rgba[1]),
+                    b: clamp01(spec.bg_color_rgba[2]),
+                    a: clamp01(clamp01(spec.bg_color_rgba[3]) * opacity),
                 };
                 Some(
                     unsafe { rt.CreateSolidColorBrush(&bg, None) }

@@ -137,6 +137,7 @@ export class PlaybackEngine {
     { lastTime: number; lastAdvanceAt: number; recoveryAttempts: number; reportedStall: boolean }
   >();
   private reloadingLayerIds = new Set<string>();
+  private mirroredSuspendedLayerIds = new Set<string>();
   private lastBroadcastSignature = '';
   private filterCache = new Map<string, { key: string; value: string }>();
   private audioAnalyser = new MediaElementAudioAnalyser();
@@ -376,7 +377,10 @@ export class PlaybackEngine {
         if (!el || typeof HTMLMediaElement === 'undefined' || !(el instanceof HTMLMediaElement)) {
           continue;
         }
-        if (this.reloadingLayerIds.has(layer.id)) {
+        if (
+          this.reloadingLayerIds.has(layer.id) ||
+          (layer.mediaType === 'video' && this.mirroredSuspendedLayerIds.has(layer.id))
+        ) {
           continue;
         }
         // Enforce custom in/out loop points when configured
@@ -2184,6 +2188,7 @@ export class PlaybackEngine {
     }
     this.videoProgress.delete(layerId);
     this.reloadingLayerIds.delete(layerId);
+    this.mirroredSuspendedLayerIds.delete(layerId);
     this.heldPlayingLayerIds = this.heldPlayingLayerIds.filter((id) => id !== layerId);
     this.layerSeekSeq.delete(layerId);
     this.filterCache.delete(layerId);
@@ -2782,6 +2787,69 @@ export class PlaybackEngine {
     };
   }
 
+  /**
+   * Pauses redundant local WebView2 `<video>` decoding for layers currently rendered and
+   * mirrored by the native D3D11 presenter so videos decode once instead of twice.
+   * Never modifies `layer.playing`, never pauses audio layers, and smoothly resumes local
+   * playback when a layer leaves the suspended set (fallback, close, camera active, etc.).
+   */
+  public setMirroredLayerSuspend(layerIds: Iterable<string>): void {
+    const next = new Set<string>();
+    for (const id of layerIds) {
+      const layer = this.layers.find((l) => l.id === id);
+      if (layer && layer.mediaType === 'video') {
+        next.add(id);
+      }
+    }
+
+    // Resume layers leaving suspend (e.g., mirror became stale or output closed).
+    for (const id of this.mirroredSuspendedLayerIds) {
+      if (next.has(id)) continue;
+      const layer = this.layers.find((l) => l.id === id);
+      const el = this.elements.get(id);
+      this.videoProgress.delete(id);
+      if (
+        layer &&
+        layer.mediaType === 'video' &&
+        el &&
+        typeof HTMLVideoElement !== 'undefined' &&
+        el instanceof HTMLVideoElement
+      ) {
+        if (Number.isFinite(layer.positionMs) && layer.positionMs >= 0) {
+          const targetSec = layer.positionMs / 1000;
+          if (Math.abs((el.currentTime || 0) - targetSec) > 0.25) {
+            try {
+              el.currentTime = targetSec;
+            } catch {
+              // ignore seek race during resume
+            }
+          }
+        }
+        if (layer.playing && !layer.ended && !this.blackout) {
+          el.play?.()?.catch?.(() => {});
+        }
+      }
+    }
+
+    // Pause local decoding for newly suspended video layers without changing logical playing state.
+    for (const id of next) {
+      if (this.mirroredSuspendedLayerIds.has(id)) continue;
+      const el = this.elements.get(id);
+      this.videoProgress.delete(id);
+      if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+        if (!el.paused) {
+          try {
+            el.pause();
+          } catch {
+            // ignore pause race
+          }
+        }
+      }
+    }
+
+    this.mirroredSuspendedLayerIds = next;
+  }
+
   public dispose(): void {
     this.stopClock();
     this.stopAll();
@@ -2791,6 +2859,7 @@ export class PlaybackEngine {
     this.onThumbnailCb = undefined;
     this.videoProgress.clear();
     this.reloadingLayerIds.clear();
+    this.mirroredSuspendedLayerIds.clear();
     this.nativeAudioSuppressedLayerId = null;
     this.externalVisualizerFrames.clear();
     this.layerSeekSeq.clear();

@@ -8,10 +8,18 @@ import {
   nativeStopRemoteServer,
 } from '../lib/tauriBridge';
 import {
-  buildRemoteWsUrl,
+  buildRemoteConnectionUrl,
+  classifyLanHostKind,
   REMOTE_DEFAULT_PORT,
+  type LanHostKind,
   type RemoteServerStatus,
 } from '../lib/remoteProtocol';
+
+function formatHostKindLabel(kind: LanHostKind): string {
+  if (kind === 'lan') return 'Wi-Fi / LAN';
+  if (kind === 'hotspot') return 'Hotspot';
+  return 'Other';
+}
 
 export function MobileRemoteTab() {
   const isTauri = isTauriRuntime();
@@ -19,7 +27,7 @@ export function MobileRemoteTab() {
   const [status, setStatus] = useState<RemoteServerStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [selectedIp, setSelectedIp] = useState<string | null>(null);
-  const [copiedField, setCopiedField] = useState<'url' | 'pin' | null>(null);
+  const [copiedField, setCopiedField] = useState<'url' | 'pin' | 'firewall' | null>(null);
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const activeIp =
@@ -27,8 +35,12 @@ export function MobileRemoteTab() {
       ? selectedIp
       : (status?.primaryIp ?? status?.hostIps?.[0] ?? '127.0.0.1');
 
+  const orderedHostIps = status?.hostIps?.length
+    ? [activeIp, ...status.hostIps.filter((ip) => ip !== activeIp)]
+    : [activeIp];
+
   const activeWsUrl = status?.running
-    ? buildRemoteWsUrl(activeIp, status.port, status.pin)
+    ? buildRemoteConnectionUrl(activeIp, status.port, status.pin, orderedHostIps.slice(1))
     : null;
 
   const refreshStatus = useCallback(async () => {
@@ -78,7 +90,21 @@ export function MobileRemoteTab() {
     }
   };
 
-  const copyText = (value: string, field: 'url' | 'pin') => {
+  const handleRestart = async () => {
+    if (!status?.running) return;
+    setBusy(true);
+    try {
+      const next = await nativeStartRemoteServer(status.port);
+      if (next) {
+        setStatus(next);
+        setSelectedIp(next.primaryIp ?? next.hostIps[0] ?? null);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyText = (value: string, field: 'url' | 'pin' | 'firewall') => {
     navigator.clipboard?.writeText(value).then(() => {
       setCopiedField(field);
       window.setTimeout(() => {
@@ -137,15 +163,27 @@ export function MobileRemoteTab() {
             </label>
 
             {status?.running ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleStop}
-                className="vj-btn vj-btn-secondary h-8 text-vj-danger-text"
-              >
-                <Square className="h-3.5 w-3.5" />
-                <span>Stop Server</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleRestart}
+                  title="Re-scan network adapters after turning on Hotspot or USB Tethering (generates a fresh PIN/QR)"
+                  className="vj-btn vj-btn-secondary h-8"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                  <span>Refresh IPs (Restart)</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleStop}
+                  className="vj-btn vj-btn-secondary h-8 text-vj-danger-text"
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  <span>Stop Server</span>
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -208,7 +246,9 @@ export function MobileRemoteTab() {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <div className="mb-1 text-[11px] text-vj-text-muted">Desktop IP</div>
+                <div className="mb-1 text-[11px] text-vj-text-muted">
+                  Desktop IP{status.hostIps.length > 1 ? ` (${status.hostIps.length} in QR)` : ''}
+                </div>
                 {status.hostIps.length > 1 ? (
                   <select
                     aria-label="Desktop LAN IP"
@@ -218,13 +258,13 @@ export function MobileRemoteTab() {
                   >
                     {status.hostIps.map((ip) => (
                       <option key={ip} value={ip}>
-                        {ip}
+                        {ip} — {formatHostKindLabel(classifyLanHostKind(ip))}
                       </option>
                     ))}
                   </select>
                 ) : (
-                  <div className="rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 font-mono text-[12px] text-vj-text">
-                    {activeIp}
+                  <div className="truncate rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 font-mono text-[12px] text-vj-text">
+                    {activeIp} · {formatHostKindLabel(classifyLanHostKind(activeIp))}
                   </div>
                 )}
               </div>
@@ -245,10 +285,24 @@ export function MobileRemoteTab() {
               </div>
             </div>
 
+            <div className="grid grid-cols-3 gap-1.5 text-[10px] leading-tight">
+              <div className="rounded-md border border-vj-border bg-vj-surface px-2 py-1.5">
+                <div className="font-semibold text-vj-text-secondary">1. Same Wi-Fi</div>
+                <div className="text-vj-text-muted">Auto-tries LAN first</div>
+              </div>
+              <div className="rounded-md border border-vj-border bg-vj-surface px-2 py-1.5">
+                <div className="font-semibold text-vj-text-secondary">2. Mobile Hotspot</div>
+                <div className="text-vj-text-muted">No router isolation</div>
+              </div>
+              <div className="rounded-md border border-vj-border bg-vj-surface px-2 py-1.5">
+                <div className="font-semibold text-vj-text-secondary">3. USB Tethering</div>
+                <div className="text-vj-text-muted">0 lag direct link</div>
+              </div>
+            </div>
+
             <div className="space-y-2 rounded-md border border-vj-border bg-vj-surface p-2.5 text-[11px] leading-relaxed text-vj-text-muted">
               <p>
-                Keep your phone and PC on the same Wi-Fi network or hotspot. When prompted by Windows Firewall, allow VJexa on Private Networks.
-                {status.hostIps.length > 1 ? ' If the first IP fails, pick your Wi-Fi IP from the dropdown above.' : ''}
+                After turning on Hotspot or USB Tethering, click <strong className="font-semibold text-vj-text-secondary">Refresh IPs (Restart)</strong> and scan the new QR code. When prompted by Windows Firewall, allow VJexa on Private Networks.
               </p>
               <div className="flex items-center gap-2">
                 <code className="flex-1 truncate rounded border border-vj-border bg-vj-canvas px-2 py-1 font-mono text-[10px] text-vj-text-secondary">
@@ -259,13 +313,17 @@ export function MobileRemoteTab() {
                   onClick={() =>
                     copyText(
                       `netsh advfirewall firewall add rule name="VJexa Remote" dir=in action=allow protocol=TCP localport=${status.port}`,
-                      'url'
+                      'firewall'
                     )
                   }
                   className="vj-btn vj-btn-secondary vj-btn-sm shrink-0"
                 >
-                  <Copy className="h-3 w-3" />
-                  <span>Firewall Cmd</span>
+                  {copiedField === 'firewall' ? (
+                    <Check className="h-3 w-3 text-vj-success-text" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  <span>{copiedField === 'firewall' ? 'Copied' : 'Firewall Cmd'}</span>
                 </button>
               </div>
             </div>

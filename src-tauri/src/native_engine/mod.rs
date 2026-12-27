@@ -29,7 +29,7 @@ pub mod visualizer_native;
 use compositor::{CompositorSurface, GpuTexturePool};
 use d3d11_backend::{
     CloseRequestedCallback, NativeD3d11Presenter, NativeRendererStatus,
-    NativeVisualizerLayerState, PresenterCommand,
+    NativeVisualizerLayerState, PresenterCommand, PreviewMirrorConfig, PreviewMirrorFrame,
 };
 use d3d11_renderer::FramePacingConfig;
 use decoder::{
@@ -330,6 +330,7 @@ struct ManagerInner {
     last_flash: Option<bool>,
     last_fit_cover: Option<bool>,
     last_output_mapping: output_mapping::OutputMappingConfig,
+    last_preview_mirror: PreviewMirrorConfig,
 }
 
 /// Tauri-managed owner of the isolated native media engine state.
@@ -374,6 +375,7 @@ impl NativeEngineManager {
                 last_flash: None,
                 last_fit_cover: None,
                 last_output_mapping: output_mapping::OutputMappingConfig::default(),
+                last_preview_mirror: PreviewMirrorConfig::default(),
             }),
         }
     }
@@ -587,6 +589,7 @@ impl NativeEngineManager {
         let last_output_mapping = guard.last_output_mapping.clone();
         let last_loop_mode = guard.last_loop_mode;
         let external_io_cfg = guard.external_io.clone();
+        let preview_mirror_cfg = guard.last_preview_mirror;
         let presenter = guard
             .presenter
             .as_ref()
@@ -605,6 +608,7 @@ impl NativeEngineManager {
         }
         let _ = presenter.send(PresenterCommand::SetOutputMapping(last_output_mapping));
         let _ = presenter.send(PresenterCommand::SetExternalVideoIo(external_io_cfg));
+        let _ = presenter.send(PresenterCommand::SetPreviewMirror(preview_mirror_cfg));
         presenter.send(PresenterCommand::OpenOutput {
             x,
             y,
@@ -1259,6 +1263,44 @@ impl NativeEngineManager {
             &guard.external_io,
             &runtime,
         ))
+    }
+
+    /// Configures the opt-in Single-Decode Native Preview Mirror (`D3D11 -> Preview Monitor`).
+    pub fn set_preview_mirror(&self, cfg: PreviewMirrorConfig) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        let sanitized = PreviewMirrorConfig {
+            enabled: cfg.enabled,
+            max_width: if cfg.max_width == 0 {
+                0
+            } else {
+                cfg.max_width.clamp(160, 1280)
+            },
+            max_height: if cfg.max_height == 0 {
+                0
+            } else {
+                cfg.max_height.clamp(90, 720)
+            },
+            max_fps: if cfg.max_fps == 0 {
+                0
+            } else {
+                cfg.max_fps.clamp(1, 30)
+            },
+        };
+        guard.last_preview_mirror = sanitized;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            let _ = presenter.send(PresenterCommand::SetPreviewMirror(sanitized));
+        }
+        Ok(())
+    }
+
+    /// Returns the newest mirrored preview frame strictly newer than `since_seq`, or `None`.
+    pub fn latest_preview_frame(&self, since_seq: u64) -> Option<PreviewMirrorFrame> {
+        let guard = self.inner.lock().ok()?;
+        let presenter = guard.presenter.as_ref()?;
+        presenter.latest_preview_frame(since_seq)
     }
 
     /// Updates sanitized Spout2 / NDI sender preferences and returns honest status.

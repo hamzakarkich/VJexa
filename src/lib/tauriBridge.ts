@@ -505,6 +505,54 @@ export async function nativeRendererSyncClock(
   }
 }
 
+export interface PreviewMirrorFramePayload {
+  seq: number;
+  width: number;
+  height: number;
+  format: string;
+  data_url: string;
+}
+
+export async function nativeRendererSetPreviewMirror(
+  enabled: boolean,
+  maxWidth = 0,
+  maxHeight = 0,
+  maxFps = 0
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    await internals.invoke('native_renderer_set_preview_mirror', {
+      enabled,
+      maxWidth: Math.max(0, Math.round(maxWidth)),
+      maxHeight: Math.max(0, Math.round(maxHeight)),
+      maxFps: Math.max(0, Math.round(maxFps)),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeRendererGetPreviewFrame(
+  sinceSeq = 0
+): Promise<PreviewMirrorFramePayload | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    const frame = await internals.invoke<PreviewMirrorFramePayload | null>(
+      'native_renderer_get_preview_frame',
+      { sinceSeq: Math.max(0, Math.round(sinceSeq)) }
+    );
+    if (!frame || typeof frame.seq !== 'number' || typeof frame.data_url !== 'string') {
+      return null;
+    }
+    return frame;
+  } catch {
+    return null;
+  }
+}
+
 export interface NativeVisualizerConfigPayload {
   mode: 'waveform' | 'bars' | 'circle' | 'mirror-bars';
   primary_color: string;

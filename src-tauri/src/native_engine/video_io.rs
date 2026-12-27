@@ -483,8 +483,13 @@ pub mod spout_win {
         ) -> Result<(), String> {
             if let Some(mutex) = self.keyed_mutex.as_ref() {
                 // Short timeout prevents deadlocking the presenter if a receiver stalls or exits.
-                let hr = unsafe { mutex.AcquireSync(0, 5) };
-                if hr.is_err() {
+                // AcquireSync returns WAIT_TIMEOUT (0x0000_0102) as a non-negative HRESULT, which
+                // windows-rs maps to Ok(()). Read the raw HRESULT so we only touch shared_tex when
+                // we actually own the mutex (WAIT_OBJECT_0 = 0x0, WAIT_ABANDONED = 0x80).
+                let hr = unsafe {
+                    (Interface::vtable(mutex).AcquireSync)(Interface::as_raw(mutex), 0, 5)
+                };
+                if hr.0 != 0x0000_0000 && hr.0 != 0x0000_0080 {
                     return Ok(());
                 }
                 unsafe {

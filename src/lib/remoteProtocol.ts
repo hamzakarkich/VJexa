@@ -210,46 +210,232 @@ export function sanitizeRemoteCommand(raw: unknown): RemoteCommand | null {
   }
 }
 
-export function buildRemoteWsUrl(host: string, port: number, pin: string): string {
-  const cleanHost = host
-    .trim()
+export const REMOTE_MAX_HOST_CANDIDATES = 8;
+
+export type LanHostKind = 'hotspot' | 'lan' | 'usb-or-other';
+
+const CONTROL_OR_SPACE_RE = /[\x00-\x1f\x7f\s]/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+const IPV6_BODY_RE = /^[0-9A-Fa-f:.]+$/;
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const m = IPV4_RE.exec(host);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const lower = host.toLowerCase();
+  if (lower === 'localhost' || lower === '::1') return true;
+  const octets = parseIpv4Octets(host);
+  return octets !== null && octets[0] === 127;
+}
+
+function isLinkLocalIpv4(host: string): boolean {
+  const octets = parseIpv4Octets(host);
+  return octets !== null && octets[0] === 169 && octets[1] === 254;
+}
+
+export function normalizeRemoteHost(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (CONTROL_OR_SPACE_RE.test(trimmed)) return '';
+  if (
+    trimmed.includes('@') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#')
+  ) {
+    return '';
+  }
+
+  let candidate = trimmed
     .replace(/^wss?:\/\//i, '')
     .replace(/^https?:\/\//i, '')
     .split('/')[0]
     .trim();
+  if (!candidate) return '';
+
+  // Bracketed IPv6, with optional :port suffix.
+  if (candidate.startsWith('[')) {
+    const closeIdx = candidate.indexOf(']');
+    if (closeIdx <= 1) return '';
+    const inner = candidate.slice(1, closeIdx);
+    const rest = candidate.slice(closeIdx + 1);
+    if (rest && !/^:\d{1,5}$/.test(rest)) return '';
+    if (!inner.includes(':') || !IPV6_BODY_RE.test(inner)) return '';
+    return inner;
+  }
+
+  // Bare IPv6 (more than one colon, no brackets).
+  const colonCount = (candidate.match(/:/g) ?? []).length;
+  if (colonCount > 1) {
+    if (!IPV6_BODY_RE.test(candidate)) return '';
+    return candidate;
+  }
+
+  // IPv4 or hostname, with optional :port suffix.
+  if (colonCount === 1) {
+    const [hostPart, portPart] = candidate.split(':');
+    if (!hostPart || !/^\d{1,5}$/.test(portPart)) return '';
+    candidate = hostPart;
+  }
+
+  const ipv4 = parseIpv4Octets(candidate);
+  if (ipv4) {
+    return `${ipv4[0]}.${ipv4[1]}.${ipv4[2]}.${ipv4[3]}`;
+  }
+  if (!HOSTNAME_RE.test(candidate)) return '';
+  return candidate;
+}
+
+export function classifyLanHostKind(ip: string): LanHostKind {
+  const normalized = normalizeRemoteHost(ip);
+  const octets = parseIpv4Octets(normalized);
+  if (!octets) return 'usb-or-other';
+  const [a, b, c] = octets;
+
+  // Common Mobile Hotspot subnets:
+  // Windows Mobile Hotspot (192.168.137.*), Android Hotspot (192.168.43.*, 192.168.225.*),
+  // and iPhone Personal Hotspot (172.20.10.*).
+  if (
+    (a === 192 && b === 168 && (c === 137 || c === 43 || c === 225)) ||
+    (a === 172 && b === 20 && c === 10)
+  ) {
+    return 'hotspot';
+  }
+
+  // Standard RFC 1918 private LAN ranges.
+  if (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)) {
+    return 'lan';
+  }
+
+  return 'usb-or-other';
+}
+
+export function sanitizeRemoteHosts(
+  rawHosts: readonly string[],
+  primaryHost?: string
+): string[] {
+  const seen = new Set<string>();
+  const nonLoopback: string[] = [];
+  const loopbacks: string[] = [];
+
+  const inputs = primaryHost !== undefined ? [primaryHost, ...rawHosts] : rawHosts;
+  for (const item of inputs) {
+    const clean = normalizeRemoteHost(item);
+    if (!clean) continue;
+    if (isLinkLocalIpv4(clean)) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isLoopbackHost(clean)) {
+      loopbacks.push(clean);
+    } else {
+      nonLoopback.push(clean);
+    }
+  }
+
+  const ordered = nonLoopback.length > 0 ? nonLoopback : loopbacks;
+  return ordered.slice(0, REMOTE_MAX_HOST_CANDIDATES);
+}
+
+export function formatRemoteHostPort(host: string, port: number): string {
+  const cleanHost = normalizeRemoteHost(host);
+  const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : REMOTE_DEFAULT_PORT;
+  const displayHost = cleanHost || host.trim();
+  const isBracketedIpv6 = displayHost.startsWith('[') && displayHost.endsWith(']');
+  const colonCount = (displayHost.match(/:/g) ?? []).length;
+  if (isBracketedIpv6) {
+    return `${displayHost}:${safePort}`;
+  }
+  if (colonCount > 1) {
+    return `[${displayHost}]:${safePort}`;
+  }
+  if (displayHost.includes(':')) {
+    return displayHost;
+  }
+  return `${displayHost}:${safePort}`;
+}
+
+export function buildRemoteWsUrl(host: string, port: number, pin: string): string {
   const safePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : REMOTE_DEFAULT_PORT;
   const cleanPin = pin.replace(/[^0-9]/g, '').slice(0, 8);
-  let isBracketedIpv6 = cleanHost.startsWith('[') && cleanHost.endsWith(']');
-  const colonCount = (cleanHost.match(/:/g) ?? []).length;
-  const hostWithPort = isBracketedIpv6
-    ? `${cleanHost}:${safePort}`
-    : colonCount > 1
-      ? `[${cleanHost}]:${safePort}`
-      : cleanHost.includes(':')
-        ? cleanHost
-        : `${cleanHost}:${safePort}`;
+  const normalized = normalizeRemoteHost(host);
+  const hostWithPort = formatRemoteHostPort(normalized || host.trim(), safePort);
   return `ws://${hostWithPort}/ws?token=${encodeURIComponent(cleanPin)}`;
+}
+
+export function buildRemoteConnectionUrl(
+  primaryHost: string,
+  port: number,
+  pin: string,
+  fallbackHosts: readonly string[] = []
+): string {
+  const candidates = sanitizeRemoteHosts(fallbackHosts, primaryHost);
+  const primary = candidates[0] ?? normalizeRemoteHost(primaryHost) ?? '127.0.0.1';
+  const base = buildRemoteWsUrl(primary, port, pin);
+  if (candidates.length <= 1) {
+    return base;
+  }
+  return `${base}&hosts=${candidates.join(',')}`;
 }
 
 export function parseRemoteConnectionString(
   raw: string,
   fallbackPort = REMOTE_DEFAULT_PORT
-): { host: string; port: number; pin: string } | null {
+): { host: string; hosts: string[]; port: number; pin: string } | null {
   const text = raw.trim();
   if (!text) return null;
+  if (CONTROL_OR_SPACE_RE.test(text) || text.includes('\\')) return null;
+
   try {
     const normalized = /^(ws|http)s?:\/\//i.test(text) ? text : `ws://${text}`;
+    // Reject any userinfo ('@') inside the authority section explicitly.
+    const schemeEnd = normalized.indexOf('://');
+    const afterScheme = schemeEnd >= 0 ? normalized.slice(schemeEnd + 3) : normalized;
+    const authorityEnd = afterScheme.search(/[/?#]/);
+    const authority = authorityEnd >= 0 ? afterScheme.slice(0, authorityEnd) : afterScheme;
+    if (!authority || authority.includes('@')) return null;
+
     const url = new URL(normalized);
-    const host = url.hostname;
-    if (!host) return null;
-    const port = url.port ? Number(url.port) : fallbackPort;
-    const pin = (url.searchParams.get('token') ?? url.searchParams.get('pin') ?? '').replace(
-      /[^0-9]/g,
-      ''
-    );
+    if (!/^(ws|http)s?:$/i.test(url.protocol)) return null;
+    if (url.username || url.password) return null;
+
+    const primary = normalizeRemoteHost(url.hostname);
+    if (!primary || isLinkLocalIpv4(primary)) return null;
+
+    let port = fallbackPort;
+    if (url.port) {
+      const parsedPort = Number(url.port);
+      if (!Number.isInteger(parsedPort) || parsedPort <= 0 || parsedPort > 65535) {
+        return null;
+      }
+      port = parsedPort;
+    }
+
+    const pin = (url.searchParams.get('token') ?? url.searchParams.get('pin') ?? '')
+      .replace(/[^0-9]/g, '')
+      .slice(0, 8);
+
+    const extraParam = url.searchParams.get('hosts') ?? '';
+    const extraHosts = extraParam ? extraParam.split(',') : [];
+    const hosts = sanitizeRemoteHosts(extraHosts, primary);
+    if (hosts.length === 0) return null;
+
     return {
-      host,
-      port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : fallbackPort,
+      host: hosts[0],
+      hosts,
+      port,
       pin,
     };
   } catch {
