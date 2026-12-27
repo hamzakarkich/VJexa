@@ -1139,7 +1139,7 @@ jobs:
             --clientSecret "$env:MS_CLIENT_SECRET"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          msstore publish "$uploadDir" --inputFile "$msixDst" --appId "$env:MS_PRODUCT_ID"
+          msstore publish "$uploadDir" --inputDirectory "$uploadDir" --appId "$env:MS_PRODUCT_ID" --uploadTimeout 300
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   verify-extra-features:
