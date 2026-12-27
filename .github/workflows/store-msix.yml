@@ -327,12 +327,7 @@ jobs:
           MSIX_FILE: ${{ steps.pack.outputs.msix_file }}
         run: |
           $ErrorActionPreference = "Stop"
-          $msixSrc = (Resolve-Path "$env:MSIX_FILE").Path
-          $uploadDir = Join-Path $env:RUNNER_TEMP "msix-upload"
-          if (Test-Path $uploadDir) { Remove-Item $uploadDir -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $uploadDir | Out-Null
-          $msixDst = Join-Path $uploadDir (Split-Path -Leaf $msixSrc)
-          Copy-Item $msixSrc -Destination $msixDst -Force
+          $msixPath = (Resolve-Path "$env:MSIX_FILE").Path
 
           msstore reconfigure `
             --tenantId "$env:MS_TENANT_ID" `
@@ -341,5 +336,5 @@ jobs:
             --clientSecret "$env:MS_CLIENT_SECRET"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          msstore publish "$uploadDir" --inputDirectory "$uploadDir" --appId "$env:MS_PRODUCT_ID" --uploadTimeout 300
+          msstore publish "$msixPath" --appId "$env:MS_PRODUCT_ID" --uploadTimeout 300 --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
