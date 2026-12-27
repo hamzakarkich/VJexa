@@ -1011,6 +1011,41 @@ export async function nativeLoadPreferences(): Promise<OutputSettings | null> {
   }
 }
 
+export async function nativeSaveLastSession(
+  record: unknown
+): Promise<{ ok: boolean; error?: string }> {
+  const internals = getTauriInternals();
+  if (!internals) return { ok: true };
+  try {
+    await internals.invoke('save_last_session', {
+      contents: JSON.stringify(record),
+    });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function nativeLoadLastSession(): Promise<{
+  raw: string | null;
+  error?: string;
+}> {
+  const internals = getTauriInternals();
+  if (!internals) return { raw: null };
+  try {
+    const raw = await internals.invoke<string | null>('load_last_session');
+    return { raw: typeof raw === 'string' ? raw : null };
+  } catch (err) {
+    return {
+      raw: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export const PERMISSION_REQUEST_EVENT = 'vjexa-permission-request';
 
 export type MediaPermissionPolicy = 'ask' | 'allow' | 'deny';

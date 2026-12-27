@@ -630,6 +630,11 @@ impl NativeEngineManager {
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetComputeMode(mode))?;
+        }
+
+        let presenter_status = guard.presenter.as_ref().map(NativeD3d11Presenter::status);
         guard.config.compute_mode = mode;
         guard.config.prefer_hw_decode = mode.prefer_hw_decode(guard.config.gpu_class);
         let hw = guard.config.prefer_hw_decode;
@@ -637,12 +642,23 @@ impl NativeEngineManager {
         let gpu_class = guard.config.gpu_class;
         if matches!(mode, ComputeMode::Cpu) {
             guard.d3d11va_pool.reconfigure_for_gpu(GpuClass::Software);
+            guard.layer_pool.set_hw_mf_enabled(false);
         } else {
             guard.d3d11va_pool.reconfigure_for_gpu(gpu_class);
-        }
-
-        if let Some(presenter) = guard.presenter.as_ref() {
-            let _ = presenter.send(PresenterCommand::SetComputeMode(mode));
+            guard.layer_pool.clear_hw_failed();
+            let loop_mode_hw_supported = !matches!(
+                guard.last_loop_mode,
+                d3d11va_decoder::LoopMode::Reverse | d3d11va_decoder::LoopMode::Bounce
+            );
+            let hw_mf_eligible = cfg!(all(windows, feature = "d3d11va-mf"))
+                && guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11
+                && hw
+                && loop_mode_hw_supported
+                && presenter_status
+                    .as_ref()
+                    .map(|rs| rs.is_hardware_adapter && rs.nv12_srv_supported && rs.swapchain_active)
+                    .unwrap_or(false);
+            guard.layer_pool.set_hw_mf_enabled(hw_mf_eligible);
         }
 
         if let Some(worker) = guard.decoder.as_ref() {
@@ -660,6 +676,39 @@ impl NativeEngineManager {
             }
         }
         guard.layer_pool.reconfigure_hw_decode(hw);
+
+        // Re-sync the last snapshot so switching Auto/GPU -> CPU immediately spawns FFmpeg
+        // workers for layers that were owned by d3d11va-mf (preventing black Screen 2), and
+        // switching CPU -> Auto/GPU refreshes presenter bindings cleanly.
+        if guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11 {
+            if let Some(snap) = guard.last_engine_snapshot.clone() {
+                let max_frames = guard.config.max_queued_frames;
+                let max_bytes = guard.config.max_queue_bytes;
+                let managed_dir = guard.app_managed_dir.clone();
+                let text_specs = guard.native_text_specs.clone();
+                let visualizer_shader_ready = presenter_status
+                    .as_ref()
+                    .map(|rs| rs.visualizer_shader_ready)
+                    .unwrap_or(false);
+                let native_text_ready = presenter_status
+                    .as_ref()
+                    .map(|rs| rs.text_rasterizer_ready)
+                    .unwrap_or(false);
+                let (bindings, _status) = guard.layer_pool.sync_snapshot_with_capabilities(
+                    &snap,
+                    max_frames,
+                    max_bytes,
+                    managed_dir.as_ref(),
+                    hw,
+                    visualizer_shader_ready,
+                    native_text_ready,
+                    Some(&text_specs),
+                );
+                if let Some(presenter) = guard.presenter.as_ref() {
+                    let _ = presenter.send(PresenterCommand::SetLayerBindings(bindings));
+                }
+            }
+        }
 
         Ok(guard.config)
     }

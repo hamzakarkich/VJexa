@@ -196,7 +196,7 @@ describe('Settings wiring invariants (React & Rust)', () => {
     expect(app).toContain('const performOpenOutput = useCallback(async (overrideSettings?: OutputSettings)');
     expect(app).toContain('nativeSetOutputAlwaysOnTop(next.outputAlwaysOnTop !== false)');
     expect(app).toContain('if (engineChanged)');
-    expect(app).toContain('else if (monitorChanged)');
+    expect(app).toContain('else if (monitorChanged || sizeChanged)');
     expect(app).toContain("case 'SET_FIT_MODE':");
     expect(app).toContain('engine.setOutputConfig(next.width, next.height, next.fitMode);');
   });
@@ -268,5 +268,25 @@ describe('Settings wiring invariants (React & Rust)', () => {
     expect(decoderRs).toContain('fn percent_decode_uri_path(');
     expect(poolRs).toContain('fn percent_decode_source_uri(');
     expect(poolRs).toContain('strip_windows_verbatim_str');
+  });
+
+  it('re-syncs layer bindings on live set_compute_mode and keeps high defaults everywhere', () => {
+    const modRs = readProjectFile('src-tauri/src/native_engine/mod.rs');
+    expect(modRs).toContain('guard.layer_pool.set_hw_mf_enabled(false);');
+    expect(modRs).toContain('guard.layer_pool.clear_hw_failed();');
+    expect(modRs).toContain('if let Some(snap) = guard.last_engine_snapshot.clone()');
+
+    const imgRs = readProjectFile('src-tauri/src/native_engine/image_loader.rs');
+    expect(imgRs).not.toContain('.expect("entry checked present")');
+
+    const dialog = readProjectFile('src/components/SettingsDialog.tsx');
+    expect(dialog).toContain("value={draftSettings.performanceMode ?? 'high'}");
+
+    const remoteOut = readProjectFile('src/components/RemoteOutputWindow.tsx');
+    expect(remoteOut).toContain("resolvePerformanceProfile('high')");
+    expect(remoteOut).toContain("snapshot.performanceMode ?? 'high'");
+
+    const engine = readProjectFile('src/engine/PlaybackEngine.ts');
+    expect(engine).toContain("private performanceMode: PerformanceMode = 'high';");
   });
 });

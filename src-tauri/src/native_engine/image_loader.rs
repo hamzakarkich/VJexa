@@ -457,13 +457,9 @@ impl ImageFrameCache {
     where
         F: FnOnce(ImageBudget) -> Result<DecodedFrame, ImageLoadError>,
     {
-        if let Some(existing) = self.entries.get(&key.source_key) {
-            if existing.key == key {
-                let tick = self.next_tick();
-                let entry = self
-                    .entries
-                    .get_mut(&key.source_key)
-                    .expect("entry checked present");
+        if self.entries.get(&key.source_key).map(|e| &e.key) == Some(&key) {
+            let tick = self.next_tick();
+            if let Some(entry) = self.entries.get_mut(&key.source_key) {
                 entry.last_used_tick = tick;
                 self.hits = self.hits.saturating_add(1);
                 return Ok((Arc::clone(&entry.frame), entry.generation));

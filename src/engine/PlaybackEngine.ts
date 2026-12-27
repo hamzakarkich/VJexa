@@ -142,8 +142,8 @@ export class PlaybackEngine {
   private filterCache = new Map<string, { key: string; value: string }>();
   private audioAnalyser = new MediaElementAudioAnalyser();
   private micVisualizerFrame: VisualizerSyncFrame | null = null;
-  private performanceMode: PerformanceMode = 'auto';
-  private performanceProfile: PerformanceProfile = resolvePerformanceProfile('auto');
+  private performanceMode: PerformanceMode = 'high';
+  private performanceProfile: PerformanceProfile = resolvePerformanceProfile('high');
   private imageCache = new PreScaledImageCache({
     maxEntries: this.performanceProfile.imageCacheMaxEntries,
     maxMemoryBytes: this.performanceProfile.imageCacheMaxBytes,
@@ -1658,6 +1658,9 @@ export class PlaybackEngine {
       this.stopLayerInternal(existing.id);
     }
     this.heldPlayingLayerIds = [];
+    this.micVisualizerFrame = null;
+    this.mirroredSuspendedLayerIds.clear();
+    this.nativeAudioSuppressedLayerId = null;
 
     if (!Array.isArray(savedLayers) || savedLayers.length === 0) {
       this.emit();

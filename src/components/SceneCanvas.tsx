@@ -119,7 +119,6 @@ export function SceneCanvas({
         if (!active || !mirrorStateRef.current.enabled || seq < decodeSeq) return;
         decodeSeq = seq;
         const c2d = canvas2dRef.current;
-        const cgl = canvasGlRef.current;
         if (!c2d) return;
         const ctx = c2d.getContext('2d');
         if (!ctx) return;

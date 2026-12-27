@@ -84,7 +84,7 @@ export function RemoteOutputWindow() {
   const scheduleRenderRef = useRef<() => void>(() => {});
   const updateFpsCapRef = useRef<(fps: number) => void>(() => {});
   const directMediaIdRef = useRef<string | null>(null);
-  const perfProfileRef = useRef<PerformanceProfile>(resolvePerformanceProfile('auto'));
+  const perfProfileRef = useRef<PerformanceProfile>(resolvePerformanceProfile('high'));
   const lastMetricsBroadcastAtRef = useRef<number>(0);
   const stateRef = useRef<SceneSyncMessage>({
     type: 'STATE_SNAPSHOT',
@@ -97,7 +97,7 @@ export function RemoteOutputWindow() {
     outputWidth: 1920,
     outputHeight: 1080,
     fitMode: 'contain',
-    performanceMode: 'auto',
+    performanceMode: 'high',
   });
   const [dims, setDims] = useState(() =>
     computeOutputCanvasDimensions(1920, 1080, perfProfileRef.current)
@@ -196,7 +196,7 @@ export function RemoteOutputWindow() {
         if (prev && next && JSON.stringify(prev) === JSON.stringify(next)) return prev;
         return next;
       });
-      const nextProfile = resolvePerformanceProfile(snapshot.performanceMode ?? 'auto');
+      const nextProfile = resolvePerformanceProfile(snapshot.performanceMode ?? 'high');
       const profileChanged =
         nextProfile.tier !== perfProfileRef.current.tier ||
         nextProfile.mode !== perfProfileRef.current.mode;

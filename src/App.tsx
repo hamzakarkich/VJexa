@@ -116,6 +116,7 @@ import {
   normalizeTextConfig,
   normalizeVisualizerConfig,
   parseProjectJson,
+  parseSessionJsonSafe,
   probeAndThumbnail,
   removeRecentProject,
   resolveValidDeckId,
@@ -159,6 +160,7 @@ import {
   nativeGetRemoteServerStatus,
   nativeGetRendererStatus,
   nativeListMonitors,
+  nativeLoadLastSession,
   nativeLoadPreferences,
   nativeLoadProjectFile,
   nativeOpenOutputWindow,
@@ -183,6 +185,7 @@ import {
   nativeRendererSyncTextLayers,
   nativeRendererSyncVisualizers,
   nativeResolveMediaPermissionRequest,
+  nativeSaveLastSession,
   nativeSavePreferences,
   nativeSaveProjectFile,
   nativeScanMediaFolder,
@@ -384,9 +387,7 @@ function VJexaStudio() {
     loadShortcuts()
   );
   const [recentProjects, setRecentProjects] = useState<RecentProject[]>(() => loadRecentProjects());
-  const [recoveryCandidate, setRecoveryCandidate] = useState<AutosaveRecord | null>(() =>
-    loadAutosave()
-  );
+  const [recoveryCandidate, setRecoveryCandidate] = useState<AutosaveRecord | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [parallel, setParallel] = useState(false);
   const [fadeMs, setFadeMs] = useState<number>(initialSettings.defaultTransitionMs);
@@ -533,6 +534,25 @@ function VJexaStudio() {
   const settingsRef = useRef<OutputSettings>(initialSettings);
   settingsRef.current = settings;
   const settingsModifiedByUserRef = useRef(false);
+  const prefsLoadedFromDiskRef = useRef(false);
+  const sessionReadyRef = useRef(false);
+  const sessionOutputMappingRef = useRef<OutputMappingConfig | null>(null);
+  const sessionSnapshotGetterRef = useRef<() => AutosaveRecord>(() => ({
+    savedAt: new Date().toISOString(),
+    projectName: 'Untitled Show.json',
+    data: serializeProject(
+      'Untitled Show.json',
+      [],
+      [],
+      [],
+      false,
+      100,
+      100,
+      false,
+      0,
+      initialSettings
+    ),
+  }));
   const pendingPermissionRef = useRef<{
     kind: MediaPermissionKind;
     resolve: (allowed: boolean) => void;
@@ -2160,6 +2180,7 @@ function VJexaStudio() {
 
       nativeLoadPreferences().then((rawPrefs) => {
         if (!active) return;
+        prefsLoadedFromDiskRef.current = true;
         // Skip overwriting if the user already changed a setting before async disk load finished.
         if (settingsModifiedByUserRef.current) return;
         if (rawPrefs) {
@@ -2169,10 +2190,13 @@ function VJexaStudio() {
             available.length > 0 && !available.some((m) => m.id === prefs.selectedMonitorId)
               ? (available.find((m) => !m.isPrimary) ?? available[0]).id
               : prefs.selectedMonitorId;
-          const finalPrefs =
+          const resolvedPrefs =
             resolvedMonitorId !== prefs.selectedMonitorId
               ? { ...prefs, selectedMonitorId: resolvedMonitorId }
               : prefs;
+          const finalPrefs = sessionOutputMappingRef.current
+            ? { ...resolvedPrefs, outputMapping: sessionOutputMappingRef.current }
+            : resolvedPrefs;
           settingsRef.current = finalPrefs;
           setSettings(finalPrefs);
           setFadeMs(finalPrefs.defaultTransitionMs);
@@ -2384,45 +2408,50 @@ function VJexaStudio() {
     [media, decks, settings, parallel, masterOpacity, masterVolume, masterMute, fadeMs, cleanSnapshot]
   );
 
-  // Warn before accidentally closing window with unsaved changes
-  useEffect(() => {
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!isDirty) return;
-      e.preventDefault();
-      e.returnValue = '';
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [isDirty]);
+  // Keep a synchronous snapshot builder so unload/pagehide always flushes the latest session.
+  const layersSessionKey = useMemo(
+    () =>
+      layers
+        .map(
+          (l) =>
+            `${l.id}:${l.enabled ? 1 : 0}:${l.opacity}:${l.volume}:${l.mute ? 1 : 0}:${l.loop ? 1 : 0}:${l.speed ?? 1}:${l.blendMode}:${l.zIndex}:${JSON.stringify(l.effects ?? '')}:${JSON.stringify(l.audioMod ?? '')}:${JSON.stringify(l.textConfig ?? '')}:${JSON.stringify(l.visualizerConfig ?? '')}`
+        )
+        .join('|'),
+    [layers]
+  );
 
-  // Autosave dirty project state every 10 seconds when enabled.
-  // Reads layers via layersRef so 180ms playback clock ticks do not reset the debounce indefinitely.
-  useEffect(() => {
-    if (!settings.autosaveEnabled || !isDirty) return;
-    const id = window.setTimeout(() => {
-      const data = serializeProject(
-        projectName,
-        media,
-        decks,
-        layersRef.current,
-        parallel,
-        masterOpacity,
-        masterVolume,
-        masterMute,
-        fadeMs,
-        settings
-      );
-      saveAutosave({
-        savedAt: new Date().toISOString(),
-        projectName,
-        projectPath,
-        data,
-      });
-    }, 10000);
-    return () => window.clearTimeout(id);
+  const buildCurrentSessionRecord = useCallback((): AutosaveRecord => {
+    const data = serializeProject(
+      projectName,
+      media,
+      decks,
+      layersRef.current,
+      parallel,
+      masterOpacity,
+      masterVolume,
+      masterMute,
+      fadeMs,
+      settings,
+      {
+        activeDeckId,
+        selectedLayerId,
+        selectedClipId,
+        selectedFolder,
+        activeTab: mediaTypeFilter,
+        transitionType,
+        bpm,
+        audioReactOn: false,
+        showLibrary,
+        showInspector,
+      }
+    );
+    return {
+      savedAt: new Date().toISOString(),
+      projectName,
+      projectPath,
+      data,
+    };
   }, [
-    settings,
-    isDirty,
     projectName,
     projectPath,
     media,
@@ -2432,6 +2461,60 @@ function VJexaStudio() {
     masterVolume,
     masterMute,
     fadeMs,
+    settings,
+    activeDeckId,
+    selectedLayerId,
+    selectedClipId,
+    selectedFolder,
+    mediaTypeFilter,
+    transitionType,
+    bpm,
+    showLibrary,
+    showInspector,
+  ]);
+
+  sessionSnapshotGetterRef.current = buildCurrentSessionRecord;
+
+  const flushSessionSave = useCallback(() => {
+    if (!sessionReadyRef.current) return;
+    const record = sessionSnapshotGetterRef.current();
+    saveAutosave(record);
+    if (isTauriRuntime()) {
+      void nativeSaveLastSession(record);
+    }
+  }, []);
+
+  // Flush session state on unload/pagehide and warn before closing with unsaved project changes.
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      flushSessionSave();
+      if (!isDirty) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    const onPageHide = () => {
+      flushSessionSave();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [isDirty, flushSessionSave]);
+
+  // Auto-save session state (debounced) once initial startup restore completes.
+  // Keyed on layersSessionKey so 180ms playback clock ticks do not reset the debounce or spam disk.
+  useEffect(() => {
+    if (!sessionReadyRef.current) return;
+    const id = window.setTimeout(() => {
+      flushSessionSave();
+    }, 1200);
+    return () => window.clearTimeout(id);
+  }, [
+    buildCurrentSessionRecord,
+    layersSessionKey,
+    flushSessionSave,
   ]);
 
   // Derived availability map from media state (avoids stale ref reads in render)
@@ -3284,7 +3367,13 @@ function VJexaStudio() {
   );
 
   const applyProjectData = useCallback(
-    async (data: ProjectData, fileName: string, filePath?: string) => {
+    async (
+      data: ProjectData,
+      fileName: string,
+      filePath?: string,
+      options?: { isSessionRestore?: boolean }
+    ) => {
+      const isSessionRestore = Boolean(options?.isSessionRestore);
       const token = ++loadTokenRef.current;
       engine.stopAll();
 
@@ -3330,8 +3419,35 @@ function VJexaStudio() {
         })),
       }));
 
+      const nextActiveDeckId = resolveValidDeckId(loadedDecks, data.activeDeckId ?? '');
+      const nextSelectedClipId =
+        data.selectedClipId &&
+        loadedDecks.some((d) => d.clips.some((c) => c.id === data.selectedClipId))
+          ? data.selectedClipId
+          : null;
       const nextFade = data.fadeMs ?? data.settings.defaultTransitionMs;
       const nextMasterVolume = data.masterVolume ?? 100;
+      const nextTransitionType: TransitionType =
+        data.transitionType && TRANSITION_TYPES.some((t) => t.value === data.transitionType)
+          ? data.transitionType
+          : 'crossfade';
+      const nextBpm =
+        typeof data.bpm === 'number' && Number.isFinite(data.bpm)
+          ? Math.round(Math.max(0, Math.min(300, data.bpm)))
+          : 0;
+
+      // On automatic session restore, never clobber newer machine-level disk preferences
+      // or edits the user already made before async load finished.
+      let effectiveSettings = data.settings;
+      if (isSessionRestore) {
+        sessionOutputMappingRef.current = data.settings.outputMapping ?? null;
+        if (settingsModifiedByUserRef.current || prefsLoadedFromDiskRef.current) {
+          effectiveSettings = {
+            ...settingsRef.current,
+            outputMapping: data.settings.outputMapping,
+          };
+        }
+      }
 
       setProjectName(fileName);
       setProjectPath(filePath);
@@ -3340,32 +3456,60 @@ function VJexaStudio() {
       setUndoStack([]);
       setRedoStack([]);
       setDecks(loadedDecks);
-      setActiveDeckId(loadedDecks[0].id);
-      setSelectedClipId(null);
-      setSelectedFolder('__ALL__');
-      setSettings(data.settings);
+      setActiveDeckId(nextActiveDeckId);
+      setSelectedClipId(nextSelectedClipId);
+      setSelectedFolder(data.selectedFolder || '__ALL__');
+      if (data.activeTab) {
+        setMediaTypeFilter(data.activeTab);
+      }
+      if (typeof data.showLibrary === 'boolean') {
+        setShowLibrary(data.showLibrary);
+      }
+      if (typeof data.showInspector === 'boolean') {
+        setShowInspector(data.showInspector);
+      }
+      settingsRef.current = effectiveSettings;
+      setSettings(effectiveSettings);
       setFadeMs(nextFade);
+      setTransitionType(nextTransitionType);
       setParallel(data.parallel);
       setMasterOpacity(data.masterOpacity);
       setMasterVolume(nextMasterVolume);
       setMasterMute(data.masterMute);
+      setBpm(nextBpm);
+      // Never auto-enable live mic capture, flash, or Output Screen 2 on restore.
+      setFlashActive(false);
+      if (isSessionRestore) {
+        setAudioReactOn(false);
+      }
 
-      engine.setOutputConfig(data.settings.width, data.settings.height, data.settings.fitMode);
-      engine.setOutputMapping(data.settings.outputMapping);
-      engine.setPerformanceMode(data.settings.performanceMode ?? 'high');
-      engine.setMaxLayers(data.settings.maxLayers);
+      engine.setOutputConfig(
+        effectiveSettings.width,
+        effectiveSettings.height,
+        effectiveSettings.fitMode
+      );
+      engine.setOutputMapping(effectiveSettings.outputMapping);
+      engine.setPerformanceMode(effectiveSettings.performanceMode ?? 'high');
+      engine.setMaxLayers(effectiveSettings.maxLayers);
       engine.setFadeMs(nextFade);
+      engine.setTransitionType(nextTransitionType);
       engine.setParallel(data.parallel);
       engine.setMasterOpacity(data.masterOpacity);
       engine.setMasterVolume(nextMasterVolume);
       engine.setMasterMute(data.masterMute);
+      let restoredLayerIds = new Set<string>();
       if (Array.isArray(data.layers) && data.layers.length > 0) {
-        engine.restoreLayersPaused(data.layers, loadedMedia);
+        const restored = engine.restoreLayersPaused(data.layers, loadedMedia);
+        restoredLayerIds = new Set(restored.map((l) => l.id));
       }
-      setSelectedLayerId(null);
+      setSelectedLayerId(
+        data.selectedLayerId && restoredLayerIds.has(data.selectedLayerId)
+          ? data.selectedLayerId
+          : null
+      );
 
       setCleanSnapshot(
-        snapshotProjectState(loadedMedia, loadedDecks, data.settings, {
+        snapshotProjectState(loadedMedia, loadedDecks, effectiveSettings, {
           parallel: data.parallel,
           masterOpacity: data.masterOpacity,
           masterVolume: nextMasterVolume,
@@ -3374,22 +3518,33 @@ function VJexaStudio() {
         })
       );
 
-      const updatedRecent = saveRecentProject({
-        name: fileName,
-        path: filePath,
-        savedAt: new Date().toISOString(),
-        deckCount: loadedDecks.length,
-        clipCount: loadedDecks.reduce((acc, d) => acc + d.clips.length, 0),
-      });
-      setRecentProjects(updatedRecent);
+      if (!isSessionRestore) {
+        const updatedRecent = saveRecentProject({
+          name: fileName,
+          path: filePath,
+          savedAt: new Date().toISOString(),
+          deckCount: loadedDecks.length,
+          clipCount: loadedDecks.reduce((acc, d) => acc + d.clips.length, 0),
+        });
+        setRecentProjects(updatedRecent);
+      }
 
       const missingCount = loadedMedia.filter((m) => !m.available).length;
-      showStatus(
-        missingCount > 0
-          ? `Opened ${fileName} · ${missingCount} file(s) need relinking`
-          : `Opened ${fileName}`,
-        5500
-      );
+      if (isSessionRestore) {
+        showStatus(
+          missingCount > 0
+            ? `Restored last session (paused) · ${missingCount} file(s) missing`
+            : `Restored last session: ${formatProjectDisplayName(fileName)} (paused)`,
+          5500
+        );
+      } else {
+        showStatus(
+          missingCount > 0
+            ? `Opened ${fileName} · ${missingCount} file(s) need relinking`
+            : `Opened ${fileName}`,
+          5500
+        );
+      }
 
       // Regenerate thumbnails for all available media when reopening a project or autosave
       const toThumb = loadedMedia.filter((m) => m.available && m.url);
@@ -3464,6 +3619,65 @@ function VJexaStudio() {
     [engine, showStatus, updateAssetMetadata]
   );
 
+  // Automatic last-session restore on boot (cleanly paused; unlocks auto-save only after completion).
+  const startupRestoreRanRef = useRef(false);
+  useEffect(() => {
+    if (startupRestoreRanRef.current) return;
+    startupRestoreRanRef.current = true;
+    let active = true;
+    void (async () => {
+      try {
+        let record: AutosaveRecord | null = null;
+        let loadError: string | undefined;
+
+        if (isTauriRuntime()) {
+          const disk = await nativeLoadLastSession();
+          if (disk.error) {
+            loadError = disk.error;
+          } else if (disk.raw) {
+            const parsed = parseSessionJsonSafe(disk.raw);
+            record = parsed.record;
+            loadError = parsed.error;
+          }
+        }
+
+        if (!record) {
+          record = loadAutosave();
+        }
+
+        if (!active) return;
+
+        if (record) {
+          let verifiedPath = record.projectPath;
+          if (isTauriRuntime() && verifiedPath) {
+            const existsMap = await nativeCheckFilesExist([verifiedPath]);
+            if (!existsMap[verifiedPath]) {
+              verifiedPath = undefined;
+            }
+          }
+          if (!active) return;
+          setRecoveryCandidate(null);
+          await applyProjectData(record.data, record.projectName, verifiedPath, {
+            isSessionRestore: true,
+          });
+        } else if (loadError) {
+          showStatus(loadError, 6000);
+        }
+      } catch {
+        if (active) {
+          showStatus('Could not restore last session; starting clean.', 5000);
+        }
+      } finally {
+        if (active) {
+          sessionReadyRef.current = true;
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [applyProjectData, showStatus]);
+
   const createFromTemplate = useCallback(
     (template: ProjectTemplate) => {
       confirmDiscardIfDirty(() => {
@@ -3489,7 +3703,6 @@ function VJexaStudio() {
         setSettings(nextSettings);
         engine.setParallel(template.parallel);
         engine.setFadeMs(template.defaultTransitionMs);
-        clearAutosave();
         setRecoveryCandidate(null);
         setCleanSnapshot(
           snapshotProjectState([], createdDecks, nextSettings, {
@@ -3563,7 +3776,6 @@ function VJexaStudio() {
         const displayName = savedPath ? getFileName(savedPath) : safeName;
         setProjectName(displayName);
         setProjectPath(savedPath);
-        clearAutosave();
         setRecoveryCandidate(null);
         setCleanSnapshot(
           snapshotProjectState(media, decks, settings, {

@@ -610,7 +610,7 @@ export function SettingsDialog({
             </select>
             <p className="mt-2 text-[11px] leading-relaxed text-vj-text-muted">
               {(draftSettings.outputEngine ?? 'd3d11') === 'd3d11'
-                ? 'Default on Windows. Opens a native borderless Direct3D 11 output window supporting multi-layer video (via FFmpeg subprocess pipes & native HAP), local static images, instanced audio visualizers, transforms/effects, blend modes, and multi-slice mapping. Automatically falls back to WebView2 if unavailable, or when camera, text, animated GIFs, or remote URLs are visible. Note: the “NVIDIA Overlay (Alt+Z)” toast is an external driver overlay — disable it for vjexa.exe in the NVIDIA App if desired.'
+                ? 'Default on Windows. Opens a native borderless Direct3D 11 output window supporting multi-layer video (native D3D11VA Media Foundation, HAP, and FFmpeg pipes), local static images, DirectWrite text layers, instanced audio visualizers, transforms/effects, blend modes, and multi-slice mapping. Automatically falls back to WebView2 if unavailable, or when camera, animated GIFs, remote URLs, or unavailable DirectWrite text are visible. Note: the “NVIDIA Overlay (Alt+Z)” toast is an external driver overlay — disable it for vjexa.exe in the NVIDIA App if desired.'
                 : 'Uses the multi-layer WebView2 HTML5 canvas compositor supporting video, image, text, camera, transitions, and blend modes. Also used automatically when running in a browser or when Direct3D 11 is unavailable.'}
             </p>
           </div>
@@ -889,7 +889,7 @@ export function SettingsDialog({
             </label>
             <select
               id="settings-performance-mode"
-              value={draftSettings.performanceMode ?? 'auto'}
+              value={draftSettings.performanceMode ?? 'high'}
               onChange={(e) => {
                 const val = e.target.value;
                 const next: PerformanceMode =

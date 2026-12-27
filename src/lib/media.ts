@@ -225,6 +225,21 @@ const PREFS_KEY = 'vjexa_preferences_v2';
 const RECENT_KEY = 'vjexa_recent_projects_v1';
 const AUTOSAVE_KEY = 'vjexa_autosave_v1';
 const MAX_RECENT_PROJECTS = 8;
+const MAX_LOCAL_AUTOSAVE_BYTES = 5 * 1024 * 1024;
+export const MAX_SESSION_BYTES = 50 * 1024 * 1024;
+
+export interface ProjectSessionState {
+  activeDeckId?: string;
+  selectedLayerId?: string | null;
+  selectedClipId?: string | null;
+  selectedFolder?: string;
+  activeTab?: 'all' | 'video' | 'image' | 'audio';
+  transitionType?: TransitionType;
+  bpm?: number;
+  audioReactOn?: boolean;
+  showLibrary?: boolean;
+  showInspector?: boolean;
+}
 
 export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -1145,11 +1160,65 @@ export function removeRecentProject(target: { name: string; path?: string }): Re
   return next;
 }
 
-export function saveAutosave(record: AutosaveRecord): void {
+export function parseSessionJsonSafe(
+  raw: string,
+  maxBytes: number = MAX_SESSION_BYTES
+): { record: AutosaveRecord | null; error?: string } {
+  if (!raw || typeof raw !== 'string') {
+    return { record: null };
+  }
+  if (raw.length > maxBytes) {
+    return {
+      record: null,
+      error: `Last session exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB safety limit and was skipped.`,
+    };
+  }
   try {
-    localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(record));
+    const parsed = JSON.parse(raw) as Partial<AutosaveRecord>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      !parsed.data ||
+      typeof parsed.data !== 'object' ||
+      typeof parsed.projectName !== 'string' ||
+      !parsed.projectName.trim() ||
+      typeof parsed.savedAt !== 'string' ||
+      !parsed.savedAt.trim()
+    ) {
+      return {
+        record: null,
+        error: 'Last session data was invalid and could not be restored.',
+      };
+    }
+    const data = parseProjectJson(JSON.stringify(parsed.data));
+    return {
+      record: {
+        savedAt: parsed.savedAt,
+        projectName: parsed.projectName,
+        projectPath: typeof parsed.projectPath === 'string' && parsed.projectPath.trim()
+          ? parsed.projectPath
+          : undefined,
+        data,
+      },
+    };
   } catch {
-    // ignore storage quota errors
+    return {
+      record: null,
+      error: 'Last session file was corrupted and could not be restored.',
+    };
+  }
+}
+
+export function saveAutosave(record: AutosaveRecord): boolean {
+  try {
+    const serialized = JSON.stringify(record);
+    if (serialized.length > MAX_LOCAL_AUTOSAVE_BYTES) {
+      return false;
+    }
+    localStorage.setItem(AUTOSAVE_KEY, serialized);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1157,24 +1226,7 @@ export function loadAutosave(): AutosaveRecord | null {
   try {
     const raw = localStorage.getItem(AUTOSAVE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<AutosaveRecord>;
-    if (
-      !parsed ||
-      !parsed.data ||
-      typeof parsed.projectName !== 'string' ||
-      !parsed.projectName.trim() ||
-      typeof parsed.savedAt !== 'string' ||
-      !parsed.savedAt.trim()
-    ) {
-      return null;
-    }
-    const data = parseProjectJson(JSON.stringify(parsed.data));
-    return {
-      savedAt: parsed.savedAt,
-      projectName: parsed.projectName,
-      projectPath: typeof parsed.projectPath === 'string' ? parsed.projectPath : undefined,
-      data,
-    };
+    return parseSessionJsonSafe(raw, MAX_LOCAL_AUTOSAVE_BYTES).record;
   } catch {
     return null;
   }
@@ -1198,8 +1250,21 @@ export function serializeProject(
   masterVolume: number,
   masterMute: boolean,
   fadeMs: number,
-  settings: OutputSettings
+  settings: OutputSettings,
+  sessionState?: ProjectSessionState
 ): ProjectData {
+  const validTab =
+    sessionState?.activeTab === 'all' ||
+    sessionState?.activeTab === 'video' ||
+    sessionState?.activeTab === 'image' ||
+    sessionState?.activeTab === 'audio'
+      ? sessionState.activeTab
+      : undefined;
+  const validTransition =
+    sessionState?.transitionType &&
+    TRANSITION_TYPES.some((t) => t.value === sessionState.transitionType)
+      ? sessionState.transitionType
+      : undefined;
   return {
     version: 2,
     appVersion: APP_VERSION,
@@ -1210,6 +1275,30 @@ export function serializeProject(
     masterVolume: clamp(masterVolume, 0, 100),
     masterMute,
     fadeMs: Math.round(clamp(fadeMs, 0, 10000)),
+    ...(sessionState?.activeDeckId ? { activeDeckId: sessionState.activeDeckId } : {}),
+    ...(sessionState?.selectedLayerId !== undefined
+      ? { selectedLayerId: sessionState.selectedLayerId }
+      : {}),
+    ...(sessionState?.selectedClipId !== undefined
+      ? { selectedClipId: sessionState.selectedClipId }
+      : {}),
+    ...(typeof sessionState?.selectedFolder === 'string' && sessionState.selectedFolder
+      ? { selectedFolder: sessionState.selectedFolder }
+      : {}),
+    ...(validTab ? { activeTab: validTab } : {}),
+    ...(validTransition ? { transitionType: validTransition } : {}),
+    ...(typeof sessionState?.bpm === 'number' && Number.isFinite(sessionState.bpm)
+      ? { bpm: Math.round(clamp(sessionState.bpm, 0, 300)) }
+      : {}),
+    ...(typeof sessionState?.audioReactOn === 'boolean'
+      ? { audioReactOn: sessionState.audioReactOn }
+      : {}),
+    ...(typeof sessionState?.showLibrary === 'boolean'
+      ? { showLibrary: sessionState.showLibrary }
+      : {}),
+    ...(typeof sessionState?.showInspector === 'boolean'
+      ? { showInspector: sessionState.showInspector }
+      : {}),
     settings: sanitizeOutputSettings(settings),
     media: media.map((m) => ({
       id: m.id,
@@ -1538,6 +1627,34 @@ export function parseProjectJson(text: string): ProjectData {
     fadeMs: Math.round(
       clamp(safeFiniteNumber(raw.fadeMs, sanitizedSettings.defaultTransitionMs), 0, 10000)
     ),
+    ...(typeof raw.activeDeckId === 'string' && raw.activeDeckId.trim()
+      ? { activeDeckId: resolveValidDeckId(decks, raw.activeDeckId) }
+      : {}),
+    ...(raw.selectedLayerId === null || typeof raw.selectedLayerId === 'string'
+      ? { selectedLayerId: raw.selectedLayerId }
+      : {}),
+    ...(raw.selectedClipId === null || typeof raw.selectedClipId === 'string'
+      ? { selectedClipId: raw.selectedClipId }
+      : {}),
+    ...(typeof raw.selectedFolder === 'string' && raw.selectedFolder.trim()
+      ? { selectedFolder: raw.selectedFolder }
+      : {}),
+    ...(raw.activeTab === 'all' ||
+    raw.activeTab === 'video' ||
+    raw.activeTab === 'image' ||
+    raw.activeTab === 'audio'
+      ? { activeTab: raw.activeTab }
+      : {}),
+    ...(typeof raw.transitionType === 'string' &&
+    TRANSITION_TYPES.some((t) => t.value === raw.transitionType)
+      ? { transitionType: raw.transitionType as TransitionType }
+      : {}),
+    ...(typeof raw.bpm === 'number' && Number.isFinite(raw.bpm)
+      ? { bpm: Math.round(clamp(raw.bpm, 0, 300)) }
+      : {}),
+    ...(typeof raw.audioReactOn === 'boolean' ? { audioReactOn: raw.audioReactOn } : {}),
+    ...(typeof raw.showLibrary === 'boolean' ? { showLibrary: raw.showLibrary } : {}),
+    ...(typeof raw.showInspector === 'boolean' ? { showInspector: raw.showInspector } : {}),
     settings: sanitizedSettings,
     media: dedupedMedia,
     decks,

@@ -387,6 +387,16 @@ export interface ProjectData {
   masterVolume: number;
   masterMute: boolean;
   fadeMs?: number;
+  activeDeckId?: string;
+  selectedLayerId?: string | null;
+  selectedClipId?: string | null;
+  selectedFolder?: string;
+  activeTab?: 'all' | 'video' | 'image' | 'audio';
+  transitionType?: TransitionType;
+  bpm?: number;
+  audioReactOn?: boolean;
+  showLibrary?: boolean;
+  showInspector?: boolean;
   settings: OutputSettings;
   media: Array<{
     id: string;

@@ -32,6 +32,16 @@ const SCENE_SYNC_EVENT: &str = "vjexa-scene-sync";
 const FFMPEG_INSTALL_PROGRESS_EVENT: &str = "vjexa-ffmpeg-install-progress";
 const MAX_PROJECT_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_PREFERENCES_BYTES: u64 = 1 * 1024 * 1024;
+const MAX_WINDOW_STATE_BYTES: u64 = 64 * 1024;
+const MIN_MAIN_WINDOW_WIDTH: u32 = 1120;
+const MIN_MAIN_WINDOW_HEIGHT: u32 = 680;
+const MAX_MAIN_WINDOW_WIDTH: u32 = 15_360;
+const MAX_MAIN_WINDOW_HEIGHT: u32 = 8_640;
+const DEFAULT_MAIN_WINDOW_WIDTH: u32 = 1440;
+const DEFAULT_MAIN_WINDOW_HEIGHT: u32 = 860;
+const WINDOW_STATE_FILE: &str = "window-state.json";
+const LAST_SESSION_FILE: &str = "last-session.json";
+const WINDOW_STATE_DEBOUNCE_MS: u64 = 350;
 const MAX_SCAN_ENTRIES: usize = 10_000;
 const ALLOWED_UPDATER_HOSTS: &[&str] = &[
     "github.com",
@@ -1305,6 +1315,259 @@ fn load_preferences(app: AppHandle) -> Result<Option<String>, String> {
     fs::read_to_string(path).map(Some).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct MainWindowState {
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    maximized: bool,
+}
+
+impl Default for MainWindowState {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_MAIN_WINDOW_WIDTH,
+            height: DEFAULT_MAIN_WINDOW_HEIGHT,
+            x: 0,
+            y: 0,
+            maximized: true,
+        }
+    }
+}
+
+impl MainWindowState {
+    fn clamped(self) -> Self {
+        Self {
+            width: self
+                .width
+                .clamp(MIN_MAIN_WINDOW_WIDTH, MAX_MAIN_WINDOW_WIDTH),
+            height: self
+                .height
+                .clamp(MIN_MAIN_WINDOW_HEIGHT, MAX_MAIN_WINDOW_HEIGHT),
+            x: self.x,
+            y: self.y,
+            maximized: self.maximized,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonitorRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn parse_window_state_json(raw: &str) -> Option<MainWindowState> {
+    if (raw.len() as u64) > MAX_WINDOW_STATE_BYTES {
+        return None;
+    }
+    serde_json::from_str::<MainWindowState>(raw)
+        .ok()
+        .map(MainWindowState::clamped)
+}
+
+fn validate_window_rect_on_monitors(
+    state: MainWindowState,
+    monitors: &[MonitorRect],
+) -> (MainWindowState, bool) {
+    let clamped = state.clamped();
+    if monitors.is_empty() {
+        return (clamped, false);
+    }
+
+    let win_left = clamped.x as i64;
+    let win_top = clamped.y as i64;
+    let win_right = win_left + clamped.width as i64;
+    let win_bottom = win_top + clamped.height as i64;
+
+    let visible_on_any = monitors.iter().any(|m| {
+        let mon_left = m.x as i64;
+        let mon_top = m.y as i64;
+        let mon_right = mon_left + m.width as i64;
+        let mon_bottom = mon_top + m.height as i64;
+        let overlap_w = win_right.min(mon_right) - win_left.max(mon_left);
+        let overlap_h = win_bottom.min(mon_bottom) - win_top.max(mon_top);
+        let top_reachable = win_top >= mon_top - 40 && win_top <= mon_bottom - 40;
+        overlap_w >= 200 && overlap_h >= 100 && top_reachable
+    });
+
+    if visible_on_any {
+        return (clamped, true);
+    }
+
+    // Off-screen or unplugged monitor: center safely on the primary/first monitor.
+    let primary = monitors[0];
+    let safe_w = clamped
+        .width
+        .min(primary.width.max(MIN_MAIN_WINDOW_WIDTH))
+        .clamp(MIN_MAIN_WINDOW_WIDTH, MAX_MAIN_WINDOW_WIDTH);
+    let safe_h = clamped
+        .height
+        .min(primary.height.max(MIN_MAIN_WINDOW_HEIGHT))
+        .clamp(MIN_MAIN_WINDOW_HEIGHT, MAX_MAIN_WINDOW_HEIGHT);
+    let centered_x = primary.x as i64 + (primary.width as i64 - safe_w as i64) / 2;
+    let centered_y = primary.y as i64 + (primary.height as i64 - safe_h as i64) / 2;
+    let reset = MainWindowState {
+        width: safe_w,
+        height: safe_h,
+        x: centered_x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        y: centered_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        maximized: clamped.maximized,
+    };
+    (reset, true)
+}
+
+fn apply_window_state_update(
+    prev: MainWindowState,
+    is_minimized: bool,
+    is_maximized: bool,
+    outer_pos: Option<(i32, i32)>,
+    inner_size: Option<(u32, u32)>,
+) -> Option<MainWindowState> {
+    if is_minimized {
+        return None;
+    }
+    if is_maximized {
+        if prev.maximized {
+            return None;
+        }
+        return Some(MainWindowState {
+            maximized: true,
+            ..prev
+        });
+    }
+    let mut next = prev;
+    next.maximized = false;
+    if let Some((w, h)) = inner_size {
+        if w > 0 && h > 0 {
+            next.width = w.clamp(MIN_MAIN_WINDOW_WIDTH, MAX_MAIN_WINDOW_WIDTH);
+            next.height = h.clamp(MIN_MAIN_WINDOW_HEIGHT, MAX_MAIN_WINDOW_HEIGHT);
+        }
+    }
+    if let Some((x, y)) = outer_pos {
+        next.x = x;
+        next.y = y;
+    }
+    if next == prev {
+        return None;
+    }
+    Some(next)
+}
+
+#[cfg(desktop)]
+struct MainWindowStateTracker {
+    path: PathBuf,
+    state: std::sync::Mutex<MainWindowState>,
+    write_gen: AtomicU64,
+}
+
+#[cfg(desktop)]
+impl MainWindowStateTracker {
+    fn new(path: PathBuf, initial: MainWindowState) -> Self {
+        Self {
+            path,
+            state: std::sync::Mutex::new(initial),
+            write_gen: AtomicU64::new(0),
+        }
+    }
+
+    fn update_from_window(&self, win: &tauri::WebviewWindow) -> Option<MainWindowState> {
+        let is_minimized = win.is_minimized().unwrap_or(false);
+        let is_maximized = win.is_maximized().unwrap_or(false);
+        let outer_pos = win.outer_position().ok().map(|p| (p.x, p.y));
+        let inner_size = win.inner_size().ok().map(|s| (s.width, s.height));
+        let mut guard = self.state.lock().ok()?;
+        let next = apply_window_state_update(*guard, is_minimized, is_maximized, outer_pos, inner_size)?;
+        *guard = next;
+        Some(next)
+    }
+
+    fn schedule_save(self: &std::sync::Arc<Self>) {
+        let gen = self.write_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let tracker = std::sync::Arc::clone(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(WINDOW_STATE_DEBOUNCE_MS));
+            if tracker.write_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            tracker.flush_now();
+        });
+    }
+
+    fn flush_now(&self) {
+        let snapshot = match self.state.lock() {
+            Ok(guard) => *guard,
+            Err(_) => return,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            if let Err(err) = save_file_atomic(&self.path, &json) {
+                eprintln!("Could not persist main window state: {}", err);
+            }
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn window_state_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("Could not resolve config directory: {}", e))?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join(WINDOW_STATE_FILE))
+}
+
+#[cfg(desktop)]
+fn read_window_state_file(path: &Path) -> Option<MainWindowState> {
+    if !path.is_file() {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > MAX_WINDOW_STATE_BYTES {
+        eprintln!(
+            "Window state file exceeds {} byte safety limit; ignoring.",
+            MAX_WINDOW_STATE_BYTES
+        );
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    parse_window_state_json(&raw)
+}
+
+fn last_session_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("Could not resolve config directory: {}", e))?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join(LAST_SESSION_FILE))
+}
+
+#[tauri::command]
+fn save_last_session(app: AppHandle, contents: String) -> Result<(), String> {
+    if (contents.len() as u64) > MAX_PROJECT_BYTES {
+        return Err("Session file exceeds the 50 MB safety limit.".into());
+    }
+    let path = last_session_path(&app)?;
+    save_file_atomic(&path, &contents)
+}
+
+#[tauri::command]
+fn load_last_session(app: AppHandle) -> Result<Option<String>, String> {
+    let path = last_session_path(&app)?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let meta = fs::metadata(&path).map_err(|e| format!("Could not stat last session: {}", e))?;
+    if meta.len() > MAX_PROJECT_BYTES {
+        return Err("Last session file exceeds the 50 MB safety limit.".into());
+    }
+    fs::read_to_string(path).map(Some).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn sync_engine_snapshot(
     app: AppHandle,
@@ -1754,6 +2017,70 @@ pub fn run() {
         }
         if let Some(main_win) = app.get_webview_window("main") {
             permissions::install_permission_handler(&main_win, app.handle().clone());
+
+            if let Ok(state_path) = window_state_path(app.handle()) {
+                let saved = read_window_state_file(&state_path);
+                let initial_state = if let Some(raw_state) = saved {
+                    let monitors: Vec<MonitorRect> = main_win
+                        .available_monitors()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|m| {
+                            let pos = m.position();
+                            let sz = m.size();
+                            MonitorRect {
+                                x: pos.x,
+                                y: pos.y,
+                                width: sz.width,
+                                height: sz.height,
+                            }
+                        })
+                        .collect();
+                    let (validated, has_position) =
+                        validate_window_rect_on_monitors(raw_state, &monitors);
+                    let _ = main_win.set_size(PhysicalSize::new(validated.width, validated.height));
+                    if has_position {
+                        let _ = main_win.set_position(PhysicalPosition::new(validated.x, validated.y));
+                    } else {
+                        let _ = main_win.center();
+                    }
+                    if validated.maximized {
+                        let _ = main_win.maximize();
+                    } else {
+                        let _ = main_win.unmaximize();
+                    }
+                    validated
+                } else {
+                    MainWindowState::default()
+                };
+
+                let tracker = std::sync::Arc::new(MainWindowStateTracker::new(
+                    state_path,
+                    initial_state,
+                ));
+                let win_for_events = main_win.clone();
+                let tracker_for_events = std::sync::Arc::clone(&tracker);
+                main_win.on_window_event(move |event| {
+                    if win_for_events.label() != "main" {
+                        return;
+                    }
+                    match event {
+                        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                            if tracker_for_events.update_from_window(&win_for_events).is_some() {
+                                tracker_for_events.schedule_save();
+                            }
+                        }
+                        tauri::WindowEvent::CloseRequested { .. } => {
+                            let _ = tracker_for_events.update_from_window(&win_for_events);
+                            tracker_for_events
+                                .write_gen
+                                .fetch_add(1, Ordering::SeqCst);
+                            tracker_for_events.flush_now();
+                        }
+                        _ => {}
+                    }
+                });
+            }
         }
         let native = app.state::<NativeEngineManager>();
         if let Some(managed_dir) = resolve_app_managed_ffmpeg_dir(app.handle()) {
@@ -1791,6 +2118,8 @@ pub fn run() {
             load_project_file,
             save_preferences,
             load_preferences,
+            save_last_session,
+            load_last_session,
             permissions::set_media_permission_policy,
             permissions::resolve_media_permission_request,
             sync_engine_snapshot,
@@ -2147,5 +2476,125 @@ mod tests {
             strip_windows_verbatim_str(r"\\?\GLOBALROOT\Device\HarddiskVolume1\clip.mp4"),
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\clip.mp4"
         );
+    }
+
+    #[test]
+    fn main_window_state_round_trips_and_clamps_bounds() {
+        let state = MainWindowState {
+            width: 1600,
+            height: 900,
+            x: 120,
+            y: 80,
+            maximized: false,
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(parse_window_state_json(&json), Some(state));
+
+        let tiny = parse_window_state_json(
+            r#"{"width":300,"height":200,"x":10,"y":20,"maximized":true}"#,
+        )
+        .unwrap();
+        assert_eq!(tiny.width, MIN_MAIN_WINDOW_WIDTH);
+        assert_eq!(tiny.height, MIN_MAIN_WINDOW_HEIGHT);
+        assert!(tiny.maximized);
+
+        let huge = parse_window_state_json(
+            r#"{"width":99999,"height":99999,"x":0,"y":0,"maximized":false}"#,
+        )
+        .unwrap();
+        assert_eq!(huge.width, MAX_MAIN_WINDOW_WIDTH);
+        assert_eq!(huge.height, MAX_MAIN_WINDOW_HEIGHT);
+
+        assert_eq!(parse_window_state_json("{bad json"), None);
+        let oversized = " ".repeat((MAX_WINDOW_STATE_BYTES as usize) + 1);
+        assert_eq!(parse_window_state_json(&oversized), None);
+    }
+
+    #[test]
+    fn main_window_state_ignores_minimized_and_preserves_normal_bounds_when_maximized() {
+        let normal = MainWindowState {
+            width: 1440,
+            height: 860,
+            x: 100,
+            y: 60,
+            maximized: false,
+        };
+        // Minimized events must be ignored completely.
+        assert_eq!(
+            apply_window_state_update(normal, true, false, Some((-32000, -32000)), Some((160, 28))),
+            None
+        );
+
+        // Maximizing sets maximized=true without overwriting saved normal bounds.
+        let maxed = apply_window_state_update(
+            normal,
+            false,
+            true,
+            Some((0, 0)),
+            Some((1920, 1080)),
+        )
+        .unwrap();
+        assert!(maxed.maximized);
+        assert_eq!(maxed.width, 1440);
+        assert_eq!(maxed.height, 860);
+        assert_eq!(maxed.x, 100);
+        assert_eq!(maxed.y, 60);
+
+        // Repeated maximized move/resize events stay no-op.
+        assert_eq!(
+            apply_window_state_update(maxed, false, true, Some((-8, -8)), Some((1920, 1080))),
+            None
+        );
+
+        // Un-maximizing restores tracking of normal bounds.
+        let restored = apply_window_state_update(
+            maxed,
+            false,
+            false,
+            Some((150, 90)),
+            Some((1500, 920)),
+        )
+        .unwrap();
+        assert!(!restored.maximized);
+        assert_eq!(restored.width, 1500);
+        assert_eq!(restored.height, 920);
+        assert_eq!(restored.x, 150);
+        assert_eq!(restored.y, 90);
+    }
+
+    #[test]
+    fn main_window_state_resets_offscreen_unplugged_monitor_bounds() {
+        let monitors = vec![MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        let on_screen = MainWindowState {
+            width: 1440,
+            height: 860,
+            x: 200,
+            y: 100,
+            maximized: false,
+        };
+        let (ok, has_pos) = validate_window_rect_on_monitors(on_screen, &monitors);
+        assert!(has_pos);
+        assert_eq!(ok, on_screen);
+
+        let unplugged = MainWindowState {
+            width: 1440,
+            height: 860,
+            x: 2400,
+            y: 120,
+            maximized: true,
+        };
+        let (reset, has_reset_pos) = validate_window_rect_on_monitors(unplugged, &monitors);
+        assert!(has_reset_pos);
+        assert_eq!(reset.x, (1920 - 1440) / 2);
+        assert_eq!(reset.y, (1080 - 860) / 2);
+        assert!(reset.maximized);
+
+        let (_, empty_has_pos) = validate_window_rect_on_monitors(on_screen, &[]);
+        assert!(!empty_has_pos);
     }
 }
