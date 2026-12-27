@@ -202,6 +202,104 @@ impl OutputWindowLifecycle {
     }
 }
 
+/// Validated region passed to `ID3D11DeviceContext::CopySubresourceRegion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwCopyBox {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+/// Validates a decoded GPU surface descriptor against the destination texture and
+/// computes a safe, bounds-checked, optionally even-aligned `D3D11_BOX` copy region.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_and_compute_hw_copy_box(
+    src_fmt_raw: u32,
+    expected_fmt_raw: u32,
+    src_w: u32,
+    src_h: u32,
+    src_array_size: u32,
+    src_mip_levels: u32,
+    src_sample_count: u32,
+    subresource_index: u32,
+    dst_w: u32,
+    dst_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    vis_w: u32,
+    vis_h: u32,
+    require_even: bool,
+) -> Result<HwCopyBox, String> {
+    if src_fmt_raw != expected_fmt_raw {
+        return Err(format!(
+            "surface format mismatch (got {}, expected {})",
+            src_fmt_raw, expected_fmt_raw
+        ));
+    }
+    if src_sample_count != 1 {
+        return Err(format!(
+            "unsupported multisampled HW surface (SampleDesc.Count={}, expected 1)",
+            src_sample_count
+        ));
+    }
+    let max_subresources = src_array_size.max(1).saturating_mul(src_mip_levels.max(1));
+    if subresource_index >= max_subresources {
+        return Err(format!(
+            "subresource index out of range (sub={}, max={})",
+            subresource_index, max_subresources
+        ));
+    }
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Err(format!(
+            "zero texture dimension (src={}x{}, dst={}x{})",
+            src_w, src_h, dst_w, dst_h
+        ));
+    }
+    let mut left = crop_x;
+    let mut top = crop_y;
+    if require_even {
+        left &= !1;
+        top &= !1;
+    }
+    if left >= src_w || top >= src_h {
+        left = 0;
+        top = 0;
+    }
+    let avail_w = src_w.saturating_sub(left);
+    let avail_h = src_h.saturating_sub(top);
+    let mut copy_w = vis_w.min(avail_w).min(dst_w);
+    let mut copy_h = vis_h.min(avail_h).min(dst_h);
+    if require_even {
+        copy_w &= !1;
+        copy_h &= !1;
+    }
+    if copy_w == 0 || copy_h == 0 {
+        return Err(format!(
+            "empty copy box after alignment (src={}x{}, dst={}x{}, vis={}x{}, crop=({},{}))",
+            src_w, src_h, dst_w, dst_h, vis_w, vis_h, left, top
+        ));
+    }
+    Ok(HwCopyBox {
+        left,
+        top,
+        right: left.saturating_add(copy_w),
+        bottom: top.saturating_add(copy_h),
+    })
+}
+
+/// Computes the exact remaining wait in milliseconds until `next_frame_us`,
+/// clamped to `[1, max_wait_ms]` so frame pacing wakes accurately without busy-spinning.
+pub fn compute_frame_deadline_wait_ms(now_us: u64, next_frame_us: u64, max_wait_ms: u64) -> u64 {
+    let cap = max_wait_ms.max(1);
+    if next_frame_us <= now_us {
+        return 1;
+    }
+    let rem_us = next_frame_us - now_us;
+    let rem_ms = (rem_us + 999) / 1000;
+    rem_ms.clamp(1, cap)
+}
+
 /// Evaluates whether a window message should trigger a clean native output close.
 pub fn is_output_close_message(
     is_keydown_escape: bool,
@@ -430,6 +528,16 @@ pub struct NativeRendererStatus {
     pub hw_failed_paths: Vec<String>,
     #[serde(default)]
     pub hw_fallback_reason: Option<String>,
+    #[serde(default)]
+    pub active_video_backend: Option<String>,
+    #[serde(default)]
+    pub decoded_width: u32,
+    #[serde(default)]
+    pub decoded_height: u32,
+    #[serde(default)]
+    pub surface_width: u32,
+    #[serde(default)]
+    pub surface_height: u32,
     #[serde(default)]
     pub vram_used_bytes: usize,
     pub last_error: Option<String>,
@@ -756,6 +864,7 @@ mod win_impl {
     use crate::native_engine::d3d11va_decoder::{
         mf_win::{try_activate_hw_reader_detailed, D3d11vaFrame, MfHwReader},
         D3d11vaDecoderPool, D3d11vaSurfaceFormat, HwFallbackReason, HwPtsPacer,
+        HwStuckWatchdog, HW_STUCK_MAX_ELAPSED_MS, HW_STUCK_MAX_EMPTY_POLLS,
     };
     #[cfg(feature = "native-directwrite")]
     use crate::native_engine::text_overlay_dwrite::{
@@ -794,9 +903,10 @@ mod win_impl {
         D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
         D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CULL_NONE,
-        D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FORMAT_SUPPORT_TEXTURE2D,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
-        D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+        D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FORMAT_SUPPORT_SHADER_SAMPLE,
+        D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT,
+        D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC,
+        D3D11_RENDER_TARGET_BLEND_DESC,
         D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
         D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
         D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
@@ -819,6 +929,90 @@ mod win_impl {
     const DXGI_ERROR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A_0005u32 as i32);
     const DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A_0007u32 as i32);
     const DXGI_ERROR_WAS_STILL_DRAWING: HRESULT = HRESULT(0x887A_000Au32 as i32);
+
+    const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ACCESS_RIGHTS: u32 = 0x0010_0002; // SYNCHRONIZE | TIMER_MODIFY_STATE
+    const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const c_void,
+            lp_arg_to_completion_routine: *const c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    /// Safe RAII wrapper around a Win10 1803+ high-resolution waitable timer so frame
+    /// pacing avoids the default ~15.625ms Windows `thread::sleep` granularity.
+    /// Falls back transparently to `std::thread::sleep` if unavailable.
+    struct HighResFrameTimer {
+        handle: *mut c_void,
+    }
+
+    impl HighResFrameTimer {
+        fn new() -> Self {
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    ptr::null(),
+                    ptr::null(),
+                    CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ACCESS_RIGHTS,
+                )
+            };
+            Self { handle }
+        }
+
+        fn sleep_ms(&self, ms: u64) {
+            if ms == 0 {
+                return;
+            }
+            if self.handle.is_null() {
+                thread::sleep(Duration::from_millis(ms));
+                return;
+            }
+            let due_100ns = -((ms.min(60_000) as i64).saturating_mul(10_000));
+            let armed = unsafe {
+                SetWaitableTimer(
+                    self.handle,
+                    &due_100ns,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            };
+            if armed != 0 {
+                let _ = unsafe { WaitForSingleObject(self.handle, WAIT_INFINITE) };
+            } else {
+                thread::sleep(Duration::from_millis(ms));
+            }
+        }
+    }
+
+    impl Drop for HighResFrameTimer {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
@@ -1533,11 +1727,19 @@ mod win_impl {
         last_seek_target_ms: Option<u64>,
         was_playing: bool,
         eof_reached: bool,
+        stuck_watchdog: HwStuckWatchdog,
+        stall_started_at: Option<Instant>,
     }
 
     #[cfg(feature = "d3d11va-mf")]
     enum HwPollResult {
-        FrameReady(PixelFormat),
+        FrameReady {
+            format: PixelFormat,
+            decoded_w: u32,
+            decoded_h: u32,
+            surface_w: u32,
+            surface_h: u32,
+        },
         Waiting,
         Ended,
         FallbackToFfmpeg,
@@ -2042,12 +2244,14 @@ mod win_impl {
             let r16g16_support =
                 unsafe { device.CheckFormatSupport(DXGI_FORMAT_R16G16_UNORM) }.unwrap_or(0);
             let tex2d_flag = D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32;
+            let sample_flag = D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 as u32;
+            let srv_plane_flags = tex2d_flag | sample_flag;
             let nv12_srv_supported = (nv12_support & tex2d_flag) != 0
-                && (r8_support & tex2d_flag) != 0
-                && (r8g8_support & tex2d_flag) != 0;
+                && (r8_support & srv_plane_flags) == srv_plane_flags
+                && (r8g8_support & srv_plane_flags) == srv_plane_flags;
             let p010_srv_supported = (p010_support & tex2d_flag) != 0
-                && (r16_support & tex2d_flag) != 0
-                && (r16g16_support & tex2d_flag) != 0;
+                && (r16_support & srv_plane_flags) == srv_plane_flags
+                && (r16g16_support & srv_plane_flags) == srv_plane_flags;
 
             let vs_blob = compile_hlsl(COMPOSITE_LAYER_VS_HLSL, s!("vs_5_0"))?;
             let ps_nv12_blob = compile_hlsl(NV12_EFFECTS_PS_HLSL, s!("ps_5_0"))?;
@@ -3545,6 +3749,16 @@ mod win_impl {
         }
 
         #[cfg(feature = "d3d11va-mf")]
+        fn compute_hw_wait_ms(&self, source_key: &str, now: Instant) -> u64 {
+            let Some(entry) = self.hw_sources.get(source_key) else {
+                return 4;
+            };
+            let next_us = entry.next_frame_at.saturating_duration_since(entry.wall_origin).as_micros() as u64;
+            let now_us = now.saturating_duration_since(entry.wall_origin).as_micros() as u64;
+            compute_frame_deadline_wait_ms(now_us, next_us, 16)
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
         fn queue_hw_seek_100ns(&mut self, position_ms: u64, force: bool) {
             let target_100ns = (position_ms as i64).saturating_mul(10_000).max(0);
             let now = Instant::now();
@@ -3557,6 +3771,8 @@ mod win_impl {
                     entry.pending_seek_100ns = Some(target_100ns);
                     entry.last_seek_target_ms = Some(position_ms);
                     entry.eof_reached = false;
+                    entry.stuck_watchdog.reset();
+                    entry.stall_started_at = None;
                     entry.pacer.reset();
                     entry.next_frame_at = now;
                 }
@@ -3757,6 +3973,11 @@ mod win_impl {
                                 last_seek_target_ms: None,
                                 was_playing: playing,
                                 eof_reached: false,
+                                stuck_watchdog: HwStuckWatchdog::new(
+                                    HW_STUCK_MAX_EMPTY_POLLS,
+                                    HW_STUCK_MAX_ELAPSED_MS,
+                                ),
+                                stall_started_at: None,
                             },
                         );
                     }
@@ -3798,6 +4019,8 @@ mod win_impl {
                 entry.was_playing = playing;
                 if resumed {
                     entry.pacer.reset();
+                    entry.stuck_watchdog.reset();
+                    entry.stall_started_at = None;
                     entry.next_frame_at = now;
                 }
                 entry.reader.set_loop_mode(desired_loop);
@@ -3805,13 +4028,17 @@ mod win_impl {
 
                 if let Some(target_100ns) = entry.pending_seek_100ns.take() {
                     entry.pacer.reset();
+                    entry.stuck_watchdog.reset();
+                    entry.stall_started_at = None;
                     entry.eof_reached = false;
                     if !playing {
                         // When paused, seek AND decode the exact target frame immediately for scrubbing.
                         entry.reader.seek_and_decode_100ns(target_100ns)
                     } else {
-                        let _ = entry.reader.seek_100ns(target_100ns);
-                        entry.reader.read_next_frame()
+                        match entry.reader.seek_100ns(target_100ns) {
+                            Ok(()) => entry.reader.read_next_frame(),
+                            Err(reason) => Err(reason),
+                        }
                     }
                 } else if !playing && need_initial_frame {
                     // Decode frame 0 immediately so paused clips display on Output Screen 2 instead of black.
@@ -3853,13 +4080,15 @@ mod win_impl {
                                 self.sync_vram_accounting();
                             }
                             Err(err) => {
+                                let msg = format!(
+                                    "d3d11va-mf texture create failed ({}) — falling back to FFmpeg",
+                                    err
+                                );
+                                eprintln!("[VJexa D3D11] {}", msg);
                                 self.hw_sources.remove(source_key);
                                 self.hw_surface_formats.remove(source_key);
                                 self.d3d11va_pool.release_session(source_key);
-                                self.hw_fallback_reason = Some(format!(
-                                    "d3d11va-mf texture create failed ({}) — falling back to FFmpeg",
-                                    err
-                                ));
+                                self.hw_fallback_reason = Some(msg);
                                 self.hw_failed_paths.insert(path.to_string());
                                 return HwPollResult::FallbackToFfmpeg;
                             }
@@ -3873,48 +4102,58 @@ mod win_impl {
                             D3d11vaSurfaceFormat::Nv12 => DXGI_FORMAT_NV12,
                             D3d11vaSurfaceFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
                         };
-                        if src_desc.Format != expected_tex_fmt {
-                            self.hw_sources.remove(source_key);
-                            self.hw_surface_formats.remove(source_key);
-                            self.d3d11va_pool.release_session(source_key);
-                            self.hw_fallback_reason = Some(format!(
-                                "d3d11va-mf surface format mismatch (got {:?}, expected {:?}) — falling back to FFmpeg",
-                                src_desc.Format, expected_tex_fmt
-                            ));
-                            self.hw_failed_paths.insert(path.to_string());
-                            return HwPollResult::FallbackToFfmpeg;
-                        }
-                        let max_subresources = src_desc
-                            .ArraySize
-                            .saturating_mul(src_desc.MipLevels.max(1));
-                        let mut copy_w = hw.width.min(src_desc.Width).min(ft.width);
-                        let mut copy_h = hw.height.min(src_desc.Height).min(ft.height);
-                        if matches!(
+                        let require_even = matches!(
                             hw.format,
                             D3d11vaSurfaceFormat::Nv12 | D3d11vaSurfaceFormat::P010
+                        );
+                        let copy_box = match validate_and_compute_hw_copy_box(
+                            src_desc.Format.0 as u32,
+                            expected_tex_fmt.0 as u32,
+                            src_desc.Width,
+                            src_desc.Height,
+                            src_desc.ArraySize,
+                            src_desc.MipLevels,
+                            src_desc.SampleDesc.Count,
+                            hw.subresource_index,
+                            ft.width,
+                            ft.height,
+                            hw.crop_x,
+                            hw.crop_y,
+                            hw.width,
+                            hw.height,
+                            require_even,
                         ) {
-                            copy_w &= !1;
-                            copy_h &= !1;
-                        }
-                        if hw.subresource_index >= max_subresources || copy_w == 0 || copy_h == 0 {
-                            self.hw_sources.remove(source_key);
-                            self.hw_surface_formats.remove(source_key);
-                            self.d3d11va_pool.release_session(source_key);
-                            self.hw_fallback_reason = Some(format!(
-                                "d3d11va-mf invalid copy geometry (sub={}, max={}, {}x{}) — falling back to FFmpeg",
-                                hw.subresource_index, max_subresources, copy_w, copy_h
-                            ));
-                            self.hw_failed_paths.insert(path.to_string());
-                            return HwPollResult::FallbackToFfmpeg;
-                        }
+                            Ok(b) => b,
+                            Err(reason) => {
+                                let msg = format!(
+                                    "d3d11va-mf surface copy rejected: {} (src={}x{}, fmt={:?}, sub={}, dst={}x{}) — falling back to FFmpeg",
+                                    reason,
+                                    src_desc.Width,
+                                    src_desc.Height,
+                                    src_desc.Format,
+                                    hw.subresource_index,
+                                    ft.width,
+                                    ft.height
+                                );
+                                eprintln!("[VJexa D3D11] {}", msg);
+                                self.hw_sources.remove(source_key);
+                                self.hw_surface_formats.remove(source_key);
+                                self.d3d11va_pool.release_session(source_key);
+                                self.hw_fallback_reason = Some(msg);
+                                self.hw_failed_paths.insert(path.to_string());
+                                return HwPollResult::FallbackToFfmpeg;
+                            }
+                        };
                         let src_box = D3D11_BOX {
-                            left: 0,
-                            top: 0,
+                            left: copy_box.left,
+                            top: copy_box.top,
                             front: 0,
-                            right: copy_w,
-                            bottom: copy_h,
+                            right: copy_box.right,
+                            bottom: copy_box.bottom,
                             back: 1,
                         };
+                        let decoded_w = copy_box.right.saturating_sub(copy_box.left);
+                        let decoded_h = copy_box.bottom.saturating_sub(copy_box.top);
                         ft.color_space = hw.yuv_color_space;
                         unsafe {
                             self.context.CopySubresourceRegion(
@@ -3929,6 +4168,8 @@ mod win_impl {
                             );
                         }
                         if let Some(entry) = self.hw_sources.get_mut(source_key) {
+                            entry.stuck_watchdog.record_frame();
+                            entry.stall_started_at = None;
                             if playing {
                                 let now_wall_us =
                                     now.saturating_duration_since(entry.wall_origin).as_micros()
@@ -3943,17 +4184,44 @@ mod win_impl {
                             entry.eof_reached = false;
                         }
                         self.has_frame = true;
-                        HwPollResult::FrameReady(px_fmt)
+                        HwPollResult::FrameReady {
+                            format: px_fmt,
+                            decoded_w,
+                            decoded_h,
+                            surface_w: src_desc.Width,
+                            surface_h: src_desc.Height,
+                        }
                     } else {
                         HwPollResult::FallbackToFfmpeg
                     }
                 }
                 Ok(None) => {
+                    let mut tripped_watchdog = false;
                     if let Some(entry) = self.hw_sources.get_mut(source_key) {
                         if desired_loop == LoopMode::Once && entry.reader.last_eof() {
                             entry.eof_reached = true;
+                            entry.stuck_watchdog.reset();
+                            entry.stall_started_at = None;
                             return HwPollResult::Ended;
                         }
+                        if playing {
+                            let started = *entry.stall_started_at.get_or_insert(now);
+                            let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+                            tripped_watchdog = entry.stuck_watchdog.record_empty_and_check(elapsed_ms);
+                        }
+                    }
+                    if tripped_watchdog {
+                        let msg = format!(
+                            "d3d11va-mf stalled producing frames for >{}ms while playing — falling back to FFmpeg",
+                            HW_STUCK_MAX_ELAPSED_MS
+                        );
+                        eprintln!("[VJexa D3D11] {}", msg);
+                        self.hw_sources.remove(source_key);
+                        self.hw_surface_formats.remove(source_key);
+                        self.d3d11va_pool.release_session(source_key);
+                        self.hw_fallback_reason = Some(msg);
+                        self.hw_failed_paths.insert(path.to_string());
+                        return HwPollResult::FallbackToFfmpeg;
                     }
                     HwPollResult::Waiting
                 }
@@ -3964,13 +4232,15 @@ mod win_impl {
                     )
                 }
                 Err(reason) => {
+                    let msg = format!(
+                        "d3d11va-mf read failed ({:?}) — falling back to FFmpeg",
+                        reason
+                    );
+                    eprintln!("[VJexa D3D11] {}", msg);
                     self.hw_sources.remove(source_key);
                     self.hw_surface_formats.remove(source_key);
                     self.d3d11va_pool.release_session(source_key);
-                    self.hw_fallback_reason = Some(format!(
-                        "d3d11va-mf read failed ({:?}) — falling back to FFmpeg",
-                        reason
-                    ));
+                    self.hw_fallback_reason = Some(msg);
                     self.hw_failed_paths.insert(path.to_string());
                     HwPollResult::FallbackToFfmpeg
                 }
@@ -4439,6 +4709,11 @@ mod win_impl {
                 s.ndi_error = None;
                 s.hw_active_sources = 0;
                 s.hw_decode_verified = false;
+                s.active_video_backend = None;
+                s.decoded_width = 0;
+                s.decoded_height = 0;
+                s.surface_width = 0;
+                s.surface_height = 0;
                 s.vram_used_bytes = pipeline.as_ref().map(D3d11Pipeline::vram_used_bytes).unwrap_or(0);
                 s.last_error = None;
             }
@@ -4502,6 +4777,7 @@ mod win_impl {
             let mut fps_window_start = Instant::now();
             let mut fps_window_presents = 0u64;
             let mut deferred_cmds = CoalescingCommandQueue::new(128);
+            let frame_timer = HighResFrameTimer::new();
 
             loop {
                 while let Some(cmd) = deferred_cmds.pop_front().or_else(|| rx.try_recv().ok()) {
@@ -4824,10 +5100,20 @@ mod win_impl {
                                     }
                                 }
                             }
+                            let topology_changed = was_multi_layer != !bindings.is_empty()
+                                || layer_bindings.len() != bindings.len()
+                                || layer_bindings.iter().zip(bindings.iter()).any(|(a, b)| {
+                                    a.layer_id != b.layer_id
+                                        || a.source_key != b.source_key
+                                        || a.path != b.path
+                                        || a.playing != b.playing
+                                });
                             use_multi_layer = !bindings.is_empty();
                             layer_bindings = bindings;
                             dirty = true;
-                            force_mirror_capture = true;
+                            if topology_changed {
+                                force_mirror_capture = true;
+                            }
                         }
                         PresenterCommand::SetVisualizerLayers(mut layers) => {
                             layers.sort_by(|a, b| {
@@ -5422,12 +5708,25 @@ mod win_impl {
                                         binding.loop_enabled,
                                         binding.speed,
                                     ) {
-                                        HwPollResult::FrameReady(px_fmt) => {
+                                        HwPollResult::FrameReady {
+                                            format: px_fmt,
+                                            decoded_w,
+                                            decoded_h,
+                                            surface_w,
+                                            surface_h,
+                                        } => {
                                             dirty = true;
-                                            min_sleep_ms = min_sleep_ms.min(4);
+                                            let due_wait =
+                                                p.compute_hw_wait_ms(&binding.source_key, Instant::now());
+                                            min_sleep_ms = min_sleep_ms.min(due_wait);
                                             if let Ok(mut s) = status.lock() {
-                                                // Bug C fix: record truthful format (Nv12 vs P010).
+                                                // Record truthful format (Nv12 vs P010) and actual vs surface dims.
                                                 s.last_frame_format = Some(px_fmt);
+                                                s.active_video_backend = Some("d3d11va-mf".to_string());
+                                                s.decoded_width = decoded_w;
+                                                s.decoded_height = decoded_h;
+                                                s.surface_width = surface_w;
+                                                s.surface_height = surface_h;
                                                 s.hw_decode_verified = true;
                                                 s.hw_active_sources = p.hw_active_sources();
                                                 s.hw_failed_paths = p.hw_failed_paths_snapshot();
@@ -5437,7 +5736,9 @@ mod win_impl {
                                             continue;
                                         }
                                         HwPollResult::Waiting => {
-                                            min_sleep_ms = min_sleep_ms.min(4);
+                                            let due_wait =
+                                                p.compute_hw_wait_ms(&binding.source_key, Instant::now());
+                                            min_sleep_ms = min_sleep_ms.min(due_wait);
                                             continue;
                                         }
                                         HwPollResult::Ended => {
@@ -5479,12 +5780,25 @@ mod win_impl {
                         total_dropped_late = total_dropped_late.saturating_add(poll.dropped_late);
                         if let Some(frame) = poll.frame_to_upload {
                             let frame_fmt = frame.format;
+                            let fw = frame.width;
+                            let fh = frame.height;
                             if let Some(p) = pipeline.as_mut() {
                                 match p.upload_frame_for_source(&binding.source_key, &frame) {
                                     Ok(()) => {
                                         dirty = true;
+                                        let backend_name = match frame_fmt {
+                                            PixelFormat::HapBc1
+                                            | PixelFormat::HapBc3
+                                            | PixelFormat::HapYcocg => "hap",
+                                            _ => "ffmpeg",
+                                        };
                                         if let Ok(mut s) = status.lock() {
                                             s.last_frame_format = Some(frame_fmt);
+                                            s.active_video_backend = Some(backend_name.to_string());
+                                            s.decoded_width = fw;
+                                            s.decoded_height = fh;
+                                            s.surface_width = fw;
+                                            s.surface_height = fh;
                                             s.clock_drift_ms = clk.last_drift_ms();
                                         }
                                     }
@@ -5518,12 +5832,25 @@ mod win_impl {
 
                     if let Some(frame) = poll.frame_to_upload {
                         let frame_fmt = frame.format;
+                        let fw = frame.width;
+                        let fh = frame.height;
                         if let Some(p) = pipeline.as_mut() {
                             match p.upload_frame(&frame) {
                                 Ok(()) => {
                                     dirty = true;
+                                    let backend_name = match frame_fmt {
+                                        PixelFormat::HapBc1
+                                        | PixelFormat::HapBc3
+                                        | PixelFormat::HapYcocg => "hap",
+                                        _ => "ffmpeg",
+                                    };
                                     if let Ok(mut s) = status.lock() {
                                         s.last_frame_format = Some(frame_fmt);
+                                        s.active_video_backend = Some(backend_name.to_string());
+                                        s.decoded_width = fw;
+                                        s.decoded_height = fh;
+                                        s.surface_width = fw;
+                                        s.surface_height = fh;
                                         s.clock_drift_ms = clock.last_drift_ms();
                                     }
                                 }
@@ -5878,7 +6205,7 @@ mod win_impl {
                         Some(_) => sleep_ms,
                         None => 32,
                     };
-                    thread::sleep(Duration::from_millis(wait));
+                    frame_timer.sleep_ms(wait);
                 }
             }
         }
@@ -6353,5 +6680,81 @@ mod tests {
         assert!(!is_critical_presenter_command(&PresenterCommand::SetPreviewMirror(
             PreviewMirrorConfig::default()
         )));
+    }
+
+    #[test]
+    fn hw_copy_box_handles_macroblock_padding_alignment_and_rejects_invalid_surfaces() {
+        const NV12: u32 = 103;
+        const BGRA: u32 = 87;
+        // 1920x1088 macroblock-padded surface -> exact 1920x1080 crop
+        assert_eq!(
+            validate_and_compute_hw_copy_box(
+                NV12, NV12, 1920, 1088, 8, 1, 1, 3, 1920, 1080, 0, 0, 1920, 1080, true
+            ),
+            Ok(HwCopyBox {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            })
+        );
+        // 1280x736 padded surface -> 1280x720 crop
+        assert_eq!(
+            validate_and_compute_hw_copy_box(
+                NV12, NV12, 1280, 736, 4, 1, 1, 0, 1280, 720, 0, 0, 1280, 720, true
+            ),
+            Ok(HwCopyBox {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 720,
+            })
+        );
+        // Odd crop & dims floored to even for NV12 chroma integrity
+        assert_eq!(
+            validate_and_compute_hw_copy_box(
+                NV12, NV12, 1920, 1088, 2, 1, 1, 1, 1920, 1080, 3, 5, 1919, 1079, true
+            ),
+            Ok(HwCopyBox {
+                left: 2,
+                top: 4,
+                right: 1918,
+                bottom: 1080,
+            })
+        );
+        // Source smaller than destination clamps cleanly
+        assert_eq!(
+            validate_and_compute_hw_copy_box(
+                NV12, NV12, 640, 360, 1, 1, 1, 0, 1920, 1080, 0, 0, 1920, 1080, true
+            ),
+            Ok(HwCopyBox {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 360,
+            })
+        );
+        // Rejects format mismatch, MSAA surfaces, and out-of-range subresource indices
+        assert!(validate_and_compute_hw_copy_box(
+            BGRA, NV12, 1920, 1080, 1, 1, 1, 0, 1920, 1080, 0, 0, 1920, 1080, true
+        )
+        .is_err());
+        assert!(validate_and_compute_hw_copy_box(
+            NV12, NV12, 1920, 1080, 1, 1, 4, 0, 1920, 1080, 0, 0, 1920, 1080, true
+        )
+        .is_err());
+        assert!(validate_and_compute_hw_copy_box(
+            NV12, NV12, 1920, 1080, 2, 1, 1, 2, 1920, 1080, 0, 0, 1920, 1080, true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn frame_deadline_wait_ms_wakes_accurately_and_bounds_sleep() {
+        assert_eq!(compute_frame_deadline_wait_ms(10_000, 9_000, 16), 1);
+        assert_eq!(compute_frame_deadline_wait_ms(10_000, 10_000, 16), 1);
+        assert_eq!(compute_frame_deadline_wait_ms(10_000, 12_100, 16), 3);
+        assert_eq!(compute_frame_deadline_wait_ms(10_000, 26_667, 16), 16);
+        assert_eq!(compute_frame_deadline_wait_ms(10_000, 100_000, 16), 16);
     }
 }

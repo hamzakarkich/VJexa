@@ -1483,6 +1483,27 @@ export function SettingsDialog({
                       : 'Not verified / FFmpeg'}
                   </span>
                 </div>
+                {(capabilities.nativeRenderer.activeVideoBackend ||
+                  (capabilities.nativeRenderer.decodedWidth ?? 0) > 0) && (
+                  <div>
+                    Video pipeline:{' '}
+                    <span className="text-vj-text">
+                      {capabilities.nativeRenderer.activeVideoBackend ?? 'unknown'}
+                      {(capabilities.nativeRenderer.decodedWidth ?? 0) > 0 &&
+                      (capabilities.nativeRenderer.decodedHeight ?? 0) > 0
+                        ? ` ${capabilities.nativeRenderer.decodedWidth}x${capabilities.nativeRenderer.decodedHeight}`
+                        : ''}
+                      {(capabilities.nativeRenderer.surfaceWidth ?? 0) > 0 &&
+                      (capabilities.nativeRenderer.surfaceHeight ?? 0) > 0 &&
+                      (capabilities.nativeRenderer.surfaceWidth !==
+                        capabilities.nativeRenderer.decodedWidth ||
+                        capabilities.nativeRenderer.surfaceHeight !==
+                          capabilities.nativeRenderer.decodedHeight)
+                        ? ` (surface ${capabilities.nativeRenderer.surfaceWidth}x${capabilities.nativeRenderer.surfaceHeight})`
+                        : ''}
+                    </span>
+                  </div>
+                )}
               </div>
               {capabilities.nativeRenderer.hwFallbackReason && (
                 <div className="mt-2 text-[11px] text-vj-secondary-text">

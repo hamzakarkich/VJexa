@@ -1289,6 +1289,7 @@ impl DecoderWorker {
                         } else {
                             format!("FFmpeg produced no video frames: {}", stderr_tail)
                         };
+                        eprintln!("[VJexa FFmpeg] {} ({})", detail, active.path);
                         if let Ok(mut s) = status.lock() {
                             s.state = DecoderState::Error;
                             s.decoder_fps = 0.0;
@@ -1350,6 +1351,7 @@ impl DecoderWorker {
                         } else {
                             format!("{} ({})", err, stderr_tail)
                         };
+                        eprintln!("[VJexa FFmpeg] read error: {} ({})", detail, active.path);
                         if let Ok(mut s) = status.lock() {
                             s.state = DecoderState::Error;
                             s.decoder_fps = 0.0;

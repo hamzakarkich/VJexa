@@ -131,7 +131,8 @@ describe('Video playback fallback & mirrored-suspend regression tests', () => {
   it('guards D3D11 HW copy format mismatch, paused frame-0 decode, mirror black frames, and hw_fallback_reason', () => {
     const backend = readRepoFile('src-tauri/src/native_engine/d3d11_backend.rs');
     expect(backend).toContain('pub hw_fallback_reason: Option<String>');
-    expect(backend).toContain('src_desc.Format != expected_tex_fmt');
+    expect(backend).toContain('validate_and_compute_hw_copy_box(');
+    expect(backend).toContain('src_fmt_raw != expected_fmt_raw');
     expect(backend).toContain('let need_initial_frame = !self.layer_textures.contains_key(source_key);');
     expect(backend).toContain('has_visible_content');
     expect(backend).toContain('s.hw_fallback_reason = p.hw_fallback_reason_snapshot();');

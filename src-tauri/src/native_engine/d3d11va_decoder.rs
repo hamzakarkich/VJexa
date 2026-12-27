@@ -585,15 +585,127 @@ pub fn resolve_mf_yuv_color_space(
     }
 }
 
+/// Parses a 16-byte Win32 `MFVideoArea` blob into `(offset_x, offset_y, width, height)`.
+/// Layout: `OffsetX (MFOffset: fract u16, value i16)`, `OffsetY (MFOffset)`, `Area (SIZE: cx i32, cy i32)`.
+pub fn parse_mf_video_area(bytes: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let off_x = i16::from_le_bytes([bytes[2], bytes[3]]);
+    let off_y = i16::from_le_bytes([bytes[6], bytes[7]]);
+    let area_w = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let area_h = i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    if off_x < 0 || off_y < 0 || area_w <= 0 || area_h <= 0 {
+        return None;
+    }
+    Some((off_x as u32, off_y as u32, area_w as u32, area_h as u32))
+}
+
+/// Resolves safe even-aligned visible crop `(crop_x, crop_y, vis_w, vis_h)` clamped
+/// inside `frame_w x frame_h`, falling back to the full frame when the aperture is
+/// missing or exceeds decoded dimensions.
+pub fn resolve_visible_aperture_rect(
+    aperture: Option<(u32, u32, u32, u32)>,
+    frame_w: u32,
+    frame_h: u32,
+) -> (u32, u32, u32, u32) {
+    if frame_w == 0 || frame_h == 0 {
+        return (0, 0, frame_w, frame_h);
+    }
+    let Some((ox, oy, aw, ah)) = aperture else {
+        return (0, 0, frame_w, frame_h);
+    };
+    let even_x = ox & !1;
+    let even_y = oy & !1;
+    if even_x >= frame_w || even_y >= frame_h || aw == 0 || ah == 0 {
+        return (0, 0, frame_w, frame_h);
+    }
+    let clamped_w = aw.min(frame_w - even_x);
+    let clamped_h = ah.min(frame_h - even_y);
+    let vis_w = if clamped_w >= 2 { clamped_w & !1 } else { frame_w };
+    let vis_h = if clamped_h >= 2 { clamped_h & !1 } else { frame_h };
+    if vis_w == 0 || vis_h == 0 {
+        (0, 0, frame_w, frame_h)
+    } else {
+        (even_x, even_y, vis_w, vis_h)
+    }
+}
+
+/// Computes normalized UV scale `(u_scale, v_scale)` to crop macroblock-padded
+/// GPU decoder surfaces (e.g. `1920x1088` displaying `1920x1080`).
+pub fn compute_aperture_uv_scale(
+    visible_w: u32,
+    visible_h: u32,
+    surface_w: u32,
+    surface_h: u32,
+) -> (f32, f32) {
+    if visible_w == 0 || visible_h == 0 || surface_w == 0 || surface_h == 0 {
+        return (1.0, 1.0);
+    }
+    let u = (visible_w as f32 / surface_w as f32).clamp(0.0, 1.0);
+    let v = (visible_h as f32 / surface_h as f32).clamp(0.0, 1.0);
+    (u, v)
+}
+
+/// Minimum consecutive empty `ReadSample` polls while playing before declaring a
+/// hardware reader stuck. Paired with `HW_STUCK_MAX_ELAPSED_MS` so fast polling
+/// bursts or brief cold-start waits never cause false fallbacks.
+pub const HW_STUCK_MAX_EMPTY_POLLS: u32 = 90;
+pub const HW_STUCK_MAX_ELAPSED_MS: u64 = 1500;
+
+/// Pure watchdog state machine detecting stalled `IMFSourceReader` decoders that
+/// repeatedly emit `Ok(None)` while `playing == true` and not at EOF.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HwStuckWatchdog {
+    pub consecutive_empty_polls: u32,
+    pub max_empty_polls: u32,
+    pub max_elapsed_ms: u64,
+}
+
+impl HwStuckWatchdog {
+    pub fn new(max_empty_polls: u32, max_elapsed_ms: u64) -> Self {
+        Self {
+            consecutive_empty_polls: 0,
+            max_empty_polls: max_empty_polls.max(1),
+            max_elapsed_ms: max_elapsed_ms.max(1),
+        }
+    }
+
+    pub fn record_frame(&mut self) {
+        self.consecutive_empty_polls = 0;
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_empty_polls = 0;
+    }
+
+    /// Records an empty poll when `playing && !eof` and returns `true` once both
+    /// the poll count and elapsed stall duration exceed thresholds.
+    pub fn record_empty_and_check(&mut self, elapsed_ms: u64) -> bool {
+        let max_polls = if self.max_empty_polls == 0 {
+            HW_STUCK_MAX_EMPTY_POLLS
+        } else {
+            self.max_empty_polls
+        };
+        let max_ms = if self.max_elapsed_ms == 0 {
+            HW_STUCK_MAX_ELAPSED_MS
+        } else {
+            self.max_elapsed_ms
+        };
+        self.consecutive_empty_polls = self.consecutive_empty_polls.saturating_add(1);
+        self.consecutive_empty_polls >= max_polls && elapsed_ms >= max_ms
+    }
+}
+
 #[cfg(all(windows, feature = "d3d11va-mf"))]
 pub mod mf_win {
     //! Live Windows Media Foundation `IMFDXGIDeviceManager` + `IMFSourceReader`
     //! zero-copy D3D11VA hardware decoder backend (`NV12` / `P010`).
 
     use super::{
-        clamp_playback_speed, infer_mf_is_10bit, resolve_loop_restart_100ns,
-        resolve_mf_yuv_color_space, select_preferred_surface_format, D3d11vaSurfaceFormat,
-        HwFallbackReason, LoopMode, YuvColorSpace,
+        clamp_playback_speed, infer_mf_is_10bit, parse_mf_video_area, resolve_loop_restart_100ns,
+        resolve_mf_yuv_color_space, resolve_visible_aperture_rect, select_preferred_surface_format,
+        D3d11vaSurfaceFormat, HwFallbackReason, LoopMode, YuvColorSpace,
     };
     use std::ffi::c_void;
     use windows::core::{Interface, GUID, HRESULT, HSTRING};
@@ -605,13 +717,14 @@ pub mod mf_win {
         MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
         MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup,
         MFVideoFormat_NV12, MFVideoFormat_P010, MFSTARTUP_FULL, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+        MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE,
+        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
         MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
         MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
         MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-        MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+        MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK, MF_SOURCE_READER_ALL_STREAMS,
+        MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -702,6 +815,8 @@ pub mod mf_win {
         pub format: D3d11vaSurfaceFormat,
         pub width: u32,
         pub height: u32,
+        pub crop_x: u32,
+        pub crop_y: u32,
         pub pts_100ns: i64,
         pub yuv_color_space: YuvColorSpace,
     }
@@ -718,6 +833,8 @@ pub mod mf_win {
         yuv_color_space: YuvColorSpace,
         width: u32,
         height: u32,
+        crop_x: u32,
+        crop_y: u32,
         frame_rate_num: u32,
         frame_rate_den: u32,
         duration_100ns: i64,
@@ -799,6 +916,13 @@ pub mod mf_win {
         /// Returns `Err(HwFallbackReason::DecoderInitFailed)` if Media Foundation emits
         /// a CPU system-memory buffer so callers fall back honestly to the FFmpeg pipe.
         pub fn read_next_frame(&mut self) -> Result<Option<D3d11vaFrame>, HwFallbackReason> {
+            self.read_next_frame_inner(true)
+        }
+
+        fn read_next_frame_inner(
+            &mut self,
+            allow_loop_retry: bool,
+        ) -> Result<Option<D3d11vaFrame>, HwFallbackReason> {
             // IMFSourceReader only decodes sequentially forward; fall back cleanly for
             // Reverse/Bounce instead of seeking repeatedly to EOF.
             if matches!(self.loop_mode, LoopMode::Reverse | LoopMode::Bounce) {
@@ -825,6 +949,7 @@ pub mod mf_win {
             }
 
             if (stream_flags & (MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
+                eprintln!("[VJexa d3d11va-mf] MF_SOURCE_READERF_ERROR encountered during ReadSample");
                 return Err(HwFallbackReason::DecoderInitFailed);
             }
             if (stream_flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
@@ -836,6 +961,7 @@ pub mod mf_win {
                         } else if sub == MFVideoFormat_NV12 {
                             self.format = D3d11vaSurfaceFormat::Nv12;
                         } else {
+                            eprintln!("[VJexa d3d11va-mf] Unsupported dynamic media type subtype: {:?}", sub);
                             return Err(HwFallbackReason::UnsupportedFormat);
                         }
                     }
@@ -844,8 +970,11 @@ pub mod mf_win {
                         if w == 0 || h == 0 {
                             return Err(HwFallbackReason::DecoderInitFailed);
                         }
-                        self.width = w;
-                        self.height = h;
+                        let (cx, cy, vw, vh) = read_visible_aperture(&cur_type, w, h);
+                        self.crop_x = cx;
+                        self.crop_y = cy;
+                        self.width = vw;
+                        self.height = vh;
                     }
                     if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_RATE) } {
                         let (n, d) = unpack_frame_size(packed);
@@ -867,12 +996,23 @@ pub mod mf_win {
                     );
                 }
             }
+            if (stream_flags & (MF_SOURCE_READERF_STREAMTICK.0 as u32)) != 0 {
+                // Gap notification from container/demuxer — not an error or EOF.
+                self.last_eof = false;
+                if sample_opt.is_none() {
+                    return Ok(None);
+                }
+            }
             if (stream_flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
                 if let Some(restart_pos) =
                     resolve_loop_restart_100ns(self.duration_100ns, self.loop_mode)
                 {
                     self.last_eof = false;
-                    let _ = self.seek_100ns(restart_pos);
+                    self.seek_100ns(restart_pos)?;
+                    if allow_loop_retry {
+                        // Decode the first frame after wrapping immediately to avoid a loop-boundary stall.
+                        return self.read_next_frame_inner(false);
+                    }
                 } else {
                     self.last_eof = true;
                 }
@@ -887,7 +1027,10 @@ pub mod mf_win {
                 .map_err(|e| map_mf_hresult(e.code()))?;
             let dxgi_buf: IMFDXGIBuffer = buffer
                 .cast()
-                .map_err(|_| HwFallbackReason::DecoderInitFailed)?;
+                .map_err(|_| {
+                    eprintln!("[VJexa d3d11va-mf] ReadSample returned CPU buffer instead of IMFDXGIBuffer");
+                    HwFallbackReason::DecoderInitFailed
+                })?;
 
             let mut tex_ptr: *mut c_void = std::ptr::null_mut();
             unsafe {
@@ -907,6 +1050,8 @@ pub mod mf_win {
                     format: self.format,
                     width: self.width,
                     height: self.height,
+                    crop_x: self.crop_x,
+                    crop_y: self.crop_y,
                     pts_100ns: timestamp,
                     yuv_color_space: self.yuv_color_space,
                 }))
@@ -916,6 +1061,24 @@ pub mod mf_win {
 
     fn unpack_frame_size(packed: u64) -> (u32, u32) {
         ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+    }
+
+    fn read_visible_aperture(
+        media_type: &IMFMediaType,
+        frame_w: u32,
+        frame_h: u32,
+    ) -> (u32, u32, u32, u32) {
+        for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+            let mut buf = [0u8; 16];
+            let mut size = 0u32;
+            let ok = unsafe { media_type.GetBlob(key, &mut buf, Some(&mut size)) }.is_ok();
+            if ok && size >= 16 {
+                if let Some(area) = parse_mf_video_area(&buf) {
+                    return resolve_visible_aperture_rect(Some(area), frame_w, frame_h);
+                }
+            }
+        }
+        (0, 0, frame_w, frame_h)
     }
 
     fn configure_output_type(
@@ -1034,153 +1197,187 @@ pub mod mf_win {
             )
         })?;
 
-        let mut attrs_opt: Option<IMFAttributes> = None;
-        unsafe { MFCreateAttributes(&mut attrs_opt, 4) }.map_err(|e| {
-            (
-                map_mf_hresult(e.code()),
-                format!("MFCreateAttributes failed: {}", e),
-            )
-        })?;
-        let attrs = attrs_opt.ok_or_else(|| {
-            (
-                HwFallbackReason::DecoderInitFailed,
-                "MFCreateAttributes returned None".to_string(),
-            )
-        })?;
-
-        unsafe {
-            attrs
-                .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &dxgi_manager)
-                .map_err(|e| {
-                    (
-                        map_mf_hresult(e.code()),
-                        format!("SetUnknown(D3D_MANAGER) failed: {}", e),
-                    )
-                })?;
-            attrs
-                .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
-                .map_err(|e| {
-                    (
-                        map_mf_hresult(e.code()),
-                        format!("SetUINT32(ENABLE_HARDWARE_TRANSFORMS) failed: {}", e),
-                    )
-                })?;
-            attrs
-                .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 0)
-                .map_err(|e| {
-                    (
-                        map_mf_hresult(e.code()),
-                        format!("SetUINT32(ENABLE_VIDEO_PROCESSING) failed: {}", e),
-                    )
-                })?;
-        }
-
         let url = HSTRING::from(cleaned);
-        let reader = unsafe { MFCreateSourceReaderFromURL(&url, Some(&attrs)) }.map_err(|e| {
-            (
-                map_mf_hresult(e.code()),
-                format!("MFCreateSourceReaderFromURL failed: {}", e),
-            )
-        })?;
-
-        let all_streams = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
-        let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        unsafe {
-            reader
-                .SetStreamSelection(all_streams, false)
-                .map_err(|e| {
-                    (
-                        map_mf_hresult(e.code()),
-                        format!("SetStreamSelection(ALL, false) failed: {}", e),
-                    )
-                })?;
-            reader
-                .SetStreamSelection(video_stream, true)
-                .map_err(|e| {
-                    (
-                        map_mf_hresult(e.code()),
-                        format!("SetStreamSelection(VIDEO, true) failed: {}", e),
-                    )
-                })?;
-        }
-
-        let native_type = unsafe { reader.GetNativeMediaType(video_stream, 0) }.map_err(|e| {
-            (
-                map_mf_hresult(e.code()),
-                format!("GetNativeMediaType failed: {}", e),
-            )
-        })?;
-        let native_subtype =
-            unsafe { native_type.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or(MFVideoFormat_NV12);
-        let native_primaries = unsafe { native_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
-        let native_transfer = unsafe { native_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION) }.ok();
-        let native_profile = unsafe { native_type.GetUINT32(&MF_MT_MPEG2_PROFILE) }.ok();
-        let mut yuv_matrix = unsafe { native_type.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
-        let mut nominal_range = unsafe { native_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
-        let mut primaries = native_primaries;
-        let native_is_10bit = infer_mf_is_10bit(
-            native_subtype == MFVideoFormat_P010,
-            native_primaries,
-            native_transfer,
-            native_profile,
-        );
-        let mut width = 0u32;
-        let mut height = 0u32;
-        if let Ok(packed) = unsafe { native_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
-            let (w, h) = unpack_frame_size(packed);
-            width = w;
-            height = h;
-        }
-
-        let desired = select_preferred_surface_format(native_is_10bit, allow_p010);
-        let format = if desired == D3d11vaSurfaceFormat::P010 {
-            if configure_output_type(&reader, video_stream, MFVideoFormat_P010).is_ok() {
-                D3d11vaSurfaceFormat::P010
+        let open_and_configure = |enable_vp: bool| -> Result<(IMFSourceReader, D3d11vaSurfaceFormat, u32, u32, u32, u32, u32, u32, Option<u32>, Option<u32>, Option<u32>), (HwFallbackReason, String)> {
+            let mut attrs_opt: Option<IMFAttributes> = None;
+            unsafe { MFCreateAttributes(&mut attrs_opt, 4) }.map_err(|e| {
+                (
+                    map_mf_hresult(e.code()),
+                    format!("MFCreateAttributes failed: {}", e),
+                )
+            })?;
+            let attrs = attrs_opt.ok_or_else(|| {
+                (
+                    HwFallbackReason::DecoderInitFailed,
+                    "MFCreateAttributes returned None".to_string(),
+                )
+            })?;
+            unsafe {
+                attrs
+                    .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &dxgi_manager)
+                    .map_err(|e| {
+                        (
+                            map_mf_hresult(e.code()),
+                            format!("SetUnknown(D3D_MANAGER) failed: {}", e),
+                        )
+                    })?;
+                attrs
+                    .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+                    .map_err(|e| {
+                        (
+                            map_mf_hresult(e.code()),
+                            format!("SetUINT32(ENABLE_HARDWARE_TRANSFORMS) failed: {}", e),
+                        )
+                    })?;
+                attrs
+                    .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, if enable_vp { 1 } else { 0 })
+                    .map_err(|e| {
+                        (
+                            map_mf_hresult(e.code()),
+                            format!("SetUINT32(ENABLE_VIDEO_PROCESSING) failed: {}", e),
+                        )
+                    })?;
+            }
+            let reader = unsafe { MFCreateSourceReaderFromURL(&url, Some(&attrs)) }.map_err(|e| {
+                (
+                    map_mf_hresult(e.code()),
+                    format!("MFCreateSourceReaderFromURL failed: {}", e),
+                )
+            })?;
+            let all_streams = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+            let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            unsafe {
+                reader
+                    .SetStreamSelection(all_streams, false)
+                    .map_err(|e| {
+                        (
+                            map_mf_hresult(e.code()),
+                            format!("SetStreamSelection(ALL, false) failed: {}", e),
+                        )
+                    })?;
+                reader
+                    .SetStreamSelection(video_stream, true)
+                    .map_err(|e| {
+                        (
+                            map_mf_hresult(e.code()),
+                            format!("SetStreamSelection(VIDEO, true) failed: {}", e),
+                        )
+                    })?;
+            }
+            let native_type = unsafe { reader.GetNativeMediaType(video_stream, 0) }.map_err(|e| {
+                (
+                    map_mf_hresult(e.code()),
+                    format!("GetNativeMediaType failed: {}", e),
+                )
+            })?;
+            let native_subtype =
+                unsafe { native_type.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or(MFVideoFormat_NV12);
+            let native_primaries = unsafe { native_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
+            let native_transfer = unsafe { native_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION) }.ok();
+            let native_profile = unsafe { native_type.GetUINT32(&MF_MT_MPEG2_PROFILE) }.ok();
+            let mut yuv_matrix = unsafe { native_type.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+            let mut nominal_range = unsafe { native_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+            let mut primaries = native_primaries;
+            let native_is_10bit = infer_mf_is_10bit(
+                native_subtype == MFVideoFormat_P010,
+                native_primaries,
+                native_transfer,
+                native_profile,
+            );
+            let mut width = 0u32;
+            let mut height = 0u32;
+            let mut crop_x = 0u32;
+            let mut crop_y = 0u32;
+            if let Ok(packed) = unsafe { native_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
+                let (w, h) = unpack_frame_size(packed);
+                let (cx, cy, vw, vh) = read_visible_aperture(&native_type, w, h);
+                crop_x = cx;
+                crop_y = cy;
+                width = vw;
+                height = vh;
+            }
+            let desired = select_preferred_surface_format(native_is_10bit, allow_p010);
+            let format = if desired == D3d11vaSurfaceFormat::P010 {
+                if configure_output_type(&reader, video_stream, MFVideoFormat_P010).is_ok() {
+                    D3d11vaSurfaceFormat::P010
+                } else {
+                    configure_output_type(&reader, video_stream, MFVideoFormat_NV12)
+                        .map_err(|r| (r, "SetCurrentMediaType(NV12) failed (P010 fallback)".to_string()))?;
+                    D3d11vaSurfaceFormat::Nv12
+                }
             } else {
                 configure_output_type(&reader, video_stream, MFVideoFormat_NV12)
-                    .map_err(|r| (r, "SetCurrentMediaType(NV12) failed (P010 fallback)".to_string()))?;
+                    .map_err(|r| (r, "SetCurrentMediaType(NV12) rejected by decoder".to_string()))?;
                 D3d11vaSurfaceFormat::Nv12
-            }
-        } else {
-            configure_output_type(&reader, video_stream, MFVideoFormat_NV12)
-                .map_err(|r| (r, "SetCurrentMediaType(NV12) rejected by decoder".to_string()))?;
-            D3d11vaSurfaceFormat::Nv12
-        };
-
-        let mut frame_rate_num = 30u32;
-        let mut frame_rate_den = 1u32;
-        if let Ok(packed) = unsafe { native_type.GetUINT64(&MF_MT_FRAME_RATE) } {
-            let (n, d) = unpack_frame_size(packed);
-            if n > 0 && d > 0 {
-                frame_rate_num = n;
-                frame_rate_den = d;
-            }
-        }
-        if let Ok(cur_type) = unsafe { reader.GetCurrentMediaType(video_stream) } {
-            if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
-                let (w, h) = unpack_frame_size(packed);
-                if w > 0 && h > 0 {
-                    width = w;
-                    height = h;
-                }
-            }
-            if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_RATE) } {
+            };
+            let mut frame_rate_num = 30u32;
+            let mut frame_rate_den = 1u32;
+            if let Ok(packed) = unsafe { native_type.GetUINT64(&MF_MT_FRAME_RATE) } {
                 let (n, d) = unpack_frame_size(packed);
                 if n > 0 && d > 0 {
                     frame_rate_num = n;
                     frame_rate_den = d;
                 }
             }
-            if yuv_matrix.is_none() {
-                yuv_matrix = unsafe { cur_type.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+            if let Ok(cur_type) = unsafe { reader.GetCurrentMediaType(video_stream) } {
+                if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
+                    let (w, h) = unpack_frame_size(packed);
+                    if w > 0 && h > 0 {
+                        let (cx, cy, vw, vh) = read_visible_aperture(&cur_type, w, h);
+                        crop_x = cx;
+                        crop_y = cy;
+                        width = vw;
+                        height = vh;
+                    }
+                }
+                if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_RATE) } {
+                    let (n, d) = unpack_frame_size(packed);
+                    if n > 0 && d > 0 {
+                        frame_rate_num = n;
+                        frame_rate_den = d;
+                    }
+                }
+                if yuv_matrix.is_none() {
+                    yuv_matrix = unsafe { cur_type.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+                }
+                if nominal_range.is_none() {
+                    nominal_range = unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+                }
+                if primaries.is_none() {
+                    primaries = unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
+                }
             }
-            if nominal_range.is_none() {
-                nominal_range = unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+            Ok((reader, format, width, height, crop_x, crop_y, frame_rate_num, frame_rate_den, yuv_matrix, nominal_range, primaries))
+        };
+
+        let (
+            reader,
+            format,
+            width,
+            height,
+            crop_x,
+            crop_y,
+            frame_rate_num,
+            frame_rate_den,
+            yuv_matrix,
+            nominal_range,
+            primaries,
+        ) = match open_and_configure(false) {
+            Ok(v) => v,
+            Err((HwFallbackReason::DeviceLost, detail)) => {
+                return Err((HwFallbackReason::DeviceLost, detail));
             }
-            if primaries.is_none() {
-                primaries = unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
+            Err((_first_reason, first_detail)) => {
+                eprintln!(
+                    "[VJexa d3d11va-mf] {} with ENABLE_VIDEO_PROCESSING=0; retrying with ENABLE_VIDEO_PROCESSING=1",
+                    first_detail
+                );
+                open_and_configure(true).map_err(|(r, d)| {
+                    eprintln!("[VJexa d3d11va-mf] retry with ENABLE_VIDEO_PROCESSING=1 failed: {}", d);
+                    (r, format!("{} (VP=1 retry: {})", first_detail, d))
+                })?
             }
-        }
+        };
 
         if width == 0 || height == 0 {
             return Err((
@@ -1214,6 +1411,8 @@ pub mod mf_win {
             yuv_color_space,
             width,
             height,
+            crop_x,
+            crop_y,
             frame_rate_num,
             frame_rate_den,
             duration_100ns,
@@ -1542,5 +1741,50 @@ mod tests {
         pstall.reset();
         let after_resume = pstall.compute_next_wait_ms(833_333, 5_000_000, 1.0);
         assert!((after_resume as i64 - 42).abs() <= 1, "resume wait={after_resume}");
+    }
+
+    #[test]
+    fn aperture_uv_scale_and_mf_video_area_handle_macroblock_padding() {
+        // Build a 16-byte MFVideoArea: offset=(0,0), area=(1920,1080)
+        let mut blob = [0u8; 16];
+        blob[8..12].copy_from_slice(&1920i32.to_le_bytes());
+        blob[12..16].copy_from_slice(&1080i32.to_le_bytes());
+        assert_eq!(parse_mf_video_area(&blob), Some((0, 0, 1920, 1080)));
+        assert_eq!(
+            resolve_visible_aperture_rect(parse_mf_video_area(&blob), 1920, 1088),
+            (0, 0, 1920, 1080)
+        );
+        // Odd offset/area are floored to even coordinates for NV12/P010 chroma safety.
+        assert_eq!(
+            resolve_visible_aperture_rect(Some((3, 5, 1279, 719)), 1280, 736),
+            (2, 4, 1278, 718)
+        );
+        // Out-of-bounds or negative area safely falls back.
+        let mut bad_blob = [0u8; 16];
+        bad_blob[2..4].copy_from_slice(&(-1i16).to_le_bytes());
+        bad_blob[8..12].copy_from_slice(&1920i32.to_le_bytes());
+        bad_blob[12..16].copy_from_slice(&1080i32.to_le_bytes());
+        assert_eq!(parse_mf_video_area(&bad_blob), None);
+        assert_eq!(parse_mf_video_area(&[0u8; 8]), None);
+
+        let (u, v) = compute_aperture_uv_scale(1920, 1080, 1920, 1088);
+        assert!((u - 1.0).abs() < 1e-6);
+        assert!((v - (1080.0 / 1088.0)).abs() < 1e-6);
+        assert_eq!(compute_aperture_uv_scale(0, 1080, 1920, 1088), (1.0, 1.0));
+    }
+
+    #[test]
+    fn hw_stuck_watchdog_requires_both_poll_count_and_elapsed_time() {
+        let mut wd = HwStuckWatchdog::new(90, 1500);
+        // Fast burst of 90 empty polls in only 500ms must NOT falsely trigger fallback.
+        for _ in 0..90 {
+            assert!(!wd.record_empty_and_check(500));
+        }
+        // Once elapsed >= 1500ms AND polls >= 90, trigger fallback cleanly.
+        assert!(wd.record_empty_and_check(1500));
+        // Receiving a real frame resets the watchdog.
+        wd.record_frame();
+        assert_eq!(wd.consecutive_empty_polls, 0);
+        assert!(!wd.record_empty_and_check(5000));
     }
 }

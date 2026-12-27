@@ -191,6 +191,11 @@ interface RawNativeRendererStatus {
   hw_active_sources?: number;
   hw_failed_paths?: string[];
   hw_fallback_reason?: string | null;
+  active_video_backend?: string | null;
+  decoded_width?: number;
+  decoded_height?: number;
+  surface_width?: number;
+  surface_height?: number;
   last_error: string | null;
 }
 
@@ -225,6 +230,11 @@ function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDi
     hwActiveSources: raw.hw_active_sources ?? 0,
     hwFailedPaths: Array.isArray(raw.hw_failed_paths) ? raw.hw_failed_paths : [],
     hwFallbackReason: raw.hw_fallback_reason ?? null,
+    activeVideoBackend: raw.active_video_backend ?? null,
+    decodedWidth: raw.decoded_width ?? 0,
+    decodedHeight: raw.decoded_height ?? 0,
+    surfaceWidth: raw.surface_width ?? 0,
+    surfaceHeight: raw.surface_height ?? 0,
     lastError: raw.last_error ?? null,
   };
 }

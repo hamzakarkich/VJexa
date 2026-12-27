@@ -311,6 +311,11 @@ export interface NativeRendererDiagnostics {
   hwActiveSources?: number;
   hwFailedPaths?: string[];
   hwFallbackReason?: string | null;
+  activeVideoBackend?: string | null;
+  decodedWidth?: number;
+  decodedHeight?: number;
+  surfaceWidth?: number;
+  surfaceHeight?: number;
   lastError: string | null;
 }
 
