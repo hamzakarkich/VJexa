@@ -2153,10 +2153,19 @@ mod win_impl {
         last_rect: PreviewSurfaceRect,
     }
 
+    unsafe extern "system" fn preview_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
     fn ensure_preview_window_class(hinstance: HINSTANCE) -> Result<(), String> {
         let arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
         let wc = WNDCLASSW {
-            lpfnWndProc: Some(DefWindowProcW),
+            lpfnWndProc: Some(preview_wnd_proc),
             hInstance: hinstance,
             hCursor: arrow,
             lpszClassName: PREVIEW_CLASS_NAME,
