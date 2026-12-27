@@ -649,18 +649,7 @@ impl NativeEngineManager {
         } else {
             guard.d3d11va_pool.reconfigure_for_gpu(gpu_class);
             guard.layer_pool.clear_hw_failed();
-            let loop_mode_hw_supported = !matches!(
-                guard.last_loop_mode,
-                d3d11va_decoder::LoopMode::Reverse | d3d11va_decoder::LoopMode::Bounce
-            );
-            let hw_mf_eligible = cfg!(all(windows, feature = "d3d11va-mf"))
-                && guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11
-                && hw
-                && loop_mode_hw_supported
-                && presenter_status
-                    .as_ref()
-                    .map(|rs| rs.is_hardware_adapter && rs.nv12_srv_supported && rs.swapchain_active)
-                    .unwrap_or(false);
+            let hw_mf_eligible = Self::compute_hw_mf_eligible(&guard, presenter_status.as_ref());
             guard.layer_pool.set_hw_mf_enabled(hw_mf_eligible);
         }
 
@@ -888,7 +877,12 @@ impl NativeEngineManager {
             && guard.config.prefer_hw_decode
             && loop_mode_hw_supported
             && presenter_status
-                .map(|rs| rs.is_hardware_adapter && rs.nv12_srv_supported && rs.swapchain_active)
+                .map(|rs| {
+                    rs.is_hardware_adapter
+                        && rs.video_support_enabled
+                        && rs.nv12_srv_supported
+                        && rs.swapchain_active
+                })
                 .unwrap_or(false)
     }
 
@@ -900,8 +894,8 @@ impl NativeEngineManager {
             }
         }
         let hw_mf_eligible = Self::compute_hw_mf_eligible(guard, Some(rs));
-        let eligibility_dropped = guard.layer_pool.hw_mf_enabled() && !hw_mf_eligible;
-        if (!newly_failed && !eligibility_dropped)
+        let eligibility_changed = guard.layer_pool.hw_mf_enabled() != hw_mf_eligible;
+        if (!newly_failed && !eligibility_changed)
             || guard.config.preferred_backend != EngineBackend::NativeFfmpegD3d11
         {
             return;
@@ -1530,6 +1524,7 @@ impl NativeEngineManager {
         master_volume: Option<f32>,
         master_mute: Option<bool>,
         blackout: Option<bool>,
+        playback_speed: Option<f32>,
     ) -> Result<native_audio_backend::NativeAudioStatus, String> {
         let mut guard = self
             .inner
@@ -1547,6 +1542,9 @@ impl NativeEngineManager {
         }
         if let Some(ms) = seek_ms {
             guard.native_audio.seek(ms);
+        }
+        if let Some(speed) = playback_speed {
+            guard.native_audio.set_speed(speed);
         }
         if let Some(mv) = master_volume {
             if mv.is_finite() {
@@ -1897,6 +1895,7 @@ mod tests {
 
         let rs = NativeRendererStatus {
             is_hardware_adapter: false,
+            video_support_enabled: false,
             nv12_srv_supported: false,
             swapchain_active: true,
             hw_failed_paths: vec!["/nonexistent/solo.mp4".into()],
@@ -1905,5 +1904,32 @@ mod tests {
         NativeEngineManager::reconcile_hw_fallback_if_needed(&mut guard, &rs);
         assert!(!guard.layer_pool.hw_mf_enabled());
         assert_eq!(guard.layer_pool.active_decoder_count(), 1);
+    }
+
+    #[test]
+    fn compute_hw_mf_eligible_requires_video_support_flag() {
+        let mgr = NativeEngineManager::from_env();
+        let mut guard = mgr.inner.lock().expect("lock");
+        guard.config.preferred_backend = EngineBackend::NativeFfmpegD3d11;
+        guard.config.prefer_hw_decode = true;
+        guard.last_loop_mode = d3d11va_decoder::LoopMode::Forward;
+
+        let rs_no_video = NativeRendererStatus {
+            is_hardware_adapter: true,
+            video_support_enabled: false,
+            nv12_srv_supported: true,
+            swapchain_active: true,
+            ..NativeRendererStatus::default()
+        };
+        assert!(!NativeEngineManager::compute_hw_mf_eligible(&guard, Some(&rs_no_video)));
+
+        let rs_with_video = NativeRendererStatus {
+            video_support_enabled: true,
+            ..rs_no_video
+        };
+        assert_eq!(
+            NativeEngineManager::compute_hw_mf_eligible(&guard, Some(&rs_with_video)),
+            cfg!(all(windows, feature = "d3d11va-mf"))
+        );
     }
 }

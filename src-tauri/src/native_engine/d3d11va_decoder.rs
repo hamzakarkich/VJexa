@@ -652,6 +652,10 @@ pub fn compute_aperture_uv_scale(
 /// bursts or brief cold-start waits never cause false fallbacks.
 pub const HW_STUCK_MAX_EMPTY_POLLS: u32 = 90;
 pub const HW_STUCK_MAX_ELAPSED_MS: u64 = 1500;
+/// Hard wall-clock fallback cap for slow render loops (e.g., 20-50ms per poll)
+/// so a stalled `IMFSourceReader` falls back quickly instead of hanging >4s.
+pub const HW_STUCK_HARD_MIN_POLLS: u32 = 10;
+pub const HW_STUCK_HARD_TIMEOUT_MS: u64 = 2500;
 
 /// Pure watchdog state machine detecting stalled `IMFSourceReader` decoders that
 /// repeatedly emit `Ok(None)` while `playing == true` and not at EOF.
@@ -694,6 +698,19 @@ impl HwStuckWatchdog {
         };
         self.consecutive_empty_polls = self.consecutive_empty_polls.saturating_add(1);
         self.consecutive_empty_polls >= max_polls && elapsed_ms >= max_ms
+    }
+
+    /// Same as `record_empty_and_check`, plus a hard wall-clock cap for slow poll
+    /// intervals so a stuck MF reader cannot block Auto/GPU playback for many seconds.
+    pub fn record_empty_and_check_with_hard_cap(
+        &mut self,
+        elapsed_ms: u64,
+        hard_min_polls: u32,
+        hard_timeout_ms: u64,
+    ) -> bool {
+        self.record_empty_and_check(elapsed_ms)
+            || (self.consecutive_empty_polls >= hard_min_polls.max(1)
+                && elapsed_ms >= hard_timeout_ms.max(1))
     }
 }
 
@@ -841,6 +858,7 @@ pub mod mf_win {
         loop_mode: LoopMode,
         playback_speed: f64,
         last_eof: bool,
+        has_read_any_sample: bool,
         _mf_guard: MfLifetimeGuard,
     }
 
@@ -885,18 +903,35 @@ pub mod mf_win {
             self.last_eof
         }
 
-        /// Flushes queued samples and seeks to `target_100ns` using a `VT_I8` `PROPVARIANT`.
+        /// Flushes queued samples (only after at least one sample has been read)
+        /// and seeks to `target_100ns` using a `VT_I8` `PROPVARIANT`.
         pub fn seek_100ns(&mut self, target_100ns: i64) -> Result<(), HwFallbackReason> {
             let clamped = target_100ns.max(0);
             let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
             unsafe {
-                let _ = self.reader.Flush(stream_idx);
+                if self.has_read_any_sample {
+                    if let Err(e) = self.reader.Flush(stream_idx) {
+                        eprintln!(
+                            "[VJexa d3d11va-mf] Flush before seek failed (hr=0x{:08X}): {}",
+                            e.code().0 as u32,
+                            e
+                        );
+                    }
+                }
                 let mut pos_var = Default::default();
                 init_propvariant_i64(&mut pos_var, clamped)?;
                 let time_fmt = GUID::zeroed();
                 let seek_res = self.reader.SetCurrentPosition(&time_fmt, &pos_var);
                 let _ = PropVariantClear(&mut pos_var);
-                seek_res.map_err(|e| map_mf_hresult(e.code()))?;
+                seek_res.map_err(|e| {
+                    eprintln!(
+                        "[VJexa d3d11va-mf] SetCurrentPosition({}) failed (hr=0x{:08X}): {}",
+                        clamped,
+                        e.code().0 as u32,
+                        e
+                    );
+                    map_mf_hresult(e.code())
+                })?;
             }
             self.last_eof = false;
             Ok(())
@@ -945,7 +980,14 @@ pub mod mf_win {
                         Some(&mut timestamp),
                         Some(&mut sample_opt),
                     )
-                    .map_err(|e| map_mf_hresult(e.code()))?;
+                    .map_err(|e| {
+                        eprintln!(
+                            "[VJexa d3d11va-mf] ReadSample failed (hr=0x{:08X}): {}",
+                            e.code().0 as u32,
+                            e
+                        );
+                        map_mf_hresult(e.code())
+                    })?;
             }
 
             if (stream_flags & (MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
@@ -1022,9 +1064,16 @@ pub mod mf_win {
             let Some(sample) = sample_opt else {
                 return Ok(None);
             };
+            self.has_read_any_sample = true;
 
-            let buffer = unsafe { sample.GetBufferByIndex(0) }
-                .map_err(|e| map_mf_hresult(e.code()))?;
+            let buffer = unsafe { sample.GetBufferByIndex(0) }.map_err(|e| {
+                eprintln!(
+                    "[VJexa d3d11va-mf] GetBufferByIndex(0) failed (hr=0x{:08X}): {}",
+                    e.code().0 as u32,
+                    e
+                );
+                map_mf_hresult(e.code())
+            })?;
             let dxgi_buf: IMFDXGIBuffer = buffer
                 .cast()
                 .map_err(|_| {
@@ -1036,14 +1085,28 @@ pub mod mf_win {
             unsafe {
                 dxgi_buf
                     .GetResource(&ID3D11Texture2D::IID, &mut tex_ptr)
-                    .map_err(|e| map_mf_hresult(e.code()))?;
+                    .map_err(|e| {
+                        eprintln!(
+                            "[VJexa d3d11va-mf] IMFDXGIBuffer::GetResource failed (hr=0x{:08X}): {}",
+                            e.code().0 as u32,
+                            e
+                        );
+                        map_mf_hresult(e.code())
+                    })?;
                 if tex_ptr.is_null() {
                     return Err(HwFallbackReason::DecoderInitFailed);
                 }
                 let texture = ID3D11Texture2D::from_raw(tex_ptr);
                 let subresource_index = dxgi_buf
                     .GetSubresourceIndex()
-                    .map_err(|e| map_mf_hresult(e.code()))?;
+                    .map_err(|e| {
+                        eprintln!(
+                            "[VJexa d3d11va-mf] GetSubresourceIndex failed (hr=0x{:08X}): {}",
+                            e.code().0 as u32,
+                            e
+                        );
+                        map_mf_hresult(e.code())
+                    })?;
                 Ok(Some(D3d11vaFrame {
                     texture,
                     subresource_index,
@@ -1419,6 +1482,7 @@ pub mod mf_win {
             loop_mode: LoopMode::Forward,
             playback_speed: 1.0,
             last_eof: false,
+            has_read_any_sample: false,
             _mf_guard: mf_guard,
         })
     }
@@ -1786,5 +1850,35 @@ mod tests {
         wd.record_frame();
         assert_eq!(wd.consecutive_empty_polls, 0);
         assert!(!wd.record_empty_and_check(5000));
+    }
+
+    #[test]
+    fn hw_stuck_watchdog_hard_cap_catches_slow_stalled_polls() {
+        let mut wd = HwStuckWatchdog::new(90, 1500);
+        for _ in 0..9 {
+            assert!(!wd.record_empty_and_check_with_hard_cap(
+                2500,
+                HW_STUCK_HARD_MIN_POLLS,
+                HW_STUCK_HARD_TIMEOUT_MS
+            ));
+        }
+        assert!(wd.record_empty_and_check_with_hard_cap(
+            2500,
+            HW_STUCK_HARD_MIN_POLLS,
+            HW_STUCK_HARD_TIMEOUT_MS
+        ));
+    }
+
+    #[test]
+    fn hw_pts_pacer_handles_nonzero_and_negative_initial_pts() {
+        let mut p = HwPtsPacer::new(30, 1);
+        let w0 = p.compute_next_wait_ms(10_000_000, 0, 1.0);
+        assert!((w0 as i64 - 33).abs() <= 1, "initial nonzero pts wait={w0}");
+        let w1 = p.compute_next_wait_ms(10_333_333, 33_000, 1.0);
+        assert!((w1 as i64 - 33).abs() <= 2, "second nonzero pts wait={w1}");
+
+        let mut pneg = HwPtsPacer::new(24, 1);
+        let wn = pneg.compute_next_wait_ms(-416_667, 100_000, 1.0);
+        assert!((wn as i64 - 42).abs() <= 1, "negative pts wait={wn}");
     }
 }

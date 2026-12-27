@@ -86,6 +86,36 @@ pub fn normalize_audio_path(raw: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
+/// Clamps native audio playback speed to a safe finite range (`0.25x..=4.0x`).
+#[inline]
+pub fn clamp_audio_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Returns `true` when a container track represents decodable audio rather than
+/// a video or metadata track (critical for MP4/MOV/M4V where H.264/HEVC tracks
+/// frequently precede the AAC audio track).
+#[inline]
+pub fn is_decodable_audio_track_meta(
+    codec_is_null: bool,
+    sample_rate: Option<u32>,
+    has_channels: bool,
+) -> bool {
+    !codec_is_null && (sample_rate.is_some() || has_channels)
+}
+
+/// Computes the effective resampler input rate for `src_rate_hz * speed`.
+#[inline]
+pub fn effective_resampled_src_rate(src_rate_hz: u32, speed: f32) -> u32 {
+    let base = src_rate_hz.max(8_000) as f64;
+    let s = clamp_audio_speed(speed) as f64;
+    (base * s).round().clamp(8_000.0, 384_000.0) as u32
+}
+
 /// Lock-free atomic audio mix state read inside the real-time WASAPI callback
 /// with zero heap allocations and zero mutex locking.
 ///
@@ -100,6 +130,7 @@ pub struct SharedAudioMixParams {
     pub blackout: AtomicBool,
     pub layer_volume_bits: AtomicU32,
     pub master_volume_bits: AtomicU32,
+    pub playback_speed_bits: AtomicU32,
     pub position_ms: AtomicU64,
     pub duration_ms: AtomicU64,
     pub sample_rate_hz: AtomicU32,
@@ -119,6 +150,7 @@ impl Default for SharedAudioMixParams {
             blackout: AtomicBool::new(false),
             layer_volume_bits: AtomicU32::new(100.0_f32.to_bits()),
             master_volume_bits: AtomicU32::new(100.0_f32.to_bits()),
+            playback_speed_bits: AtomicU32::new(1.0_f32.to_bits()),
             position_ms: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
             sample_rate_hz: AtomicU32::new(48_000),
@@ -170,6 +202,19 @@ impl SharedAudioMixParams {
         };
         self.master_volume_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_playback_speed(&self, speed: f32) {
+        let clamped = clamp_audio_speed(speed);
+        self.playback_speed_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn playback_speed(&self) -> f32 {
+        clamp_audio_speed(f32::from_bits(
+            self.playback_speed_bits.load(Ordering::Relaxed),
+        ))
     }
 
     pub fn request_seek(&self, target_ms: u64) {
@@ -438,6 +483,10 @@ impl NativeAudioController {
         self.shared.loop_enabled.store(enabled, Ordering::Release);
     }
 
+    pub fn set_speed(&self, speed: f32) {
+        self.shared.set_playback_speed(speed);
+    }
+
     pub fn seek(&self, target_ms: u64) {
         self.ring.clear();
         self.shared.position_ms.store(target_ms, Ordering::Release);
@@ -471,6 +520,7 @@ impl NativeAudioController {
         self.ring.clear();
         self.analysis_ring.clear();
         self.active_path = None;
+        self.shared.set_playback_speed(1.0);
         self.shared.position_ms.store(0, Ordering::Release);
         self.shared.duration_ms.store(0, Ordering::Release);
         self.shared.has_seek_request.store(false, Ordering::Release);
@@ -826,11 +876,13 @@ mod imp {
             }
         };
         let mut format = probed.format;
-        let Some(track) = format
-            .tracks()
-            .iter()
-            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        else {
+        let Some(track) = format.tracks().iter().find(|t| {
+            is_decodable_audio_track_meta(
+                t.codec_params.codec == CODEC_TYPE_NULL,
+                t.codec_params.sample_rate,
+                t.codec_params.channels.is_some(),
+            )
+        }) else {
             shared.set_decode_error("No decodable audio track found in file.");
             shared.playing.store(false, Ordering::Release);
             return;
@@ -851,7 +903,10 @@ mod imp {
         {
             Ok(d) => d,
             Err(e) => {
-                shared.set_decode_error(format!("Failed to initialize audio decoder: {}", e));
+                shared.set_decode_error(format!(
+                    "Unsupported audio codec for native playback: {}",
+                    e
+                ));
                 shared.playing.store(false, Ordering::Release);
                 return;
             }
@@ -866,7 +921,7 @@ mod imp {
                     track_id: Some(track_id),
                 },
             ) {
-                shared.set_decode_error(format!("Initial seek failed: {}", e));
+                eprintln!("[VJexa NativeAudio] Initial seek to {}ms warning: {}", start_ms, e);
             }
             decoder.reset();
         }
@@ -1017,7 +1072,8 @@ mod imp {
             let spec = *decoded.spec();
             let channels = spec.channels.count().max(1);
             let dst_rate = shared.sample_rate_hz.load(Ordering::Relaxed).max(8_000);
-            resampler.set_rates(spec.rate.max(8_000), dst_rate);
+            let eff_src_rate = effective_resampled_src_rate(spec.rate, shared.playback_speed());
+            resampler.set_rates(eff_src_rate, dst_rate);
 
             let capacity = decoded.capacity() as u64;
             let needs_new_buf = match sample_buf.as_ref() {
@@ -1222,5 +1278,24 @@ mod tests {
         let active = ctrl.sample_visualizer_frame(&mut pipeline);
         assert!(active.bass.is_finite() && active.mid.is_finite() && active.high.is_finite());
         assert!(!active.bins.is_empty());
+    }
+
+    #[test]
+    fn audio_track_filter_skips_mp4_video_tracks_and_speed_clamps_safely() {
+        // Video track (non-null codec, no sample rate or channel layout) must be skipped.
+        assert!(!is_decodable_audio_track_meta(false, None, false));
+        // Null codec must be skipped even if metadata appears.
+        assert!(!is_decodable_audio_track_meta(true, Some(48_000), true));
+        // Real AAC/MP3/WAV audio tracks are accepted.
+        assert!(is_decodable_audio_track_meta(false, Some(48_000), true));
+        assert!(is_decodable_audio_track_meta(false, Some(44_100), false));
+        assert!(is_decodable_audio_track_meta(false, None, true));
+
+        assert_eq!(clamp_audio_speed(f32::NAN), 1.0);
+        assert_eq!(clamp_audio_speed(0.01), 0.25);
+        assert_eq!(clamp_audio_speed(10.0), 4.0);
+        assert_eq!(effective_resampled_src_rate(48_000, 1.0), 48_000);
+        assert_eq!(effective_resampled_src_rate(48_000, 1.5), 72_000);
+        assert_eq!(effective_resampled_src_rate(48_000, 0.5), 24_000);
     }
 }

@@ -1910,6 +1910,7 @@ fn native_audio_control(
     master_volume: Option<f32>,
     master_mute: Option<bool>,
     blackout: Option<bool>,
+    playback_speed: Option<f32>,
 ) -> Result<native_engine::native_audio_backend::NativeAudioStatus, String> {
     state.native_audio_control(
         playing,
@@ -1920,6 +1921,7 @@ fn native_audio_control(
         master_volume,
         master_mute,
         blackout,
+        playback_speed,
     )
 }
 

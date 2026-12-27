@@ -1405,6 +1405,7 @@ export interface NativeAudioControlParams {
   masterVolume?: number;
   masterMute?: boolean;
   blackout?: boolean;
+  playbackSpeed?: number;
 }
 
 export async function nativeAudioControl(
@@ -1431,6 +1432,10 @@ export async function nativeAudioControl(
           : null,
       masterMute: params.masterMute ?? null,
       blackout: params.blackout ?? null,
+      playbackSpeed:
+        typeof params.playbackSpeed === 'number' && Number.isFinite(params.playbackSpeed)
+          ? params.playbackSpeed
+          : null,
     });
   } catch {
     return null;

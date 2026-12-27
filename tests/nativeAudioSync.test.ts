@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { LayerState } from '../src/types';
 import {
+  buildNativeAudioMixSignature,
   createNativeAudioSyncState,
   isLocalNativeAudioPath,
+  isLocalNativeVideoAudioPath,
   planNativeAudioSync,
   selectNativeAudioTrack,
+  shouldSuspendMirroredVideoLayer,
 } from '../src/lib/nativeAudioSync';
 
 function makeAudioLayer(overrides: Partial<LayerState> = {}): LayerState {
@@ -163,5 +166,103 @@ describe('native WASAPI audio routing & anti-double-playback guard', () => {
     const fallbackPlan = planNativeAudioSync(failedState, [layer], mix, true);
     expect(fallbackPlan.kind).toBe('noop');
     expect(fallbackPlan.suppressedWebviewLayerId).toBeNull();
+  });
+
+  it('routes unmuted local MP4/MOV/M4V video audio when Screen 2 is open and stops cleanly on close', () => {
+    expect(isLocalNativeVideoAudioPath('C:\\Video\\clip.mp4')).toBe(true);
+    expect(isLocalNativeVideoAudioPath('D:/Show/intro.mov')).toBe(true);
+    expect(isLocalNativeVideoAudioPath('/clips/loop.m4v')).toBe(true);
+    expect(isLocalNativeVideoAudioPath('https://cdn.example.com/v.mp4')).toBe(false);
+    expect(isLocalNativeVideoAudioPath('C:\\Video\\clip.mkv')).toBe(false);
+
+    const videoLayer = makeAudioLayer({
+      id: 'vid-1',
+      name: 'Main Video',
+      path: 'C:\\Video\\clip.mp4',
+      sourceUrl: 'asset://localhost/C:/Video/clip.mp4',
+      mediaType: 'video',
+      mute: false,
+      volume: 85,
+      playing: true,
+    });
+    const mutedVideo = makeAudioLayer({
+      id: 'vid-muted',
+      path: 'C:\\Video\\bg.mp4',
+      mediaType: 'video',
+      mute: true,
+      zIndex: 10,
+      playing: true,
+    });
+    const mix = { masterVolume: 100, masterMute: false, blackout: false };
+
+    // Disabled when Screen 2 is closed (includeVideoAudio = false).
+    expect(selectNativeAudioTrack([videoLayer, mutedVideo], true, false)).toBeNull();
+    // Enabled when Screen 2 is open; muted background video must NOT steal the slot.
+    expect(selectNativeAudioTrack([videoLayer, mutedVideo], true, true)?.id).toBe('vid-1');
+
+    const openPlan = planNativeAudioSync(
+      createNativeAudioSyncState(),
+      [videoLayer],
+      mix,
+      true,
+      undefined,
+      { includeVideoAudio: true }
+    );
+    expect(openPlan.kind).toBe('open');
+    expect(openPlan.open?.path).toBe(videoLayer.path);
+    expect(openPlan.suppressedWebviewLayerId).toBeNull();
+
+    // Closing Screen 2 stops native video audio cleanly (zero ghost audio).
+    const activeVideoState = {
+      ...createNativeAudioSyncState(),
+      activeLayerId: videoLayer.id,
+      activePath: videoLayer.path,
+      lastPlaying: true,
+      lastLoop: true,
+      lastMixSig: '1|1|850|0|1000|0|0',
+    };
+    const closePlan = planNativeAudioSync(
+      activeVideoState,
+      [videoLayer],
+      mix,
+      true,
+      undefined,
+      { includeVideoAudio: false }
+    );
+    expect(closePlan.kind).toBe('stop');
+    expect(closePlan.suppressedWebviewLayerId).toBeNull();
+  });
+
+  it('prevents suspending unmuted playing videos unless native WASAPI owns their audio', () => {
+    const mix = { masterVolume: 100, masterMute: false, blackout: false };
+    const playingUnmuted = makeAudioLayer({ id: 'v1', mediaType: 'video', playing: true, mute: false, volume: 80 });
+    const paused = makeAudioLayer({ id: 'v2', mediaType: 'video', playing: false, mute: false, volume: 80 });
+    const muted = makeAudioLayer({ id: 'v3', mediaType: 'video', playing: true, mute: true, volume: 80 });
+
+    // Playing unmuted video without native confirmation MUST NOT be paused/suspended.
+    expect(shouldSuspendMirroredVideoLayer(playingUnmuted, mix, null)).toBe(false);
+    // Once native WASAPI confirms ownership, suspend to eliminate double decode & double audio.
+    expect(shouldSuspendMirroredVideoLayer(playingUnmuted, mix, 'v1')).toBe(true);
+    // Paused, layer-muted, master-muted, and blackout videos can safely suspend.
+    expect(shouldSuspendMirroredVideoLayer(paused, mix, null)).toBe(true);
+    expect(shouldSuspendMirroredVideoLayer(muted, mix, null)).toBe(true);
+    expect(shouldSuspendMirroredVideoLayer(playingUnmuted, { ...mix, masterMute: true }, null)).toBe(true);
+    expect(shouldSuspendMirroredVideoLayer(playingUnmuted, { ...mix, blackout: true }, null)).toBe(true);
+  });
+
+  it('keeps 7-part mix signature at 1.0x speed and appends speed when changed', () => {
+    const base = {
+      playing: true,
+      loopEnabled: true,
+      seekMs: null,
+      layerVolume: 80,
+      layerMute: false,
+      masterVolume: 90,
+      masterMute: false,
+      blackout: false,
+      playbackSpeed: 1,
+    };
+    expect(buildNativeAudioMixSignature(base)).toBe('1|1|800|0|900|0|0');
+    expect(buildNativeAudioMixSignature({ ...base, playbackSpeed: 1.5 })).toBe('1|1|800|0|900|0|0|150');
   });
 });

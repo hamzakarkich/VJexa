@@ -26,6 +26,7 @@ export interface NativeAudioControlCommand {
   masterVolume: number;
   masterMute: boolean;
   blackout: boolean;
+  playbackSpeed?: number;
 }
 
 export interface NativeAudioSyncPlan {
@@ -60,6 +61,9 @@ const SUPPORTED_NATIVE_AUDIO_EXTS = new Set([
   'opus',
   'alac',
 ]);
+
+// Containers whose embedded AAC/audio tracks are supported by Symphonia (`isomp4` + `aac`).
+const SUPPORTED_NATIVE_VIDEO_AUDIO_EXTS = new Set(['mp4', 'm4v', 'mov']);
 
 export function createNativeAudioSyncState(): NativeAudioSyncState {
   return {
@@ -101,35 +105,128 @@ export function isLocalNativeAudioPath(rawPath: string | null | undefined): bool
 }
 
 /**
- * Picks the single highest-priority local audio layer to route through the native
- * WASAPI engine. Mic visualizers, remote URLs, and disabled layers stay on WebView2.
+ * Returns `true` only when `rawPath` is a local MP4/MOV/M4V video file whose
+ * embedded audio track can be probed/decoded by native Symphonia (`isomp4` + `aac`).
+ */
+export function isLocalNativeVideoAudioPath(rawPath: string | null | undefined): boolean {
+  if (typeof rawPath !== 'string') return false;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('http://') ||
+    lower.startsWith('https://') ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('data:') ||
+    lower.startsWith('mic:') ||
+    lower.startsWith('camera:') ||
+    lower.startsWith('asset://')
+  ) {
+    return false;
+  }
+  const clean = trimmed.split('?')[0].split('#')[0];
+  const dot = clean.lastIndexOf('.');
+  if (dot < 0 || dot === clean.length - 1) return false;
+  const ext = clean.slice(dot + 1).toLowerCase();
+  return SUPPORTED_NATIVE_VIDEO_AUDIO_EXTS.has(ext);
+}
+
+/**
+ * Watertight anti-silence guard for suspending local WebView2 `<video>` decode while
+ * the native D3D11 preview mirror is healthy. Only pause `<video>` when:
+ * - it is paused, OR
+ * - native WASAPI is confirmed playing its audio (`nativeAudioSuppressedLayerId === layer.id`), OR
+ * - it is muted/silent by layer or master mix state.
+ */
+export function shouldSuspendMirroredVideoLayer(
+  layer: Pick<LayerState, 'id' | 'enabled' | 'playing' | 'mute' | 'volume' | 'fadeFactor'>,
+  mix: NativeAudioMixInputs,
+  nativeAudioSuppressedLayerId: string | null
+): boolean {
+  if (!layer.enabled) return false;
+  if (!layer.playing) return true;
+  if (nativeAudioSuppressedLayerId === layer.id) return true;
+  const fade = Number.isFinite(layer.fadeFactor) ? layer.fadeFactor : 1;
+  return Boolean(
+    layer.mute ||
+      mix.masterMute ||
+      mix.blackout ||
+      layer.volume <= 0 ||
+      fade <= 0 ||
+      mix.masterVolume <= 0
+  );
+}
+
+/**
+ * Picks the single highest-priority local audio layer (or unmuted local video layer
+ * when `includeVideoAudio` is `true`, e.g. while native Output Screen 2 is open)
+ * to route through the native WASAPI engine.
  */
 export function selectNativeAudioTrack(
   layers: ReadonlyArray<LayerState>,
-  enabled: boolean
+  enabled: boolean,
+  includeVideoAudio = false
 ): LayerState | null {
   if (!enabled) return null;
-  let best: LayerState | null = null;
+  let bestAudio: LayerState | null = null;
+  let bestVideo: LayerState | null = null;
   for (const layer of layers) {
-    if (!layer.enabled || layer.mediaType !== 'audio') continue;
-    if (layer.visualizerConfig?.source === 'mic') continue;
-    if (!isLocalNativeAudioPath(layer.path)) continue;
-    if (
-      !best ||
-      (layer.playing && !best.playing) ||
-      (layer.playing === best.playing &&
-        (layer.zIndex > best.zIndex ||
-          (layer.zIndex === best.zIndex && layer.id.localeCompare(best.id) < 0)))
-    ) {
-      best = layer;
+    if (!layer.enabled) continue;
+    if (layer.mediaType === 'audio') {
+      if (layer.visualizerConfig?.source === 'mic') continue;
+      if (!isLocalNativeAudioPath(layer.path)) continue;
+      if (
+        !bestAudio ||
+        (layer.playing && !bestAudio.playing) ||
+        (layer.playing === bestAudio.playing &&
+          (layer.zIndex > bestAudio.zIndex ||
+            (layer.zIndex === bestAudio.zIndex && layer.id.localeCompare(bestAudio.id) < 0)))
+      ) {
+        bestAudio = layer;
+      }
+    } else if (includeVideoAudio && layer.mediaType === 'video') {
+      if (layer.mute || layer.volume <= 0) continue;
+      if (!isLocalNativeVideoAudioPath(layer.path)) continue;
+      if (
+        !bestVideo ||
+        (layer.playing && !bestVideo.playing) ||
+        (layer.playing === bestVideo.playing &&
+          (layer.zIndex > bestVideo.zIndex ||
+            (layer.zIndex === bestVideo.zIndex && layer.id.localeCompare(bestVideo.id) < 0)))
+      ) {
+        bestVideo = layer;
+      }
     }
   }
-  return best;
+  if (bestAudio && bestAudio.playing) return bestAudio;
+  if (bestVideo && bestVideo.playing) return bestVideo;
+  return bestAudio ?? bestVideo;
 }
 
 function clampPct(value: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
   return Math.max(0, Math.min(100, value));
+}
+
+export function buildNativeAudioMixSignature(command: NativeAudioControlCommand): string {
+  const parts = [
+    command.playing ? 1 : 0,
+    command.loopEnabled ? 1 : 0,
+    Math.round(command.layerVolume * 10),
+    command.layerMute ? 1 : 0,
+    Math.round(command.masterVolume * 10),
+    command.masterMute ? 1 : 0,
+    command.blackout ? 1 : 0,
+  ];
+  const spd =
+    typeof command.playbackSpeed === 'number' && Number.isFinite(command.playbackSpeed)
+      ? Math.max(0.25, Math.min(4, command.playbackSpeed))
+      : 1;
+  // Preserve 7-part signature format at 1.0x speed for backward compatibility.
+  if (Math.abs(spd - 1) > 0.001) {
+    parts.push(Math.round(spd * 100));
+  }
+  return parts.join('|');
 }
 
 function buildMixPayload(
@@ -144,6 +241,10 @@ function buildMixPayload(
   const layerMute = Boolean(layer.mute || !layer.enabled);
   const masterMute = Boolean(mix.masterMute);
   const blackout = Boolean(mix.blackout);
+  const playbackSpeed =
+    typeof layer.speed === 'number' && Number.isFinite(layer.speed)
+      ? Math.max(0.25, Math.min(4, layer.speed))
+      : 1;
   const command: NativeAudioControlCommand = {
     playing: Boolean(layer.playing),
     loopEnabled: Boolean(layer.loop),
@@ -153,17 +254,14 @@ function buildMixPayload(
     masterVolume,
     masterMute,
     blackout,
+    playbackSpeed,
   };
-  const sig = [
-    command.playing ? 1 : 0,
-    command.loopEnabled ? 1 : 0,
-    Math.round(command.layerVolume * 10),
-    command.layerMute ? 1 : 0,
-    Math.round(command.masterVolume * 10),
-    command.masterMute ? 1 : 0,
-    command.blackout ? 1 : 0,
-  ].join('|');
-  return { command, sig };
+  return { command, sig: buildNativeAudioMixSignature(command) };
+}
+
+export interface PlanNativeAudioSyncOptions {
+  /** Include unmuted local MP4/MOV/M4V video layers (enabled while Screen 2 D3D11 output is open). */
+  includeVideoAudio?: boolean;
 }
 
 /**
@@ -171,16 +269,17 @@ function buildMixPayload(
  *
  * Critical invariant: `suppressedWebviewLayerId` is non-null ONLY when the native
  * backend is already confirmed open (`state.activeLayerId === target.id && state.activePath === target.path`).
- * On initial `open` or any fallback/error, `<audio>` stays unsuppressed until native open succeeds.
+ * On initial `open` or any fallback/error, `<audio>` / `<video>` stays unsuppressed until native open succeeds.
  */
 export function planNativeAudioSync(
   state: NativeAudioSyncState,
   layers: ReadonlyArray<LayerState>,
   mix: NativeAudioMixInputs,
   enabled: boolean,
-  getSeekSeq?: (layerId: string) => number
+  getSeekSeq?: (layerId: string) => number,
+  options?: PlanNativeAudioSyncOptions
 ): NativeAudioSyncPlan {
-  const target = selectNativeAudioTrack(layers, enabled);
+  const target = selectNativeAudioTrack(layers, enabled, Boolean(options?.includeVideoAudio));
   if (!target) {
     if (state.activeLayerId !== null || state.activePath !== null) {
       return {

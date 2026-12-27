@@ -66,4 +66,28 @@ describe('Native Windows Video Playback Deep Audit Regressions', () => {
     expect(tauriBridge).toContain('surfaceWidth: raw.surface_width ?? 0');
     expect(settingsDialog).toContain('Video pipeline:');
   });
+
+  it('tracks D3D11 VIDEO_SUPPORT, enables ID3D11Multithread early, skips HW polling on FFmpeg fallback, and filters MP4 video tracks for native audio', () => {
+    const modRs = read('src-tauri/src/native_engine/mod.rs');
+    const audioRs = read('src-tauri/src/native_engine/native_audio_backend.rs');
+
+    expect(d3d11Backend).toContain('pub video_support_enabled: bool');
+    expect(d3d11Backend).toContain('video_support_enabled = true;');
+    expect(d3d11Backend).toContain('ID3D11Multithread');
+    expect(d3d11Backend).toContain('SetMultithreadProtected(true)');
+    expect(d3d11Backend).toContain('pub fn should_poll_hw_mf(');
+    expect(d3d11Backend).toContain('record_empty_and_check_with_hard_cap(');
+    expect(d3d11Backend).toContain('notified_hw_fallback_keys.clear();');
+
+    expect(d3d11vaDecoder).toContain('has_read_any_sample');
+    expect(d3d11vaDecoder).toContain('HW_STUCK_HARD_TIMEOUT_MS');
+
+    expect(modRs).toContain('rs.video_support_enabled');
+    expect(modRs).toContain('eligibility_changed = guard.layer_pool.hw_mf_enabled() != hw_mf_eligible');
+
+    expect(audioRs).toContain('pub fn is_decodable_audio_track_meta(');
+    expect(audioRs).toContain('Unsupported audio codec for native playback:');
+    expect(audioRs).toContain('effective_resampled_src_rate');
+    expect(cargoToml).not.toMatch(/"Win32_Media"/);
+  });
 });

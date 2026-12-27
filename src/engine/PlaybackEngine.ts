@@ -937,7 +937,8 @@ export class PlaybackEngine {
     if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
       if (layer.mediaType === 'video' || layer.mediaType === 'audio') {
         const suppressedByNativeAudio =
-          layer.mediaType === 'audio' && layer.id === this.nativeAudioSuppressedLayerId;
+          (layer.mediaType === 'audio' || layer.mediaType === 'video') &&
+          layer.id === this.nativeAudioSuppressedLayerId;
         el.volume = suppressedByNativeAudio ? 0 : this.computeEffectiveVolume(layer);
         el.muted =
           suppressedByNativeAudio ||

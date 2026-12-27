@@ -49,6 +49,13 @@ pub fn should_notify_hw_fallback(
     hw_mf_requested && !has_frame_queue && !already_notified.contains(source_key)
 }
 
+/// Returns `true` when the render loop should poll zero-copy `d3d11va-mf` for a
+/// video layer binding. Once a binding has fallen back to FFmpeg (`hw_mf_requested
+/// == false` with an active `frame_queue`), skip HW polling to avoid mutex churn.
+pub fn should_poll_hw_mf(hw_mf_requested: bool, has_frame_queue: bool) -> bool {
+    hw_mf_requested || !has_frame_queue
+}
+
 /// Configuration for the opt-in Single-Decode Native Preview Mirror (`D3D11 -> Preview Monitor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -508,6 +515,8 @@ pub struct NativeRendererStatus {
     pub adapter_name: Option<String>,
     pub gpu_class: Option<GpuClass>,
     pub is_hardware_adapter: bool,
+    #[serde(default)]
+    pub video_support_enabled: bool,
     pub nv12_srv_supported: bool,
     pub swapchain_active: bool,
     pub output_hwnd_active: bool,
@@ -882,7 +891,8 @@ mod win_impl {
     use crate::native_engine::d3d11va_decoder::{
         mf_win::{try_activate_hw_reader_detailed, D3d11vaFrame, MfHwReader},
         D3d11vaDecoderPool, D3d11vaSurfaceFormat, HwFallbackReason, HwPtsPacer,
-        HwStuckWatchdog, HW_STUCK_MAX_ELAPSED_MS, HW_STUCK_MAX_EMPTY_POLLS,
+        HwStuckWatchdog, HW_STUCK_HARD_MIN_POLLS, HW_STUCK_HARD_TIMEOUT_MS,
+        HW_STUCK_MAX_ELAPSED_MS, HW_STUCK_MAX_EMPTY_POLLS,
     };
     #[cfg(feature = "native-directwrite")]
     use crate::native_engine::text_overlay_dwrite::{
@@ -913,8 +923,9 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-        ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11Resource,
-        ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+        ID3D11Multithread, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+        ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+        ID3D11VertexShader,
         D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
         D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA,
         D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFEREX_SRV,
@@ -1729,6 +1740,7 @@ mod win_impl {
         adapter_name: String,
         gpu_class: GpuClass,
         is_hardware: bool,
+        video_support_enabled: bool,
         nv12_srv_supported: bool,
         p010_srv_supported: bool,
         has_frame: bool,
@@ -2141,6 +2153,7 @@ mod win_impl {
             );
             let preferred_adapter = select_preferred_adapter(mode);
             let mut hw_created = false;
+            let mut video_support_enabled = false;
             if !mode.prefer_warp() {
                 let (adapter_arg, driver_type) = match preferred_adapter.as_ref() {
                     Some(adapter) => (Some(adapter), D3D_DRIVER_TYPE_UNKNOWN),
@@ -2161,7 +2174,15 @@ mod win_impl {
                 };
                 if hw_video_res.is_ok() {
                     hw_created = true;
+                    video_support_enabled = true;
                 } else {
+                    if let Err(ref e) = hw_video_res {
+                        eprintln!(
+                            "[VJexa D3D11] D3D11CreateDevice(VIDEO_SUPPORT) failed (hr=0x{:08X}): {} — retrying without HW video decode",
+                            e.code().0 as u32,
+                            e
+                        );
+                    }
                     device_opt = None;
                     context_opt = None;
                     let hw_bgra_res = unsafe {
@@ -2222,6 +2243,14 @@ mod win_impl {
 
             let device = device_opt.ok_or_else(|| "D3D11 device was None".to_string())?;
             let context = context_opt.ok_or_else(|| "D3D11 context was None".to_string())?;
+
+            // Enable D3D11 multithread protection immediately after device creation so
+            // any Media Foundation D3D11VA decode threads sharing this device are safe.
+            if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+            }
 
             let dxgi_device: IDXGIDevice = device
                 .cast()
@@ -2499,6 +2528,7 @@ mod win_impl {
                 adapter_name,
                 gpu_class,
                 is_hardware,
+                video_support_enabled,
                 nv12_srv_supported,
                 p010_srv_supported,
                 has_frame: false,
@@ -3944,11 +3974,13 @@ mod win_impl {
                 return HwPollResult::FallbackToFfmpeg;
             }
 
-            // Skip WARP software mode, HAP codec files, and paths that already fell back.
-            if !self.is_hardware || !self.nv12_srv_supported {
+            // Skip WARP software mode, devices lacking VIDEO_SUPPORT, HAP files, and failed paths.
+            if !self.is_hardware || !self.video_support_enabled || !self.nv12_srv_supported {
                 if self.hw_fallback_reason.is_none() {
                     self.hw_fallback_reason = Some(if !self.is_hardware {
                         "Software/WARP adapter active — falling back to FFmpeg".to_string()
+                    } else if !self.video_support_enabled {
+                        "GPU device was created without D3D11_CREATE_DEVICE_VIDEO_SUPPORT — falling back to FFmpeg".to_string()
                     } else {
                         "GPU adapter does not support NV12 shader resource views — falling back to FFmpeg".to_string()
                     });
@@ -4269,7 +4301,11 @@ mod win_impl {
                         if playing {
                             let started = *entry.stall_started_at.get_or_insert(now);
                             let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
-                            tripped_watchdog = entry.stuck_watchdog.record_empty_and_check(elapsed_ms);
+                            tripped_watchdog = entry.stuck_watchdog.record_empty_and_check_with_hard_cap(
+                                elapsed_ms,
+                                HW_STUCK_HARD_MIN_POLLS,
+                                HW_STUCK_HARD_TIMEOUT_MS,
+                            );
                         }
                     }
                     if tripped_watchdog {
@@ -4884,6 +4920,7 @@ mod win_impl {
                                             s.adapter_name = Some(p.adapter_name.clone());
                                             s.gpu_class = Some(p.gpu_class);
                                             s.is_hardware_adapter = p.is_hardware;
+                                            s.video_support_enabled = p.video_support_enabled;
                                             s.nv12_srv_supported = p.nv12_srv_supported;
                                             s.visualizer_shader_ready = p.visualizer_pass.is_some();
                                             s.visualizer_error = p.visualizer_init_error.clone();
@@ -5442,6 +5479,8 @@ mod win_impl {
                                     match D3d11Pipeline::new(new_mode) {
                                         Ok(mut new_p) => {
                                             compute_mode = new_mode;
+                                            notified_hw_fallback_keys.clear();
+                                            layer_clocks.clear();
                                             if let Some(h) = hwnd {
                                                 match new_p.attach_hwnd(h, prev_w, prev_h) {
                                                     Ok(()) => {
@@ -5456,6 +5495,8 @@ mod win_impl {
                                                             s.gpu_class = Some(new_p.gpu_class);
                                                             s.is_hardware_adapter =
                                                                 new_p.is_hardware;
+                                                            s.video_support_enabled =
+                                                                new_p.video_support_enabled;
                                                             s.nv12_srv_supported =
                                                                 new_p.nv12_srv_supported;
                                                             s.visualizer_shader_ready =
@@ -5489,6 +5530,8 @@ mod win_impl {
                                                             s.gpu_class = Some(new_p.gpu_class);
                                                             s.is_hardware_adapter =
                                                                 new_p.is_hardware;
+                                                            s.video_support_enabled =
+                                                                new_p.video_support_enabled;
                                                             s.nv12_srv_supported =
                                                                 new_p.nv12_srv_supported;
                                                             s.swapchain_active = false;
@@ -5520,6 +5563,8 @@ mod win_impl {
                                                 s.adapter_name = Some(new_p.adapter_name.clone());
                                                 s.gpu_class = Some(new_p.gpu_class);
                                                 s.is_hardware_adapter = new_p.is_hardware;
+                                                s.video_support_enabled =
+                                                    new_p.video_support_enabled;
                                                 s.nv12_srv_supported = new_p.nv12_srv_supported;
                                                 s.visualizer_shader_ready =
                                                     new_p.visualizer_pass.is_some();
@@ -5806,7 +5851,12 @@ mod win_impl {
                         {
                             // Bug B fix: poll d3d11va-mf BEFORE checking `binding.frame_queue`
                             // so zero-copy MF layers run without spawning duplicate FFmpeg workers.
-                            if binding.source_kind == NativeLayerSourceKind::Video {
+                            if binding.source_kind == NativeLayerSourceKind::Video
+                                && should_poll_hw_mf(
+                                    binding.hw_mf_requested,
+                                    binding.frame_queue.is_some(),
+                                )
+                            {
                                 if let Some(p) = pipeline.as_mut() {
                                     match p.poll_hw_frame_for_source(
                                         &binding.source_key,
@@ -6213,6 +6263,8 @@ mod win_impl {
                                                                         Some(new_p.gpu_class);
                                                                     s.is_hardware_adapter =
                                                                         new_p.is_hardware;
+                                                                    s.video_support_enabled =
+                                                                        new_p.video_support_enabled;
                                                                     s.nv12_srv_supported =
                                                                         new_p.nv12_srv_supported;
                                                                     s.visualizer_shader_ready =
@@ -6900,5 +6952,13 @@ mod tests {
         assert!(!should_notify_hw_fallback(true, true, "c:\\clips\\b.mp4", &notified));
         // Non-HW binding never triggers.
         assert!(!should_notify_hw_fallback(false, false, "c:\\clips\\c.mp4", &notified));
+    }
+
+    #[test]
+    fn should_poll_hw_mf_skips_active_ffmpeg_fallback_bindings() {
+        assert!(should_poll_hw_mf(true, false));
+        assert!(should_poll_hw_mf(true, true));
+        assert!(should_poll_hw_mf(false, false));
+        assert!(!should_poll_hw_mf(false, true));
     }
 }

@@ -178,6 +178,7 @@ import {
   nativeRendererSetFlash,
   nativeAudioControl,
   nativeAudioOpen,
+  nativeAudioStatus,
   nativeAudioStop,
   nativeAudioVisualizerFrame,
   nativeRendererSetOutputMapping,
@@ -229,8 +230,10 @@ import {
   type D3d11SyncCache,
 } from './lib/d3d11Sync';
 import {
+  buildNativeAudioMixSignature,
   createNativeAudioSyncState,
   planNativeAudioSync,
+  shouldSuspendMirroredVideoLayer,
   type NativeAudioSyncState,
 } from './lib/nativeAudioSync';
 import {
@@ -1613,17 +1616,34 @@ function VJexaStudio() {
     !hasVisibleCameraLayer &&
     !hasNonNativeD3d11VideoLayer(layers);
 
-  // Suspend redundant local WebView2 <video> decode only while the D3D11 mirror is actively healthy.
+  // Suspend redundant local WebView2 <video> decode only while the D3D11 mirror is actively healthy
+  // AND we will not silence an unmuted playing video whose audio is not owned by native WASAPI.
   useEffect(() => {
     if (!previewMirrorEligible || !d3d11MirrorHealthy) {
       engine.setMirroredLayerSuspend([]);
       return;
     }
+    const suppressedId = engine.getNativeAudioSuppressedLayer();
+    const mix = { masterVolume, masterMute, blackout };
     const ids = layers
-      .filter((l) => l.enabled && isNativeD3d11VideoLayer(l))
+      .filter(
+        (l) =>
+          l.enabled &&
+          isNativeD3d11VideoLayer(l) &&
+          shouldSuspendMirroredVideoLayer(l, mix, suppressedId)
+      )
       .map((l) => l.id);
     engine.setMirroredLayerSuspend(ids);
-  }, [previewMirrorEligible, d3d11MirrorHealthy, layers, engine]);
+  }, [
+    previewMirrorEligible,
+    d3d11MirrorHealthy,
+    layers,
+    masterVolume,
+    masterMute,
+    blackout,
+    nativeAudioTick,
+    engine,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1972,9 +1992,9 @@ function VJexaStudio() {
     showStatus,
   ]);
 
-  // Route local audio playback through native WASAPI/Symphonia on Windows desktop
-  // when Direct3D 11 engine is selected, preventing double audio by suppressing the
-  // WebView2 `<audio>` element ONLY while native audio is confirmed active.
+  // Route local audio playback (and unmuted local MP4/MOV/M4V video audio while Screen 2
+  // D3D11 output is open) through native WASAPI/Symphonia on Windows desktop, preventing
+  // double audio by suppressing WebView2 ONLY while native audio is confirmed active.
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const nativeEnabled = settings.outputEngine === 'd3d11';
@@ -1984,7 +2004,8 @@ function VJexaStudio() {
       layers,
       { masterVolume, masterMute, blackout },
       nativeEnabled,
-      (id) => engine.getLayerSeekSeq(id)
+      (id) => engine.getLayerSeekSeq(id),
+      { includeVideoAudio: d3d11OutputActive }
     );
 
     // Always apply anti-double-playback guard strictly according to confirmed native state.
@@ -2011,9 +2032,9 @@ function VJexaStudio() {
       if (prevLayerId) engine.setExternalVisualizerFrame(prevLayerId, null);
       void nativeAudioStop().finally(() => {
         nativeAudioBusyRef.current = false;
+        setNativeAudioTick((t) => t + 1);
         if (nativeAudioPendingRef.current) {
           nativeAudioPendingRef.current = false;
-          setNativeAudioTick((t) => t + 1);
         }
       });
       return;
@@ -2034,21 +2055,14 @@ function VJexaStudio() {
               masterVolume: open.mix.masterVolume,
               masterMute: open.mix.masterMute,
               blackout: open.mix.blackout,
+              playbackSpeed: open.mix.playbackSpeed,
             });
             syncState.activeLayerId = targetLayerId;
             syncState.activePath = targetPath;
             syncState.lastSeekSeq = layerSeekSeq;
             syncState.lastPlaying = open.mix.playing;
             syncState.lastLoop = open.mix.loopEnabled;
-            syncState.lastMixSig = [
-              open.mix.playing ? 1 : 0,
-              open.mix.loopEnabled ? 1 : 0,
-              Math.round(open.mix.layerVolume * 10),
-              open.mix.layerMute ? 1 : 0,
-              Math.round(open.mix.masterVolume * 10),
-              open.mix.masterMute ? 1 : 0,
-              open.mix.blackout ? 1 : 0,
-            ].join('|');
+            syncState.lastMixSig = buildNativeAudioMixSignature(open.mix);
             syncState.failedPathKey = null;
             engine.setNativeAudioSuppressedLayer(targetLayerId);
           } else {
@@ -2068,9 +2082,9 @@ function VJexaStudio() {
         })
         .finally(() => {
           nativeAudioBusyRef.current = false;
+          setNativeAudioTick((t) => t + 1);
           if (nativeAudioPendingRef.current) {
             nativeAudioPendingRef.current = false;
-            setNativeAudioTick((t) => t + 1);
           }
         });
       return;
@@ -2087,27 +2101,25 @@ function VJexaStudio() {
             syncState.lastSeekSeq = layerSeekSeq;
             syncState.lastPlaying = cmd.playing;
             syncState.lastLoop = cmd.loopEnabled;
-            syncState.lastMixSig = [
-              cmd.playing ? 1 : 0,
-              cmd.loopEnabled ? 1 : 0,
-              Math.round(cmd.layerVolume * 10),
-              cmd.layerMute ? 1 : 0,
-              Math.round(cmd.masterVolume * 10),
-              cmd.masterMute ? 1 : 0,
-              cmd.blackout ? 1 : 0,
-            ].join('|');
+            syncState.lastMixSig = buildNativeAudioMixSignature(cmd);
           } else {
+            const failedPath = syncState.activePath;
             syncState.activeLayerId = null;
             syncState.activePath = null;
+            syncState.failedPathKey = failedPath ? `${targetLayerId}::${failedPath}` : null;
             engine.setNativeAudioSuppressedLayer(null);
             engine.setExternalVisualizerFrame(targetLayerId, null);
+            setNativeAudioTick((t) => t + 1);
           }
         })
         .catch(() => {
+          const failedPath = syncState.activePath;
           syncState.activeLayerId = null;
           syncState.activePath = null;
+          syncState.failedPathKey = failedPath ? `${targetLayerId}::${failedPath}` : null;
           engine.setNativeAudioSuppressedLayer(null);
           engine.setExternalVisualizerFrame(targetLayerId, null);
+          setNativeAudioTick((t) => t + 1);
         })
         .finally(() => {
           nativeAudioBusyRef.current = false;
@@ -2117,7 +2129,53 @@ function VJexaStudio() {
           }
         });
     }
-  }, [layers, masterVolume, masterMute, blackout, settings.outputEngine, engine, nativeAudioTick]);
+  }, [
+    layers,
+    masterVolume,
+    masterMute,
+    blackout,
+    settings.outputEngine,
+    d3d11OutputActive,
+    engine,
+    nativeAudioTick,
+  ]);
+
+  // Monitor async native WASAPI decode errors (e.g., unsupported MP4 audio codec such as
+  // AC-3/EAC-3/Opus/WMA or video files with no audio track) so HTML5 fallback resumes quickly.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      const syncState = nativeAudioSyncRef.current;
+      const activeId = syncState.activeLayerId;
+      const activePath = syncState.activePath;
+      if (!activeId || !activePath || inFlight || nativeAudioBusyRef.current) return;
+      inFlight = true;
+      void nativeAudioStatus()
+        .then((status) => {
+          if (
+            syncState.activeLayerId !== activeId ||
+            syncState.activePath !== activePath
+          ) {
+            return;
+          }
+          if (status && (!status.available || status.lastError)) {
+            syncState.activeLayerId = null;
+            syncState.activePath = null;
+            syncState.failedPathKey = `${activeId}::${activePath}`;
+            engine.setNativeAudioSuppressedLayer(null);
+            engine.setExternalVisualizerFrame(activeId, null);
+            setNativeAudioTick((t) => t + 1);
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 250);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [engine]);
 
   // Poll compact FFT visualizer frames from native WASAPI audio while a native track is active.
   useEffect(() => {
