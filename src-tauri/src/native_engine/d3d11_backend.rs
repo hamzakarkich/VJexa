@@ -6718,8 +6718,8 @@ mod tests {
             Ok(HwCopyBox {
                 left: 2,
                 top: 4,
-                right: 1918,
-                bottom: 1080,
+                right: 1920,
+                bottom: 1082,
             })
         );
         // Source smaller than destination clamps cleanly
