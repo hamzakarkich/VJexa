@@ -307,6 +307,10 @@ export interface NativeRendererDiagnostics {
   spoutError?: string | null;
   ndiActive?: boolean;
   ndiError?: string | null;
+  hwDecodeVerified?: boolean;
+  hwActiveSources?: number;
+  hwFailedPaths?: string[];
+  hwFallbackReason?: string | null;
   lastError: string | null;
 }
 

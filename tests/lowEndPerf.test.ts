@@ -62,12 +62,12 @@ function makeFakeCanvasFactory() {
 }
 
 describe('performance mode detection & profiles', () => {
-  it('sanitizes unknown performance modes to auto', () => {
+  it('sanitizes unknown performance modes to high while preserving explicit choices', () => {
     expect(normalizePerformanceMode('low-end')).toBe('low-end');
     expect(normalizePerformanceMode('high')).toBe('high');
     expect(normalizePerformanceMode('auto')).toBe('auto');
-    expect(normalizePerformanceMode('ultra')).toBe('auto');
-    expect(normalizePerformanceMode(undefined)).toBe('auto');
+    expect(normalizePerformanceMode('ultra')).toBe('high');
+    expect(normalizePerformanceMode(undefined)).toBe('high');
   });
 
   it('auto-detects low-end hardware for weak CPU, low RAM, Intel HD/UHD, or software renderer', () => {
@@ -229,13 +229,13 @@ describe('PreScaledImageCache LRU eviction & memory budget', () => {
 });
 
 describe('outputAlwaysOnTop preference & focus-safe window rules', () => {
-  it('defaults outputAlwaysOnTop to true and performanceMode to auto', () => {
+  it('defaults outputAlwaysOnTop to true and performanceMode to high', () => {
     expect(DEFAULT_OUTPUT_SETTINGS.outputAlwaysOnTop).toBe(true);
-    expect(DEFAULT_OUTPUT_SETTINGS.performanceMode).toBe('auto');
+    expect(DEFAULT_OUTPUT_SETTINGS.performanceMode).toBe('high');
 
     const sanitizedDefault = sanitizeOutputSettings({});
     expect(sanitizedDefault.outputAlwaysOnTop).toBe(true);
-    expect(sanitizedDefault.performanceMode).toBe('auto');
+    expect(sanitizedDefault.performanceMode).toBe('high');
 
     const sanitizedCustom = sanitizeOutputSettings({
       outputAlwaysOnTop: false,

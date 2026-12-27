@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PlaybackEngine } from '../engine/PlaybackEngine';
 import type { FitMode } from '../types';
 import { createVsyncRenderScheduler } from '../lib/imageOutput';
@@ -63,6 +63,7 @@ export function SceneCanvas({
   const glCompositorRef = useRef<WebGLCompositor | null>(null);
   const glDisabledRef = useRef(false);
   const activeBackendRef = useRef<'webgl' | 'canvas2d'>('canvas2d');
+  const [visibleBackend, setVisibleBackend] = useState<'webgl' | 'canvas2d'>('canvas2d');
   const scheduleDirtyRef = useRef<() => void>(() => {});
   const mirrorHealthCbRef = useRef(onNativeMirrorHealthChange);
   mirrorHealthCbRef.current = onNativeMirrorHealthChange;
@@ -124,8 +125,7 @@ export function SceneCanvas({
         if (!ctx) return;
         if (activeBackendRef.current !== 'canvas2d') {
           activeBackendRef.current = 'canvas2d';
-          c2d.style.display = 'block';
-          if (cgl) cgl.style.display = 'none';
+          setVisibleBackend('canvas2d');
         }
         const cw = c2d.width;
         const ch = c2d.height;
@@ -216,10 +216,7 @@ export function SceneCanvas({
     const setVisibleCanvas = (backend: 'webgl' | 'canvas2d') => {
       if (activeBackendRef.current === backend) return;
       activeBackendRef.current = backend;
-      const c2d = canvas2dRef.current;
-      const cgl = canvasGlRef.current;
-      if (c2d) c2d.style.display = backend === 'canvas2d' ? 'block' : 'none';
-      if (cgl) cgl.style.display = backend === 'webgl' ? 'block' : 'none';
+      setVisibleBackend(backend);
     };
 
     const ensureWebGL = (): WebGLCompositor | null => {
@@ -344,7 +341,7 @@ export function SceneCanvas({
         height={safeH}
         aria-label="Compositor output canvas"
         className="block h-full w-full bg-black object-contain"
-        style={{ display: 'block' }}
+        style={{ display: visibleBackend === 'canvas2d' ? 'block' : 'none' }}
       />
       <canvas
         ref={canvasGlRef}
@@ -352,7 +349,7 @@ export function SceneCanvas({
         height={safeH}
         aria-label="WebGL GPU compositor output canvas"
         className="block h-full w-full bg-black object-contain"
-        style={{ display: 'none' }}
+        style={{ display: visibleBackend === 'webgl' ? 'block' : 'none' }}
       />
     </div>
   );

@@ -211,7 +211,7 @@ describe('Task C — Screen 2 eco preview throttling', () => {
       height: 1080,
       profile: highProfile,
     });
-    expect(activeEco).toEqual({ width: 960, height: 540, fpsCap: 15 });
+    expect(activeEco).toEqual({ width: 960, height: 540, fpsCap: 30 });
 
     // Default (undefined) ecoPreviewWhileOutputOpen behaves as enabled.
     const defaultEco = resolvePreviewConfig({
@@ -220,7 +220,7 @@ describe('Task C — Screen 2 eco preview throttling', () => {
       height: 2160,
       profile: highProfile,
     });
-    expect(defaultEco).toEqual({ width: 960, height: 540, fpsCap: 15 });
+    expect(defaultEco).toEqual({ width: 960, height: 540, fpsCap: 30 });
 
     // Never upscales smaller configured output resolutions.
     const small = resolvePreviewConfig({
@@ -230,7 +230,17 @@ describe('Task C — Screen 2 eco preview throttling', () => {
       height: 360,
       profile: highProfile,
     });
-    expect(small).toEqual({ width: 640, height: 360, fpsCap: 15 });
+    expect(small).toEqual({ width: 640, height: 360, fpsCap: 30 });
+
+    // Low-end/iGPU profile stays throttled to 15 fps when Screen 2 is open.
+    const lowEco = resolvePreviewConfig({
+      outputOpen: true,
+      ecoPreviewWhileOutputOpen: true,
+      width: 1920,
+      height: 1080,
+      profile: resolvePerformanceProfile('low-end'),
+    });
+    expect(lowEco).toEqual({ width: 960, height: 540, fpsCap: 15 });
   });
 
   it('restores full preview resolution and profile FPS cap when eco preview is off or output is closed', () => {

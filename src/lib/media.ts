@@ -207,7 +207,7 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   autosaveEnabled: true,
   outputEngine: 'd3d11',
   computeMode: 'auto',
-  performanceMode: 'auto',
+  performanceMode: 'high',
   outputAlwaysOnTop: true,
   ecoPreviewWhileOutputOpen: true,
   permissions: { ...DEFAULT_PERMISSIONS },
@@ -1056,7 +1056,7 @@ export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): 
     performanceMode:
       s.performanceMode === 'low-end' || s.performanceMode === 'high' || s.performanceMode === 'auto'
         ? s.performanceMode
-        : 'auto',
+        : 'high',
     outputAlwaysOnTop: typeof s.outputAlwaysOnTop === 'boolean' ? s.outputAlwaysOnTop : true,
     ecoPreviewWhileOutputOpen:
       typeof s.ecoPreviewWhileOutputOpen === 'boolean' ? s.ecoPreviewWhileOutputOpen : true,
@@ -1094,11 +1094,12 @@ export function loadLocalPreferences(): OutputSettings {
   }
 }
 
-export function saveLocalPreferences(settings: OutputSettings): void {
+export function saveLocalPreferences(settings: OutputSettings): boolean {
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify(sanitizeOutputSettings(settings)));
+    return true;
   } catch {
-    // ignore quota errors
+    return false;
   }
 }
 

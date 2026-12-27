@@ -182,7 +182,6 @@ struct RunningServer {
     clients: Arc<Mutex<Vec<ClientHandle>>>,
     client_count: Arc<AtomicUsize>,
     last_state_json: Arc<Mutex<Option<String>>>,
-    auth_limiter: Arc<Mutex<AuthRateLimiter>>,
 }
 
 pub struct RemoteServerState {
@@ -272,7 +271,7 @@ impl RemoteServerState {
         let accept_in_flight = Arc::clone(&in_flight_handshakes);
         let accept_next_id = AtomicUsize::new(1);
         let accept_state = Arc::clone(&last_state_json);
-        let accept_limiter = Arc::clone(&auth_limiter);
+        let accept_limiter = auth_limiter;
         let accept_host_ips = host_ips.clone();
         let accept_pin = pin.clone();
 
@@ -350,7 +349,6 @@ impl RemoteServerState {
             clients,
             client_count,
             last_state_json,
-            auth_limiter,
         });
         drop(guard);
         Ok(self.status())

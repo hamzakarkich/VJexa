@@ -331,6 +331,7 @@ struct ManagerInner {
     last_fit_cover: Option<bool>,
     last_output_mapping: output_mapping::OutputMappingConfig,
     last_preview_mirror: PreviewMirrorConfig,
+    last_engine_snapshot: Option<crate::playback::EngineSnapshot>,
 }
 
 /// Tauri-managed owner of the isolated native media engine state.
@@ -376,6 +377,7 @@ impl NativeEngineManager {
                 last_fit_cover: None,
                 last_output_mapping: output_mapping::OutputMappingConfig::default(),
                 last_preview_mirror: PreviewMirrorConfig::default(),
+                last_engine_snapshot: None,
             }),
         }
     }
@@ -456,6 +458,7 @@ impl NativeEngineManager {
                     worker.shutdown();
                 }
                 guard.layer_pool.shutdown_all();
+                guard.last_engine_snapshot = None;
                 if let Some(presenter) = guard.presenter.as_ref() {
                     let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
                 }
@@ -495,6 +498,7 @@ impl NativeEngineManager {
             .as_ref()
             .map(NativeD3d11Presenter::status)
             .unwrap_or_default();
+        Self::reconcile_hw_fallback_if_needed(&mut guard, &d3d11_status);
         let d3d11_active = d3d11_status.device_created && d3d11_status.swapchain_active;
         let (single_decoder_backend, single_decoder_active) = guard
             .decoder
@@ -677,7 +681,7 @@ impl NativeEngineManager {
     }
 
     pub fn native_renderer_status(&self) -> Result<NativeRendererStatus, String> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
@@ -689,6 +693,7 @@ impl NativeEngineManager {
                 ..NativeRendererStatus::default()
             }
         };
+        Self::reconcile_hw_fallback_if_needed(&mut guard, &st);
         if let Some(decoder) = guard.decoder.as_ref() {
             let ds = decoder.status();
             st.decoder_fps = ds.decoder_fps;
@@ -781,6 +786,42 @@ impl NativeEngineManager {
         }
     }
 
+    fn reconcile_hw_fallback_if_needed(guard: &mut ManagerInner, rs: &NativeRendererStatus) {
+        if rs.hw_failed_paths.is_empty() {
+            return;
+        }
+        let mut newly_failed = false;
+        for failed_path in &rs.hw_failed_paths {
+            if guard.layer_pool.mark_hw_failed(failed_path) {
+                newly_failed = true;
+            }
+        }
+        if !newly_failed || guard.config.preferred_backend != EngineBackend::NativeFfmpegD3d11 {
+            return;
+        }
+        let Some(snap) = guard.last_engine_snapshot.clone() else {
+            return;
+        };
+        let max_frames = guard.config.max_queued_frames;
+        let max_bytes = guard.config.max_queue_bytes;
+        let managed_dir = guard.app_managed_dir.clone();
+        let prefer_hw = guard.config.prefer_hw_decode;
+        let text_specs = guard.native_text_specs.clone();
+        let (bindings, _status) = guard.layer_pool.sync_snapshot_with_capabilities(
+            &snap,
+            max_frames,
+            max_bytes,
+            managed_dir.as_ref(),
+            prefer_hw,
+            rs.visualizer_shader_ready,
+            rs.text_rasterizer_ready,
+            Some(&text_specs),
+        );
+        if let Some(presenter) = guard.presenter.as_ref() {
+            let _ = presenter.send(PresenterCommand::SetLayerBindings(bindings));
+        }
+    }
+
     pub fn set_native_blackout(&self, blackout: bool) -> Result<(), String> {
         let mut guard = self
             .inner
@@ -822,6 +863,18 @@ impl NativeEngineManager {
         guard.last_fit_cover = Some(cover);
         if let Some(presenter) = guard.presenter.as_ref() {
             presenter.send(PresenterCommand::SetFitCover(cover))?;
+        }
+        Ok(())
+    }
+
+    /// Updates the live topmost Z-order flag on the native D3D11 output HWND without stealing focus.
+    pub fn set_native_always_on_top(&self, always_on_top: bool) -> Result<(), String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetAlwaysOnTop(always_on_top))?;
         }
         Ok(())
     }
@@ -1068,6 +1121,7 @@ impl NativeEngineManager {
             worker.shutdown();
         }
         guard.layer_pool.shutdown_all();
+        guard.last_engine_snapshot = None;
         guard.d3d11va_pool.release_all();
         guard.texture_pool.clear();
         guard.native_text_specs.clear();
@@ -1142,6 +1196,7 @@ impl NativeEngineManager {
             native_text_ready,
             Some(&text_specs),
         );
+        guard.last_engine_snapshot = Some(snap.clone());
         let cover = snap.fit_mode == "cover";
         let has_presenter = if let Some(presenter) = guard.presenter.as_ref() {
             if guard.last_blackout != Some(snap.blackout) {
@@ -1233,6 +1288,7 @@ impl NativeEngineManager {
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         guard.layer_pool.shutdown_all();
+        guard.last_engine_snapshot = None;
         guard.d3d11va_pool.release_all();
         if let Some(presenter) = guard.presenter.as_ref() {
             let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));

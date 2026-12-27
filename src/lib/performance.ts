@@ -38,7 +38,7 @@ export function normalizePerformanceMode(raw?: unknown): PerformanceMode {
   if (raw === 'low-end' || raw === 'high' || raw === 'auto') {
     return raw;
   }
-  return 'auto';
+  return 'high';
 }
 
 export function readBrowserHardwareHints(): HardwareHints {
@@ -171,10 +171,14 @@ export function resolvePreviewConfig(input: {
   profile: Pick<PerformanceProfile, 'previewFpsCap'>;
 }): { width: number; height: number; fpsCap: number | undefined } {
   const ecoActive = input.outputOpen && input.ecoPreviewWhileOutputOpen !== false;
+  const ecoFps =
+    typeof input.profile.previewFpsCap === 'number' && input.profile.previewFpsCap > 0
+      ? Math.min(15, input.profile.previewFpsCap)
+      : 30;
   return {
     width: Math.min(ecoActive ? 960 : 1280, input.width),
     height: Math.min(ecoActive ? 540 : 720, input.height),
-    fpsCap: ecoActive ? 15 : input.profile.previewFpsCap,
+    fpsCap: ecoActive ? ecoFps : input.profile.previewFpsCap,
   };
 }
 

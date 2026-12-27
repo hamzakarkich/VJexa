@@ -1502,6 +1502,22 @@ fn native_renderer_set_fit(
 }
 
 #[tauri::command]
+fn set_output_always_on_top(
+    app: AppHandle,
+    state: tauri::State<'_, NativeEngineManager>,
+    always_on_top: bool,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("output") {
+        win.set_always_on_top(always_on_top)
+            .map_err(|e| format!("Failed to update output topmost state: {}", e))?;
+        #[cfg(windows)]
+        apply_output_topmost_noactivate(&win, always_on_top, None);
+    }
+    state.set_native_always_on_top(always_on_top)?;
+    Ok(())
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn native_renderer_set_effects(
     state: tauri::State<'_, NativeEngineManager>,
@@ -1796,6 +1812,7 @@ pub fn run() {
             native_renderer_set_blackout,
             native_renderer_set_flash,
             native_renderer_set_fit,
+            set_output_always_on_top,
             native_renderer_set_effects,
             native_renderer_set_output_mapping,
             native_renderer_sync_clock,

@@ -886,6 +886,40 @@ pub mod mf_win {
         Ok(())
     }
 
+    /// Minimal UTF-8 safe percent-decoder for local `file:///` URIs (e.g. `%20` -> space).
+    fn percent_decode_uri_path(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let h1 = (bytes[i + 1] as char).to_digit(16);
+                let h2 = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(a), Some(b)) = (h1, h2) {
+                    out.push(((a << 4) | b) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Normalizes a local media path or `file:///` URI for `MFCreateSourceReaderFromURL`.
+    fn normalize_mf_media_path(path: &str) -> String {
+        let trimmed = path.trim();
+        let stripped_uri = if let Some(rest) = trimmed.strip_prefix("file:///") {
+            percent_decode_uri_path(rest).replace('/', "\\")
+        } else if let Some(rest) = trimmed.strip_prefix("FILE:///") {
+            percent_decode_uri_path(rest).replace('/', "\\")
+        } else {
+            trimmed.to_string()
+        };
+        crate::strip_windows_verbatim_str(&stripped_uri)
+    }
+
     /// Initializes `IMFDXGIDeviceManager` bound to `device` and opens `path` on a
     /// hardware-accelerated `IMFSourceReader` configured for zero-copy `NV12`
     /// (or `P010` when `allow_p010` is `true` and the stream is 10-bit).
@@ -894,12 +928,26 @@ pub mod mf_win {
         path: &str,
         allow_p010: bool,
     ) -> Result<MfHwReader, HwFallbackReason> {
-        let cleaned = crate::strip_windows_verbatim_str(path.trim());
+        try_activate_hw_reader_detailed(device, path, allow_p010).map_err(|(r, _)| r)
+    }
+
+    /// Same as `try_activate_hw_reader`, returning a human-readable diagnostic string
+    /// identifying the failing Media Foundation call and HRESULT for honest fallback reporting.
+    pub fn try_activate_hw_reader_detailed(
+        device: &ID3D11Device,
+        path: &str,
+        allow_p010: bool,
+    ) -> Result<MfHwReader, (HwFallbackReason, String)> {
+        let cleaned = normalize_mf_media_path(path);
         if cleaned.is_empty() {
-            return Err(HwFallbackReason::DecoderInitFailed);
+            return Err((
+                HwFallbackReason::DecoderInitFailed,
+                "Media Foundation path was empty".to_string(),
+            ));
         }
 
-        let mf_guard = MfLifetimeGuard::acquire()?;
+        let mf_guard = MfLifetimeGuard::acquire()
+            .map_err(|r| (r, "Media Foundation COM/MFStartup failed".to_string()))?;
 
         // Enable D3D11 multithread protection so MF decode threads and the D3D11 render
         // thread can share GPU surfaces without corrupting the immediate context.
@@ -913,46 +961,102 @@ pub mod mf_win {
 
         let mut reset_token = 0u32;
         let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
-        unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt) }
-            .map_err(|e| map_mf_hresult(e.code()))?;
-        let dxgi_manager = mgr_opt.ok_or(HwFallbackReason::DecoderInitFailed)?;
+        unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt) }.map_err(|e| {
+            (
+                map_mf_hresult(e.code()),
+                format!("MFCreateDXGIDeviceManager failed: {}", e),
+            )
+        })?;
+        let dxgi_manager = mgr_opt.ok_or_else(|| {
+            (
+                HwFallbackReason::DecoderInitFailed,
+                "MFCreateDXGIDeviceManager returned None".to_string(),
+            )
+        })?;
 
-        unsafe { dxgi_manager.ResetDevice(device, reset_token) }
-            .map_err(|e| map_mf_hresult(e.code()))?;
+        unsafe { dxgi_manager.ResetDevice(device, reset_token) }.map_err(|e| {
+            (
+                map_mf_hresult(e.code()),
+                format!("IMFDXGIDeviceManager::ResetDevice failed: {}", e),
+            )
+        })?;
 
         let mut attrs_opt: Option<IMFAttributes> = None;
-        unsafe { MFCreateAttributes(&mut attrs_opt, 4) }.map_err(|e| map_mf_hresult(e.code()))?;
-        let attrs = attrs_opt.ok_or(HwFallbackReason::DecoderInitFailed)?;
+        unsafe { MFCreateAttributes(&mut attrs_opt, 4) }.map_err(|e| {
+            (
+                map_mf_hresult(e.code()),
+                format!("MFCreateAttributes failed: {}", e),
+            )
+        })?;
+        let attrs = attrs_opt.ok_or_else(|| {
+            (
+                HwFallbackReason::DecoderInitFailed,
+                "MFCreateAttributes returned None".to_string(),
+            )
+        })?;
 
         unsafe {
             attrs
                 .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &dxgi_manager)
-                .map_err(|e| map_mf_hresult(e.code()))?;
+                .map_err(|e| {
+                    (
+                        map_mf_hresult(e.code()),
+                        format!("SetUnknown(D3D_MANAGER) failed: {}", e),
+                    )
+                })?;
             attrs
                 .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
-                .map_err(|e| map_mf_hresult(e.code()))?;
+                .map_err(|e| {
+                    (
+                        map_mf_hresult(e.code()),
+                        format!("SetUINT32(ENABLE_HARDWARE_TRANSFORMS) failed: {}", e),
+                    )
+                })?;
             attrs
                 .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 0)
-                .map_err(|e| map_mf_hresult(e.code()))?;
+                .map_err(|e| {
+                    (
+                        map_mf_hresult(e.code()),
+                        format!("SetUINT32(ENABLE_VIDEO_PROCESSING) failed: {}", e),
+                    )
+                })?;
         }
 
         let url = HSTRING::from(cleaned);
-        let reader = unsafe { MFCreateSourceReaderFromURL(&url, Some(&attrs)) }
-            .map_err(|e| map_mf_hresult(e.code()))?;
+        let reader = unsafe { MFCreateSourceReaderFromURL(&url, Some(&attrs)) }.map_err(|e| {
+            (
+                map_mf_hresult(e.code()),
+                format!("MFCreateSourceReaderFromURL failed: {}", e),
+            )
+        })?;
 
         let all_streams = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
         let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         unsafe {
             reader
                 .SetStreamSelection(all_streams, false)
-                .map_err(|e| map_mf_hresult(e.code()))?;
+                .map_err(|e| {
+                    (
+                        map_mf_hresult(e.code()),
+                        format!("SetStreamSelection(ALL, false) failed: {}", e),
+                    )
+                })?;
             reader
                 .SetStreamSelection(video_stream, true)
-                .map_err(|e| map_mf_hresult(e.code()))?;
+                .map_err(|e| {
+                    (
+                        map_mf_hresult(e.code()),
+                        format!("SetStreamSelection(VIDEO, true) failed: {}", e),
+                    )
+                })?;
         }
 
-        let native_type = unsafe { reader.GetNativeMediaType(video_stream, 0) }
-            .map_err(|e| map_mf_hresult(e.code()))?;
+        let native_type = unsafe { reader.GetNativeMediaType(video_stream, 0) }.map_err(|e| {
+            (
+                map_mf_hresult(e.code()),
+                format!("GetNativeMediaType failed: {}", e),
+            )
+        })?;
         let native_subtype =
             unsafe { native_type.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or(MFVideoFormat_NV12);
         let native_primaries = unsafe { native_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
@@ -980,11 +1084,13 @@ pub mod mf_win {
             if configure_output_type(&reader, video_stream, MFVideoFormat_P010).is_ok() {
                 D3d11vaSurfaceFormat::P010
             } else {
-                configure_output_type(&reader, video_stream, MFVideoFormat_NV12)?;
+                configure_output_type(&reader, video_stream, MFVideoFormat_NV12)
+                    .map_err(|r| (r, "SetCurrentMediaType(NV12) failed (P010 fallback)".to_string()))?;
                 D3d11vaSurfaceFormat::Nv12
             }
         } else {
-            configure_output_type(&reader, video_stream, MFVideoFormat_NV12)?;
+            configure_output_type(&reader, video_stream, MFVideoFormat_NV12)
+                .map_err(|r| (r, "SetCurrentMediaType(NV12) rejected by decoder".to_string()))?;
             D3d11vaSurfaceFormat::Nv12
         };
 
@@ -1021,6 +1127,13 @@ pub mod mf_win {
             if primaries.is_none() {
                 primaries = unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
             }
+        }
+
+        if width == 0 || height == 0 {
+            return Err((
+                HwFallbackReason::DecoderInitFailed,
+                "Media Foundation reported zero video dimensions".to_string(),
+            ));
         }
 
         let yuv_color_space =

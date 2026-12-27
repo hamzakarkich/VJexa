@@ -187,7 +187,9 @@ import {
   nativeSaveProjectFile,
   nativeScanMediaFolder,
   nativeSetComputeMode,
+  nativeSetExternalVideoIoConfig,
   nativeSetMediaPermissionPolicy,
+  nativeSetOutputAlwaysOnTop,
   nativeSetPreferredMediaBackend,
   nativeStopMultiLayers,
   nativeSyncMultiLayers,
@@ -398,6 +400,8 @@ function VJexaStudio() {
   const [nativeOutputActive, setNativeOutputActive] = useState(false);
   const [d3d11OutputActive, setD3d11OutputActive] = useState(false);
   const [d3d11MirrorHealthy, setD3d11MirrorHealthy] = useState(false);
+  const [d3d11HwFallbackPending, setD3d11HwFallbackPending] = useState(false);
+  const [d3d11HwRetryTick, setD3d11HwRetryTick] = useState(0);
   const [d3d11VisualizerReady, setD3d11VisualizerReady] = useState(false);
   const [d3d11TextReady, setD3d11TextReady] = useState(false);
 
@@ -452,7 +456,7 @@ function VJexaStudio() {
   const [statusMsg, setStatusMsg] = useState('Ready');
   const [pendingImports, setPendingImports] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'output' | 'shortcuts' | 'preferences' | 'engine' | 'updates'>('output');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'output' | 'shortcuts' | 'preferences' | 'engine' | 'remote' | 'updates'>('output');
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [workspaceContextMenu, setWorkspaceContextMenu] = useState<{ x: number; y: number } | null>(
@@ -528,6 +532,7 @@ function VJexaStudio() {
   const d3d11ImageFallbackRef = useRef(false);
   const settingsRef = useRef<OutputSettings>(initialSettings);
   settingsRef.current = settings;
+  const settingsModifiedByUserRef = useRef(false);
   const pendingPermissionRef = useRef<{
     kind: MediaPermissionKind;
     resolve: (allowed: boolean) => void;
@@ -539,6 +544,9 @@ function VJexaStudio() {
   const d3d11SyncCacheRef = useRef<D3d11SyncCache>(createD3d11SyncCache());
   const d3d11IpcQueueRef = useRef<D3d11IpcQueue>(new D3d11IpcQueue());
   const d3d11MultiLayerSigRef = useRef<string>('');
+  const d3d11HwFailedSigRef = useRef<string>('');
+  const d3d11HwFallbackWarnedRef = useRef<string>('');
+  const d3d11HwFallbackBaselineFramesRef = useRef<number>(0);
   const d3d11CameraWarnedRef = useRef(false);
   const d3d11SkippedBudgetRef = useRef(0);
   const exportInProgressRef = useRef(false);
@@ -708,6 +716,7 @@ function VJexaStudio() {
           ...prev,
           permissions: { ...perms, [pending.kind]: nextChoice },
         });
+        settingsModifiedByUserRef.current = true;
         settingsRef.current = nextSettings;
         setSettings(nextSettings);
         saveLocalPreferences(nextSettings);
@@ -789,6 +798,7 @@ function VJexaStudio() {
         audioInputSensitivity: normalizeAudioSensitivity(selection.sensitivity),
         askAudioDeviceOnStart: !selection.rememberChoice,
       });
+      settingsModifiedByUserRef.current = true;
       settingsRef.current = nextSettings;
       setSettings(nextSettings);
       saveLocalPreferences(nextSettings);
@@ -926,7 +936,7 @@ function VJexaStudio() {
     engine.setErrorHandler((msg) => showStatus(msg, 7000));
     engine.setOutputConfig(settings.width, settings.height, settings.fitMode);
     engine.setOutputMapping(settings.outputMapping);
-    engine.setPerformanceMode(settings.performanceMode ?? 'auto');
+    engine.setPerformanceMode(settings.performanceMode ?? 'high');
     engine.setMaxLayers(settings.maxLayers);
     engine.setFadeMs(fadeMs);
     engine.setParallel(parallel);
@@ -969,9 +979,13 @@ function VJexaStudio() {
         d3d11ImageFallbackRef.current = false;
         d3d11SyncCacheRef.current = createD3d11SyncCache();
         d3d11MultiLayerSigRef.current = '';
+        d3d11HwFailedSigRef.current = '';
+        d3d11HwFallbackWarnedRef.current = '';
+        d3d11HwFallbackBaselineFramesRef.current = 0;
         outputOpenRef.current = false;
         setNativeOutputActive(false);
         setD3d11OutputActive(false);
+        setD3d11HwFallbackPending(false);
         setD3d11VisualizerReady(false);
         setD3d11TextReady(false);
         setOutputOpen(false);
@@ -1055,6 +1069,32 @@ function VJexaStudio() {
               d3d11TextReadyRef.current = nextTextReady;
               setD3d11TextReady(nextTextReady);
             }
+            const hwFailed = rStatus?.hwFailedPaths ?? [];
+            const hwFailedSig = hwFailed.join('|');
+            if (hwFailed.length > 0 && hwFailedSig !== d3d11HwFailedSigRef.current) {
+              d3d11HwFailedSigRef.current = hwFailedSig;
+              d3d11MultiLayerSigRef.current = '';
+              d3d11SyncCacheRef.current = createD3d11SyncCache();
+              d3d11HwFallbackBaselineFramesRef.current = rStatus?.presentedFrames ?? 0;
+              setD3d11HwFallbackPending(true);
+              setD3d11HwRetryTick((n) => n + 1);
+              const reason = rStatus?.hwFallbackReason?.trim() || 'Media Foundation hardware decode unavailable';
+              if (reason !== d3d11HwFallbackWarnedRef.current) {
+                d3d11HwFallbackWarnedRef.current = reason;
+                showStatus(`Hardware decode fell back to FFmpeg (${reason})`, 5500);
+              }
+            } else if (hwFailed.length === 0 && d3d11HwFailedSigRef.current !== '') {
+              d3d11HwFailedSigRef.current = '';
+              d3d11HwFallbackWarnedRef.current = '';
+              d3d11HwFallbackBaselineFramesRef.current = 0;
+              setD3d11HwFallbackPending(false);
+            } else if (
+              hwFailed.length > 0 &&
+              (rStatus?.presentedFrames ?? 0) > d3d11HwFallbackBaselineFramesRef.current &&
+              rStatus?.lastFrameFormat
+            ) {
+              setD3d11HwFallbackPending(false);
+            }
             return;
           }
 
@@ -1071,6 +1111,9 @@ function VJexaStudio() {
             });
             d3d11SyncCacheRef.current = createD3d11SyncCache();
             d3d11MultiLayerSigRef.current = '';
+            d3d11HwFailedSigRef.current = '';
+            d3d11HwFallbackWarnedRef.current = '';
+            d3d11HwFallbackBaselineFramesRef.current = 0;
             d3d11OutputActiveRef.current = false;
             d3d11VisualizerReadyRef.current = false;
             d3d11VisualizerHadLayersRef.current = false;
@@ -1080,6 +1123,7 @@ function VJexaStudio() {
             d3d11TextSigRef.current = '';
             d3d11TextHadLayersRef.current = false;
             setD3d11OutputActive(false);
+            setD3d11HwFallbackPending(false);
             setD3d11VisualizerReady(false);
             setD3d11TextReady(false);
 
@@ -1166,6 +1210,9 @@ function VJexaStudio() {
           });
           d3d11SyncCacheRef.current = createD3d11SyncCache();
           d3d11MultiLayerSigRef.current = '';
+          d3d11HwFailedSigRef.current = '';
+          d3d11HwFallbackWarnedRef.current = '';
+          d3d11HwFallbackBaselineFramesRef.current = 0;
           d3d11OutputActiveRef.current = false;
           d3d11VisualizerReadyRef.current = false;
           d3d11VisualizerHadLayersRef.current = false;
@@ -1175,6 +1222,7 @@ function VJexaStudio() {
           d3d11TextSigRef.current = '';
           d3d11TextHadLayersRef.current = false;
           setD3d11OutputActive(false);
+          setD3d11HwFallbackPending(false);
           setD3d11VisualizerReady(false);
           setD3d11TextReady(false);
           const opened = await nativeOpenOutputWindow(
@@ -1492,6 +1540,7 @@ function VJexaStudio() {
     }
   }, [
     d3d11OutputActive,
+    d3d11HwRetryTick,
     d3d11VisualizerReady,
     d3d11TextReady,
     layers,
@@ -1520,6 +1569,7 @@ function VJexaStudio() {
   const previewMirrorEligible =
     d3d11OutputActive &&
     showInspector &&
+    !d3d11HwFallbackPending &&
     !hasVisibleCameraLayer &&
     !hasNonNativeD3d11VideoLayer(layers);
 
@@ -2109,7 +2159,10 @@ function VJexaStudio() {
       void nativeSetMediaPermissionPolicy('midi', initialPerms.midi);
 
       nativeLoadPreferences().then((rawPrefs) => {
-        if (active && rawPrefs) {
+        if (!active) return;
+        // Skip overwriting if the user already changed a setting before async disk load finished.
+        if (settingsModifiedByUserRef.current) return;
+        if (rawPrefs) {
           const prefs = sanitizeOutputSettings(rawPrefs);
           const available = monitorsRef.current;
           const resolvedMonitorId =
@@ -2120,11 +2173,12 @@ function VJexaStudio() {
             resolvedMonitorId !== prefs.selectedMonitorId
               ? { ...prefs, selectedMonitorId: resolvedMonitorId }
               : prefs;
+          settingsRef.current = finalPrefs;
           setSettings(finalPrefs);
           setFadeMs(finalPrefs.defaultTransitionMs);
           engine.setOutputConfig(finalPrefs.width, finalPrefs.height, finalPrefs.fitMode);
           engine.setOutputMapping(finalPrefs.outputMapping);
-          engine.setPerformanceMode(finalPrefs.performanceMode ?? 'auto');
+          engine.setPerformanceMode(finalPrefs.performanceMode ?? 'high');
           engine.setMaxLayers(finalPrefs.maxLayers);
           engine.setFadeMs(finalPrefs.defaultTransitionMs);
           saveLocalPreferences(finalPrefs);
@@ -2132,6 +2186,23 @@ function VJexaStudio() {
           void nativeSetMediaPermissionPolicy('camera', syncedPerms.camera);
           void nativeSetMediaPermissionPolicy('mic', syncedPerms.mic);
           void nativeSetMediaPermissionPolicy('midi', syncedPerms.midi);
+          void nativeSetComputeMode(normalizeComputeMode(finalPrefs.computeMode));
+          void nativeSetExternalVideoIoConfig({
+            spout_sender_enabled: Boolean(finalPrefs.spoutEnabled),
+            spout_sender_name: finalPrefs.spoutSenderName || 'VJexa Output',
+            ndi_sender_enabled: Boolean(finalPrefs.ndiEnabled),
+            ndi_sender_name: finalPrefs.ndiSenderName || 'VJexa Output',
+          });
+        } else {
+          // No disk prefs file yet; still push initial local/default computeMode & external I/O to Rust.
+          const current = settingsRef.current;
+          void nativeSetComputeMode(normalizeComputeMode(current.computeMode));
+          void nativeSetExternalVideoIoConfig({
+            spout_sender_enabled: Boolean(current.spoutEnabled),
+            spout_sender_name: current.spoutSenderName || 'VJexa Output',
+            ndi_sender_enabled: Boolean(current.ndiEnabled),
+            ndi_sender_name: current.ndiSenderName || 'VJexa Output',
+          });
         }
       });
 
@@ -3071,9 +3142,16 @@ function VJexaStudio() {
           setFadeMs(cmd.value);
           engine.setFadeMs(cmd.value);
           break;
-        case 'SET_FIT_MODE':
-          setSettings((prev) => ({ ...prev, fitMode: cmd.value }));
+        case 'SET_FIT_MODE': {
+          settingsModifiedByUserRef.current = true;
+          const next = sanitizeOutputSettings({ ...settingsRef.current, fitMode: cmd.value });
+          settingsRef.current = next;
+          setSettings(next);
+          engine.setOutputConfig(next.width, next.height, next.fitMode);
+          saveLocalPreferences(next);
+          void nativeSavePreferences(next);
           break;
+        }
         case 'SET_AUDIO_REACT':
           if (cmd.value) {
             void remoteStartMicRef.current();
@@ -3274,7 +3352,7 @@ function VJexaStudio() {
 
       engine.setOutputConfig(data.settings.width, data.settings.height, data.settings.fitMode);
       engine.setOutputMapping(data.settings.outputMapping);
-      engine.setPerformanceMode(data.settings.performanceMode ?? 'auto');
+      engine.setPerformanceMode(data.settings.performanceMode ?? 'high');
       engine.setMaxLayers(data.settings.maxLayers);
       engine.setFadeMs(nextFade);
       engine.setParallel(data.parallel);
@@ -3607,9 +3685,10 @@ function VJexaStudio() {
     [applyProjectData]
   );
 
-  const performOpenOutput = useCallback(async (): Promise<boolean> => {
+  const performOpenOutput = useCallback(async (overrideSettings?: OutputSettings): Promise<boolean> => {
+    const activeSettings = overrideSettings ?? settingsRef.current;
     if (isTauriRuntime()) {
-      let targetMonitorId = settings.selectedMonitorId;
+      let targetMonitorId = activeSettings.selectedMonitorId;
       let fellBackToPrimary = false;
       try {
         // Refresh display topology before opening so disconnected monitors are detected immediately
@@ -3640,19 +3719,19 @@ function VJexaStudio() {
       const nonNativeVideoVisible = hasNonNativeD3d11VideoLayer(activeLayers);
       const audioLayerVisible = hasVisibleAudioLayer(activeLayers);
       const textLayerVisible = hasVisibleTextLayer(activeLayers);
-      if (settings.outputEngine === 'd3d11' && nonNativeImageVisible) {
+      if (activeSettings.outputEngine === 'd3d11' && nonNativeImageVisible) {
         d3d11FallbackReason = 'animated or non-local image layers use WebView2 Output';
-      } else if (settings.outputEngine === 'd3d11' && nonNativeVideoVisible) {
+      } else if (activeSettings.outputEngine === 'd3d11' && nonNativeVideoVisible) {
         d3d11FallbackReason = 'non-local or URL-only video layers use WebView2 Output';
-      } else if (settings.outputEngine === 'd3d11') {
+      } else if (activeSettings.outputEngine === 'd3d11') {
         try {
           await nativeSetPreferredMediaBackend('native-ffmpeg-d3d11');
           await nativeRendererOpenOutput(
             targetMonitorId,
-            settings.width,
-            settings.height,
+            activeSettings.width,
+            activeSettings.height,
             true,
-            settings.outputAlwaysOnTop !== false
+            activeSettings.outputAlwaysOnTop !== false
           );
           // Poll briefly (up to ~1.2s) for cold GPU driver / DirectWrite initialization
           // before declaring failure and falling back to WebView2.
@@ -3682,6 +3761,9 @@ function VJexaStudio() {
           ) {
             d3d11SyncCacheRef.current = createD3d11SyncCache();
             d3d11MultiLayerSigRef.current = '';
+            d3d11HwFailedSigRef.current = '';
+            d3d11HwFallbackWarnedRef.current = '';
+            d3d11HwFallbackBaselineFramesRef.current = 0;
             d3d11IpcQueueRef.current.invalidate();
             d3d11OutputActiveRef.current = true;
             d3d11VisualizerReadyRef.current = vizReady;
@@ -3693,6 +3775,7 @@ function VJexaStudio() {
             nativeOutputActiveRef.current = true;
             outputOpenRef.current = true;
             setD3d11OutputActive(true);
+            setD3d11HwFallbackPending(false);
             setD3d11VisualizerReady(vizReady);
             setD3d11TextReady(textReady);
             setNativeOutputActive(true);
@@ -3732,19 +3815,23 @@ function VJexaStudio() {
       try {
         const opened = await nativeOpenOutputWindow(
           targetMonitorId,
-          settings.width,
-          settings.height,
+          activeSettings.width,
+          activeSettings.height,
           true,
-          settings.outputAlwaysOnTop !== false
+          activeSettings.outputAlwaysOnTop !== false
         );
         if (opened) {
           d3d11OutputActiveRef.current = false;
+          d3d11HwFailedSigRef.current = '';
+          d3d11HwFallbackWarnedRef.current = '';
+          d3d11HwFallbackBaselineFramesRef.current = 0;
           d3d11VisualizerReadyRef.current = false;
           d3d11TextReadyRef.current = false;
           d3d11TextErrorRef.current = null;
           d3d11TextSigRef.current = '';
           d3d11TextHadLayersRef.current = false;
           setD3d11OutputActive(false);
+          setD3d11HwFallbackPending(false);
           setD3d11VisualizerReady(false);
           setD3d11TextReady(false);
           nativeOutputActiveRef.current = true;
@@ -3801,7 +3888,7 @@ function VJexaStudio() {
     }, 30);
     showStatus('Fullscreen output active (press Esc to exit)', 3000);
     return true;
-  }, [settings, engine, showStatus]);
+  }, [engine, showStatus]);
 
   const performCloseOutput = useCallback(async (): Promise<boolean> => {
     let closeFailed = false;
@@ -3827,6 +3914,9 @@ function VJexaStudio() {
       } finally {
         d3d11SyncCacheRef.current = createD3d11SyncCache();
         d3d11MultiLayerSigRef.current = '';
+        d3d11HwFailedSigRef.current = '';
+        d3d11HwFallbackWarnedRef.current = '';
+        d3d11HwFallbackBaselineFramesRef.current = 0;
         d3d11OutputActiveRef.current = false;
         d3d11VisualizerReadyRef.current = false;
         d3d11VisualizerHadLayersRef.current = false;
@@ -3838,6 +3928,7 @@ function VJexaStudio() {
         d3d11ImageFallbackRef.current = false;
         nativeOutputActiveRef.current = false;
         setD3d11OutputActive(false);
+        setD3d11HwFallbackPending(false);
         setD3d11VisualizerReady(false);
         setD3d11TextReady(false);
         setNativeOutputActive(false);
@@ -3895,31 +3986,100 @@ function VJexaStudio() {
 
   const handleSaveSettings = useCallback(
     (rawNext: OutputSettings) => {
+      const prevSettings = settingsRef.current;
       const next = sanitizeOutputSettings(rawNext);
+      settingsModifiedByUserRef.current = true;
+      settingsRef.current = next;
       setSettings(next);
       setFadeMs(next.defaultTransitionMs);
       engine.setOutputConfig(next.width, next.height, next.fitMode);
       engine.setOutputMapping(next.outputMapping);
-      engine.setPerformanceMode(next.performanceMode ?? 'auto');
+      engine.setPerformanceMode(next.performanceMode ?? 'high');
       engine.setMaxLayers(next.maxLayers);
       engine.setFadeMs(next.defaultTransitionMs);
-      saveLocalPreferences(next);
-      void nativeSavePreferences(next);
+
+      const localOk = saveLocalPreferences(next);
+      let saveWarning: string | null = localOk
+        ? null
+        : 'Browser storage full — settings may not persist offline';
+
+      void nativeSavePreferences(next).then((res) => {
+        if (!res.ok) {
+          showStatus(
+            `Failed to save settings to disk: ${res.error || 'unknown error'}`,
+            5000
+          );
+        }
+      });
+
       if (isTauriRuntime()) {
         const syncedPerms = normalizePermissions(next.permissions);
         void nativeSetMediaPermissionPolicy('camera', syncedPerms.camera);
         void nativeSetMediaPermissionPolicy('mic', syncedPerms.mic);
         void nativeSetMediaPermissionPolicy('midi', syncedPerms.midi);
+
         const nextMode = normalizeComputeMode(next.computeMode);
-        if (nextMode !== normalizeComputeMode(settingsRef.current.computeMode)) {
+        if (nextMode !== normalizeComputeMode(prevSettings.computeMode)) {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
-          void nativeSetComputeMode(nextMode);
+          void nativeSetComputeMode(nextMode).then((ok) => {
+            if (!ok) {
+              showStatus(`Failed to apply decoder compute mode (${nextMode})`, 4500);
+            }
+          });
         }
-        if (next.outputEngine !== settingsRef.current.outputEngine) {
+
+        const extChanged =
+          Boolean(next.spoutEnabled) !== Boolean(prevSettings.spoutEnabled) ||
+          (next.spoutSenderName || 'VJexa Output') !== (prevSettings.spoutSenderName || 'VJexa Output') ||
+          Boolean(next.ndiEnabled) !== Boolean(prevSettings.ndiEnabled) ||
+          (next.ndiSenderName || 'VJexa Output') !== (prevSettings.ndiSenderName || 'VJexa Output');
+        if (extChanged) {
+          void nativeSetExternalVideoIoConfig({
+            spout_sender_enabled: Boolean(next.spoutEnabled),
+            spout_sender_name: next.spoutSenderName || 'VJexa Output',
+            ndi_sender_enabled: Boolean(next.ndiEnabled),
+            ndi_sender_name: next.ndiSenderName || 'VJexa Output',
+          }).then((status) => {
+            if (!status) {
+              showStatus('Failed to update External Video I/O settings', 4500);
+            } else if (next.spoutEnabled && status.spout_error) {
+              showStatus(`Spout warning: ${status.spout_error}`, 5000);
+            } else if (next.ndiEnabled && status.ndi_error) {
+              showStatus(`NDI warning: ${status.ndi_error}`, 5000);
+            }
+          });
+        }
+
+        const engineChanged = next.outputEngine !== prevSettings.outputEngine;
+        const monitorChanged = next.selectedMonitorId !== prevSettings.selectedMonitorId;
+        const sizeChanged =
+          next.width !== prevSettings.width || next.height !== prevSettings.height;
+        const topmostChanged =
+          (next.outputAlwaysOnTop !== false) !== (prevSettings.outputAlwaysOnTop !== false);
+        if (engineChanged) {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
+        }
+        if (outputOpenRef.current) {
+          if (engineChanged) {
+            void (async () => {
+              await performCloseOutput();
+              await performOpenOutput(next);
+            })();
+          } else if (monitorChanged || sizeChanged) {
+            void performOpenOutput(next);
+          } else if (topmostChanged) {
+            void nativeSetOutputAlwaysOnTop(next.outputAlwaysOnTop !== false).then((res) => {
+              if (!res.ok) {
+                showStatus(
+                  `Failed to update Always on Top: ${res.error || 'unknown error'}`,
+                  4500
+                );
+              }
+            });
+          }
         }
       }
-      const prevSettings = settingsRef.current;
+
       const nextPerms = normalizePermissions(next.permissions);
       if (nextPerms.midi === 'deny' && midiConnected) {
         midiRef.current.disconnect();
@@ -3953,9 +4113,17 @@ function VJexaStudio() {
             });
         }
       }
-      showStatus('Settings saved', 2500);
+      showStatus(saveWarning ?? 'Settings saved', saveWarning ? 4500 : 2500);
     },
-    [audioReactOn, engine, midiConnected, openAudioInputPrompt, showStatus]
+    [
+      audioReactOn,
+      engine,
+      midiConnected,
+      openAudioInputPrompt,
+      performCloseOutput,
+      performOpenOutput,
+      showStatus,
+    ]
   );
 
   const handleSaveShortcuts = useCallback((next: Record<ShortcutActionName, string>) => {
@@ -3966,7 +4134,9 @@ function VJexaStudio() {
   const cycleGridSize = useCallback(() => {
     const order: GridSize[] = ['compact', 'normal', 'large'];
     const nextSize = order[(order.indexOf(settings.gridSize) + 1) % order.length];
+    settingsModifiedByUserRef.current = true;
     const next = { ...settings, gridSize: nextSize };
+    settingsRef.current = next;
     setSettings(next);
     saveLocalPreferences(next);
     void nativeSavePreferences(next);
@@ -5414,7 +5584,7 @@ function VJexaStudio() {
                 nativeMirrorActive={previewMirrorEligible}
                 nativeMirrorMaxWidth={perfProfile.tier === 'low-end' ? 640 : 960}
                 nativeMirrorMaxHeight={perfProfile.tier === 'low-end' ? 360 : 540}
-                nativeMirrorFpsCap={perfProfile.tier === 'low-end' ? 15 : 24}
+                nativeMirrorFpsCap={perfProfile.tier === 'low-end' ? 15 : 30}
                 onNativeMirrorHealthChange={setD3d11MirrorHealthy}
                 className="h-full w-full"
               />
@@ -5515,10 +5685,15 @@ function VJexaStudio() {
               aria-label="Target output monitor"
               value={settings.selectedMonitorId}
               onChange={(e) => {
-                const next = { ...settings, selectedMonitorId: e.target.value };
+                settingsModifiedByUserRef.current = true;
+                const next = { ...settingsRef.current, selectedMonitorId: e.target.value };
+                settingsRef.current = next;
                 setSettings(next);
                 saveLocalPreferences(next);
                 void nativeSavePreferences(next);
+                if (outputOpenRef.current) {
+                  void performOpenOutput(next);
+                }
               }}
               className="vj-select"
             >

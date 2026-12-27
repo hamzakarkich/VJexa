@@ -2032,7 +2032,11 @@ export class PlaybackEngine {
     if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') return;
     const el = this.elements.get(layerId);
     if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
-      if (el.paused || el.ended || layer.ended) {
+      const isMirroredSuspended = this.mirroredSuspendedLayerIds.has(layerId);
+      const isStoppedOrPaused = isMirroredSuspended
+        ? !layer.playing || el.ended || layer.ended
+        : el.paused || el.ended || layer.ended;
+      if (isStoppedOrPaused) {
         if (el.ended || layer.ended) {
           const restartSec =
             typeof layer.inPointSec === 'number' && layer.inPointSec > 0 ? layer.inPointSec : 0;
@@ -2052,7 +2056,9 @@ export class PlaybackEngine {
           }
           layer.playing = false;
         } else {
-          el.play?.()?.catch?.(() => {});
+          if (!isMirroredSuspended) {
+            el.play?.()?.catch?.(() => {});
+          }
           layer.playing = true;
         }
       } else {

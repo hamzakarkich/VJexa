@@ -34,17 +34,47 @@ pub fn max_decoders_for_gpu(gpu_class: GpuClass) -> usize {
     }
 }
 
+fn percent_decode_source_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Normalizes a media path into a deduplication key.
-/// Windows paths are compared case-insensitively with normalized backslashes.
+/// Windows paths are compared case-insensitively with normalized backslashes,
+/// stripped `file:///` URI schemes (percent-decoded), and stripped verbatim prefixes.
 pub fn normalize_source_key(path: &str) -> String {
     let trimmed = path.trim();
+    let without_uri = if let Some(rest) = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("FILE:///"))
+    {
+        percent_decode_source_uri(rest)
+    } else {
+        trimmed.to_string()
+    };
+    let cleaned = crate::strip_windows_verbatim_str(&without_uri);
     #[cfg(windows)]
     {
-        return trimmed.replace('/', "\\").to_ascii_lowercase();
+        return cleaned.replace('/', "\\").to_ascii_lowercase();
     }
     #[cfg(not(windows))]
     {
-        trimmed.to_string()
+        cleaned
     }
 }
 

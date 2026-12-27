@@ -24,6 +24,8 @@ function formatHostKindLabel(kind: LanHostKind): string {
 export function MobileRemoteTab() {
   const isTauri = isTauriRuntime();
   const [port, setPort] = useState(REMOTE_DEFAULT_PORT);
+  const [portInput, setPortInput] = useState(String(REMOTE_DEFAULT_PORT));
+  const [localError, setLocalError] = useState<string | null>(null);
   const [status, setStatus] = useState<RemoteServerStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [selectedIp, setSelectedIp] = useState<string | null>(null);
@@ -71,20 +73,38 @@ export function MobileRemoteTab() {
   }, [activeWsUrl, status?.running]);
 
   const handleStart = async () => {
+    setLocalError(null);
+    const parsed = Number(portInput.trim());
+    if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+      setLocalError('Enter a valid TCP port between 1024 and 65535.');
+      return;
+    }
+    setPort(parsed);
     setBusy(true);
     try {
-      const next = await nativeStartRemoteServer(port);
-      if (next) setStatus(next);
+      const next = await nativeStartRemoteServer(parsed);
+      if (next) {
+        setStatus(next);
+        if (next.error) setLocalError(next.error);
+      } else {
+        setLocalError('Could not reach the desktop remote server service.');
+      }
     } finally {
       setBusy(false);
     }
   };
 
   const handleStop = async () => {
+    setLocalError(null);
     setBusy(true);
     try {
       const next = await nativeStopRemoteServer();
-      if (next) setStatus(next);
+      if (next) {
+        setStatus(next);
+        if (next.error) setLocalError(next.error);
+      } else {
+        setLocalError('Could not stop the remote server (desktop IPC unavailable).');
+      }
     } finally {
       setBusy(false);
     }
@@ -92,12 +112,16 @@ export function MobileRemoteTab() {
 
   const handleRestart = async () => {
     if (!status?.running) return;
+    setLocalError(null);
     setBusy(true);
     try {
       const next = await nativeStartRemoteServer(status.port);
       if (next) {
         setStatus(next);
         setSelectedIp(next.primaryIp ?? next.hostIps[0] ?? null);
+        if (next.error) setLocalError(next.error);
+      } else {
+        setLocalError('Could not restart the remote server.');
       }
     } finally {
       setBusy(false);
@@ -156,8 +180,22 @@ export function MobileRemoteTab() {
                 min={1024}
                 max={65535}
                 disabled={status?.running || busy}
-                value={status?.running ? status.port : port}
-                onChange={(e) => setPort(Number(e.target.value) || REMOTE_DEFAULT_PORT)}
+                value={status?.running ? String(status.port) : portInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setPortInput(raw);
+                  const n = Number(raw);
+                  if (Number.isInteger(n) && n >= 1024 && n <= 65535) {
+                    setPort(n);
+                  }
+                  if (localError) setLocalError(null);
+                }}
+                onBlur={() => {
+                  const n = Number(portInput.trim());
+                  if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+                    setPortInput(String(port));
+                  }
+                }}
                 className="vj-input h-8 w-24 font-mono text-[12px]"
               />
             </label>
@@ -209,9 +247,9 @@ export function MobileRemoteTab() {
           </div>
         )}
 
-        {status?.error && (
-          <div className="rounded-md border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
-            {status.error}
+        {(localError || status?.error) && (
+          <div role="alert" className="rounded-md border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
+            {localError || status?.error}
           </div>
         )}
       </div>

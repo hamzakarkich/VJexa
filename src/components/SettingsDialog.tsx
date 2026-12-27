@@ -18,6 +18,7 @@ import {
 import type {
   AvailableUpdateInfo,
   CompositorBackend,
+  ComputeMode,
   EngineCapabilities,
   EngineMetrics,
   FfmpegInstallProgress,
@@ -52,7 +53,6 @@ import {
   nativeGetExternalVideoIoStatus,
   nativeGetRendererStatus,
   nativeInstallFfmpegRuntime,
-  nativeSetExternalVideoIoConfig,
   subscribeFfmpegInstallProgress,
   type ExternalVideoIoStatusPayload,
 } from '../lib/tauriBridge';
@@ -124,11 +124,30 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [draftSettings, setDraftSettings] = useState<OutputSettings>({ ...settings });
+  const [widthInput, setWidthInput] = useState(String(settings.width));
+  const [heightInput, setHeightInput] = useState(String(settings.height));
+  const draftDirtyRef = useRef(false);
   const [draftShortcuts, setDraftShortcuts] = useState<Record<ShortcutActionName, string>>({
     ...shortcuts,
   });
   const [recording, setRecording] = useState<ShortcutActionName | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const updateDraft = useCallback(
+    (updater: (prev: OutputSettings) => OutputSettings) => {
+      draftDirtyRef.current = true;
+      setDraftSettings(updater);
+    },
+    []
+  );
+
+  // Sync incoming saved settings if async disk preferences finish loading before the user edits.
+  useEffect(() => {
+    if (draftDirtyRef.current) return;
+    setDraftSettings({ ...settings });
+    setWidthInput(String(settings.width));
+    setHeightInput(String(settings.height));
+  }, [settings]);
   const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
   const [refreshingCaps, setRefreshingCaps] = useState(false);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
@@ -332,19 +351,13 @@ export function SettingsDialog({
       setError(conflict);
       return;
     }
-    const safeW = Number.isFinite(draftSettings.width) ? draftSettings.width : 1920;
-    const safeH = Number.isFinite(draftSettings.height) ? draftSettings.height : 1080;
+    const parsedW = Number(widthInput.trim());
+    const parsedH = Number(heightInput.trim());
+    const safeW = Number.isFinite(parsedW) && parsedW > 0 ? parsedW : draftSettings.width || 1920;
+    const safeH = Number.isFinite(parsedH) && parsedH > 0 ? parsedH : draftSettings.height || 1080;
     const width = Math.max(320, Math.min(7680, Math.round(safeW)));
     const height = Math.max(180, Math.min(4320, Math.round(safeH)));
     stopMicTest();
-    if (isTauri) {
-      void nativeSetExternalVideoIoConfig({
-        spout_sender_enabled: Boolean(draftSettings.spoutEnabled),
-        spout_sender_name: draftSettings.spoutSenderName ?? 'VJexa Output',
-        ndi_sender_enabled: Boolean(draftSettings.ndiEnabled),
-        ndi_sender_name: draftSettings.ndiSenderName ?? 'VJexa Output',
-      });
-    }
     onSaveSettings({ ...draftSettings, width, height });
     onSaveShortcuts(draftShortcuts);
     onClose();
@@ -448,13 +461,15 @@ export function SettingsDialog({
                   <button
                     key={preset.label}
                     type="button"
-                    onClick={() =>
-                      setDraftSettings((s) => ({
+                    onClick={() => {
+                      updateDraft((s) => ({
                         ...s,
                         width: preset.width,
                         height: preset.height,
-                      }))
-                    }
+                      }));
+                      setWidthInput(String(preset.width));
+                      setHeightInput(String(preset.height));
+                    }}
                     className={`flex h-9 items-center rounded-md border px-3 text-left text-[12px] tabular-nums transition-colors cursor-pointer ${
                       selected
                         ? 'border-vj-primary bg-vj-primary-soft font-medium text-vj-text'
@@ -478,10 +493,23 @@ export function SettingsDialog({
                 type="number"
                 min={320}
                 max={7680}
-                value={draftSettings.width}
-                onChange={(e) =>
-                  setDraftSettings((s) => ({ ...s, width: Number(e.target.value) || 1920 }))
-                }
+                value={widthInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setWidthInput(raw);
+                  const n = Number(raw);
+                  if (Number.isFinite(n) && n >= 320 && n <= 7680) {
+                    updateDraft((s) => ({ ...s, width: Math.round(n) }));
+                  }
+                }}
+                onBlur={() => {
+                  const n = Number(widthInput.trim());
+                  const clamped = Number.isFinite(n) && n > 0
+                    ? Math.max(320, Math.min(7680, Math.round(n)))
+                    : draftSettings.width;
+                  setWidthInput(String(clamped));
+                  updateDraft((s) => ({ ...s, width: clamped }));
+                }}
                 className="vj-input vj-input-lg font-mono tabular-nums"
               />
             </div>
@@ -494,10 +522,23 @@ export function SettingsDialog({
                 type="number"
                 min={180}
                 max={4320}
-                value={draftSettings.height}
-                onChange={(e) =>
-                  setDraftSettings((s) => ({ ...s, height: Number(e.target.value) || 1080 }))
-                }
+                value={heightInput}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setHeightInput(raw);
+                  const n = Number(raw);
+                  if (Number.isFinite(n) && n >= 180 && n <= 4320) {
+                    updateDraft((s) => ({ ...s, height: Math.round(n) }));
+                  }
+                }}
+                onBlur={() => {
+                  const n = Number(heightInput.trim());
+                  const clamped = Number.isFinite(n) && n > 0
+                    ? Math.max(180, Math.min(4320, Math.round(n)))
+                    : draftSettings.height;
+                  setHeightInput(String(clamped));
+                  updateDraft((s) => ({ ...s, height: clamped }));
+                }}
                 className="vj-input vj-input-lg font-mono tabular-nums"
               />
             </div>
@@ -512,7 +553,7 @@ export function SettingsDialog({
                 id="settings-fit"
                 value={draftSettings.fitMode}
                 onChange={(e) =>
-                  setDraftSettings((s) => ({
+                  updateDraft((s) => ({
                     ...s,
                     fitMode: e.target.value === 'cover' ? 'cover' : 'contain',
                   }))
@@ -532,7 +573,7 @@ export function SettingsDialog({
                 id="settings-fade"
                 value={draftSettings.defaultTransitionMs}
                 onChange={(e) =>
-                  setDraftSettings((s) => ({
+                  updateDraft((s) => ({
                     ...s,
                     defaultTransitionMs: Number(e.target.value),
                   }))
@@ -557,7 +598,7 @@ export function SettingsDialog({
               id="settings-output-engine"
               value={draftSettings.outputEngine ?? 'd3d11'}
               onChange={(e) =>
-                setDraftSettings((s) => ({
+                updateDraft((s) => ({
                   ...s,
                   outputEngine: (e.target.value === 'webview2' ? 'webview2' : 'd3d11') as OutputEngineMode,
                 }))
@@ -579,7 +620,7 @@ export function SettingsDialog({
               type="checkbox"
               checked={draftSettings.outputAlwaysOnTop !== false}
               onChange={(e) =>
-                setDraftSettings((s) => ({ ...s, outputAlwaysOnTop: e.target.checked }))
+                updateDraft((s) => ({ ...s, outputAlwaysOnTop: e.target.checked }))
               }
               className="vj-check mt-0.5 shrink-0"
             />
@@ -609,7 +650,7 @@ export function SettingsDialog({
                 externalIoStatus?.ndi_compiled && externalIoStatus?.ndi_runtime_found
               );
               const syncExternalIo = (patch: Partial<OutputSettings>) => {
-                setDraftSettings((prev) => ({ ...prev, ...patch }));
+                updateDraft((prev) => ({ ...prev, ...patch }));
               };
               return (
                 <>
@@ -807,7 +848,7 @@ export function SettingsDialog({
               max={16}
               value={draftSettings.maxLayers}
               onChange={(e) =>
-                setDraftSettings((s) => ({ ...s, maxLayers: Number(e.target.value) }))
+                updateDraft((s) => ({ ...s, maxLayers: Number(e.target.value) }))
               }
               className="vj-slider"
             />
@@ -826,7 +867,7 @@ export function SettingsDialog({
                 <button
                   key={size}
                   type="button"
-                  onClick={() => setDraftSettings((s) => ({ ...s, gridSize: size }))}
+                  onClick={() => updateDraft((s) => ({ ...s, gridSize: size }))}
                   className={`flex h-9 items-center justify-center rounded-md border text-[12px] capitalize transition-colors cursor-pointer ${
                     draftSettings.gridSize === size
                       ? 'border-vj-primary bg-vj-primary-soft font-medium text-vj-text'
@@ -853,7 +894,7 @@ export function SettingsDialog({
                 const val = e.target.value;
                 const next: PerformanceMode =
                   val === 'low-end' || val === 'high' ? val : 'auto';
-                setDraftSettings((s) => ({ ...s, performanceMode: next }));
+                updateDraft((s) => ({ ...s, performanceMode: next }));
               }}
               className="vj-select vj-select-lg"
             >
@@ -867,13 +908,32 @@ export function SettingsDialog({
             </p>
           </div>
 
+          <label className="flex items-start gap-3 rounded-lg border border-vj-border bg-vj-canvas p-3.5 transition-colors hover:border-vj-border-strong cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draftSettings.ecoPreviewWhileOutputOpen !== false}
+              onChange={(e) =>
+                updateDraft((s) => ({ ...s, ecoPreviewWhileOutputOpen: e.target.checked }))
+              }
+              className="vj-check mt-0.5 shrink-0"
+            />
+            <div>
+              <div className="text-[12px] font-medium text-vj-text">
+                Eco Preview while Output Screen 2 is open
+              </div>
+              <div className="mt-0.5 text-[11px] text-vj-text-muted">
+                Caps Screen 1 preview to 960×540 at 15 FPS while Output is live so your GPU prioritizes zero-lag Output Screen 2 playback.
+              </div>
+            </div>
+          </label>
+
           <div className="space-y-2.5">
             <label className="flex items-start gap-3 rounded-lg border border-vj-border bg-vj-canvas p-3.5 transition-colors hover:border-vj-border-strong cursor-pointer">
               <input
                 type="checkbox"
                 checked={draftSettings.confirmDeletes}
                 onChange={(e) =>
-                  setDraftSettings((s) => ({ ...s, confirmDeletes: e.target.checked }))
+                  updateDraft((s) => ({ ...s, confirmDeletes: e.target.checked }))
                 }
                 className="vj-check mt-0.5 shrink-0"
               />
@@ -892,7 +952,7 @@ export function SettingsDialog({
                 type="checkbox"
                 checked={draftSettings.autosaveEnabled}
                 onChange={(e) =>
-                  setDraftSettings((s) => ({ ...s, autosaveEnabled: e.target.checked }))
+                  updateDraft((s) => ({ ...s, autosaveEnabled: e.target.checked }))
                 }
                 className="vj-check mt-0.5 shrink-0"
               />
@@ -943,7 +1003,7 @@ export function SettingsDialog({
                   value={draftSettings.audioInputDeviceId ?? DEFAULT_AUDIO_INPUT_DEVICE_ID}
                   onChange={(e) => {
                     const nextId = e.target.value || DEFAULT_AUDIO_INPUT_DEVICE_ID;
-                    setDraftSettings((s) => ({ ...s, audioInputDeviceId: nextId }));
+                    updateDraft((s) => ({ ...s, audioInputDeviceId: nextId }));
                     if (testingMic) {
                       void startMicTest(
                         nextId,
@@ -1066,7 +1126,7 @@ export function SettingsDialog({
                   step={0.1}
                   value={normalizeAudioSensitivity(draftSettings.audioInputSensitivity)}
                   onChange={(e) =>
-                    setDraftSettings((s) => ({
+                    updateDraft((s) => ({
                       ...s,
                       audioInputSensitivity: normalizeAudioSensitivity(Number(e.target.value)),
                     }))
@@ -1080,7 +1140,7 @@ export function SettingsDialog({
                   type="checkbox"
                   checked={draftSettings.askAudioDeviceOnStart !== false}
                   onChange={(e) =>
-                    setDraftSettings((s) => ({
+                    updateDraft((s) => ({
                       ...s,
                       askAudioDeviceOnStart: e.target.checked,
                     }))
@@ -1104,7 +1164,7 @@ export function SettingsDialog({
                 <button
                   type="button"
                   onClick={() =>
-                    setDraftSettings((s) => ({ ...s, permissions: { ...DEFAULT_PERMISSIONS } }))
+                    updateDraft((s) => ({ ...s, permissions: { ...DEFAULT_PERMISSIONS } }))
                   }
                   className="vj-btn vj-btn-secondary h-7 px-2.5 text-[11px]"
                 >
@@ -1132,7 +1192,7 @@ export function SettingsDialog({
                         id={`settings-perm-${kind}`}
                         value={perms[kind]}
                         onChange={(e) =>
-                          setDraftSettings((s) => ({
+                          updateDraft((s) => ({
                             ...s,
                             permissions: {
                               ...normalizePermissions(s.permissions),
@@ -1247,6 +1307,32 @@ export function SettingsDialog({
             ))}
           </div>
 
+          <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5">
+            <label
+              htmlFor="settings-compute-mode"
+              className="mb-1.5 block text-[12px] font-medium text-vj-text-secondary"
+            >
+              Decoder &amp; GPU compute mode
+            </label>
+            <select
+              id="settings-compute-mode"
+              value={draftSettings.computeMode ?? 'auto'}
+              onChange={(e) => {
+                const v = e.target.value;
+                const next: ComputeMode = v === 'gpu' || v === 'cpu' ? v : 'auto';
+                updateDraft((s) => ({ ...s, computeMode: next }));
+              }}
+              className="vj-select vj-select-lg"
+            >
+              <option value="auto">Auto (Prefer hardware GPU, safe fallback)</option>
+              <option value="gpu">Force GPU hardware decode (D3D11VA / MF)</option>
+              <option value="cpu">Force CPU software decode (FFmpeg + WARP)</option>
+            </select>
+            <p className="mt-2 text-[11px] leading-relaxed text-vj-text-muted">
+              Controls whether the native Windows engine uses hardware D3D11VA / Media Foundation decoding or CPU software decoding. Changes apply live to active decoders when saved.
+            </p>
+          </div>
+
           {isTauri && (
             <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1257,7 +1343,9 @@ export function SettingsDialog({
                   <div className="mt-0.5 text-[11px] text-vj-text-muted">
                     {capabilities?.ffmpegAvailable && capabilities?.ffprobeAvailable
                       ? `Ready via ${formatBinarySourceLabel(capabilities.ffmpegSource)} — no PATH setup needed.`
-                      : 'Install verified static LGPL builds into VJexa app storage (no PATH changes).'}
+                      : capabilities && !capabilities.canAutoInstall
+                        ? 'Automatic download is unavailable on this platform. Install ffmpeg and ffprobe using your OS package manager.'
+                        : 'Install verified static LGPL builds into VJexa app storage (no PATH changes).'}
                   </div>
                 </div>
                 {capabilities?.ffmpegAvailable && capabilities?.ffprobeAvailable ? (
@@ -1280,7 +1368,7 @@ export function SettingsDialog({
                     ) : (
                       <>
                         <Download className="h-3.5 w-3.5" />
-                        Install FFmpeg
+                        {ffmpegError ? 'Retry Install' : 'Install FFmpeg'}
                       </>
                     )}
                   </button>
@@ -1387,7 +1475,20 @@ export function SettingsDialog({
                     {capabilities.nativeRenderer.droppedLateFrames}
                   </span>
                 </div>
+                <div>
+                  HW decode:{' '}
+                  <span className="text-vj-text">
+                    {capabilities.nativeRenderer.hwDecodeVerified
+                      ? `Verified (${capabilities.nativeRenderer.hwActiveSources ?? 0} active)`
+                      : 'Not verified / FFmpeg'}
+                  </span>
+                </div>
               </div>
+              {capabilities.nativeRenderer.hwFallbackReason && (
+                <div className="mt-2 text-[11px] text-vj-secondary-text">
+                  HW fallback: {capabilities.nativeRenderer.hwFallbackReason}
+                </div>
+              )}
               {capabilities.nativeRenderer.lastError && (
                 <div className="mt-2 text-[11px] text-vj-danger-text">
                   Last error: {capabilities.nativeRenderer.lastError}

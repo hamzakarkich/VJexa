@@ -1,0 +1,272 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it, vi, afterEach } from 'vitest';
+import {
+  DEFAULT_OUTPUT_SETTINGS,
+  computeModePreferHw,
+  normalizeComputeMode,
+  sanitizeOutputSettings,
+  saveLocalPreferences,
+} from '../src/lib/media';
+import { resolvePreviewConfig } from '../src/lib/performance';
+import { nativeSavePreferences, nativeSetOutputAlwaysOnTop } from '../src/lib/tauriBridge';
+import type { OutputSettings } from '../src/types';
+
+function readProjectFile(relPath: string): string {
+  return readFileSync(resolve(process.cwd(), relPath), 'utf8');
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  delete (globalThis as { window?: unknown }).window;
+});
+
+describe('Settings sanitization & persistence', () => {
+  it('round-trips every OutputSettings field without dropping or resetting values', () => {
+    const custom: OutputSettings = {
+      width: 3840,
+      height: 2160,
+      fitMode: 'cover',
+      defaultTransitionMs: 2000,
+      selectedMonitorId: 'monitor-2',
+      maxLayers: 12,
+      confirmDeletes: false,
+      gridSize: 'large',
+      autosaveEnabled: false,
+      outputEngine: 'webview2',
+      computeMode: 'cpu',
+      performanceMode: 'low-end',
+      outputAlwaysOnTop: false,
+      ecoPreviewWhileOutputOpen: false,
+      permissions: { mic: 'allow', camera: 'deny', midi: 'allow' },
+      audioInputDeviceId: 'mic-usb-01',
+      audioInputSensitivity: 2.35,
+      askAudioDeviceOnStart: false,
+      outputMapping: {
+        ...DEFAULT_OUTPUT_SETTINGS.outputMapping,
+        enabled: true,
+        testPattern: true,
+        softEdgeLeft: 0.15,
+        softEdgeGamma: 2.2,
+      },
+      spoutEnabled: true,
+      spoutSenderName: 'Stage Left Out',
+      ndiEnabled: true,
+      ndiSenderName: 'Main LED NDI',
+    };
+
+    const sanitized = sanitizeOutputSettings(custom);
+    expect(sanitized).toEqual(custom);
+  });
+
+  it('clamps invalid values safely without throwing', () => {
+    const sanitized = sanitizeOutputSettings({
+      width: 10,
+      height: 99999,
+      defaultTransitionMs: -500,
+      maxLayers: 99,
+      audioInputSensitivity: 50,
+      computeMode: 'invalid' as OutputSettings['computeMode'],
+      performanceMode: 'turbo' as OutputSettings['performanceMode'],
+      spoutSenderName: '   ',
+      ndiSenderName: 'x'.repeat(120),
+    });
+
+    expect(sanitized.width).toBe(320);
+    expect(sanitized.height).toBe(4320);
+    expect(sanitized.defaultTransitionMs).toBe(0);
+    expect(sanitized.maxLayers).toBe(16);
+    expect(sanitized.audioInputSensitivity).toBe(3.0);
+    expect(sanitized.computeMode).toBe('auto');
+    expect(sanitized.performanceMode).toBe('high');
+    expect(sanitized.spoutSenderName).toBe('VJexa Output');
+    expect(sanitized.ndiSenderName.length).toBe(64);
+  });
+
+  it('saveLocalPreferences returns true on success and false when storage throws', () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+      clear: () => storage.clear(),
+    });
+
+    expect(saveLocalPreferences(DEFAULT_OUTPUT_SETTINGS)).toBe(true);
+    expect(storage.size).toBe(1);
+
+    vi.stubGlobal('localStorage', {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: () => {},
+      clear: () => {},
+    });
+
+    expect(saveLocalPreferences(DEFAULT_OUTPUT_SETTINGS)).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it('nativeSavePreferences and nativeSetOutputAlwaysOnTop propagate IPC failures honestly', async () => {
+    const invoke = vi.fn().mockRejectedValue(new Error('disk read-only'));
+    (globalThis as { window?: unknown }).window = {
+      __TAURI_INTERNALS__: { invoke },
+    };
+
+    const saveRes = await nativeSavePreferences(DEFAULT_OUTPUT_SETTINGS);
+    expect(saveRes.ok).toBe(false);
+    expect(saveRes.error).toContain('disk read-only');
+
+    const topRes = await nativeSetOutputAlwaysOnTop(false);
+    expect(topRes.ok).toBe(false);
+    expect(topRes.error).toContain('disk read-only');
+
+    invoke.mockResolvedValue(undefined);
+    expect(await nativeSavePreferences(DEFAULT_OUTPUT_SETTINGS)).toEqual({ ok: true });
+    expect(await nativeSetOutputAlwaysOnTop(true)).toEqual({ ok: true });
+    expect(invoke).toHaveBeenCalledWith('set_output_always_on_top', { alwaysOnTop: true });
+  });
+
+  it('nativeSavePreferences and nativeSetOutputAlwaysOnTop succeed cleanly outside Tauri', async () => {
+    expect(await nativeSavePreferences(DEFAULT_OUTPUT_SETTINGS)).toEqual({ ok: true });
+    expect(await nativeSetOutputAlwaysOnTop(false)).toEqual({ ok: true });
+  });
+});
+
+describe('Settings runtime mapping', () => {
+  it('computeModePreferHw and normalizeComputeMode map auto/gpu/cpu accurately', () => {
+    expect(normalizeComputeMode('auto')).toBe('auto');
+    expect(normalizeComputeMode('gpu')).toBe('gpu');
+    expect(normalizeComputeMode('cpu')).toBe('cpu');
+    expect(normalizeComputeMode(undefined)).toBe('auto');
+    expect(computeModePreferHw('auto')).toBe(true);
+    expect(computeModePreferHw('gpu')).toBe(true);
+    expect(computeModePreferHw('cpu')).toBe(false);
+  });
+
+  it('resolvePreviewConfig honors ecoPreviewWhileOutputOpen live', () => {
+    const ecoOn = resolvePreviewConfig({
+      outputOpen: true,
+      ecoPreviewWhileOutputOpen: true,
+      width: 1920,
+      height: 1080,
+      profile: { previewFpsCap: undefined },
+    });
+    expect(ecoOn).toEqual({ width: 960, height: 540, fpsCap: 30 });
+
+    const ecoLow = resolvePreviewConfig({
+      outputOpen: true,
+      ecoPreviewWhileOutputOpen: true,
+      width: 1920,
+      height: 1080,
+      profile: { previewFpsCap: 15 },
+    });
+    expect(ecoLow).toEqual({ width: 960, height: 540, fpsCap: 15 });
+
+    const ecoOff = resolvePreviewConfig({
+      outputOpen: true,
+      ecoPreviewWhileOutputOpen: false,
+      width: 1920,
+      height: 1080,
+      profile: { previewFpsCap: undefined },
+    });
+    expect(ecoOff).toEqual({ width: 1280, height: 720, fpsCap: undefined });
+  });
+});
+
+describe('Settings wiring invariants (React & Rust)', () => {
+  it('guards startup disk preference load against overwriting user edits and syncs compute/external IO to Rust', () => {
+    const app = readProjectFile('src/App.tsx');
+    expect(app).toContain('settingsModifiedByUserRef');
+    expect(app).toContain('if (settingsModifiedByUserRef.current) return;');
+    expect(app).toContain('nativeSetComputeMode(normalizeComputeMode(finalPrefs.computeMode))');
+    expect(app).toContain('nativeSetExternalVideoIoConfig({');
+    expect(app).toContain(
+      "useState<'output' | 'shortcuts' | 'preferences' | 'engine' | 'remote' | 'updates'>"
+    );
+  });
+
+  it('applies outputEngine, selectedMonitorId, outputAlwaysOnTop, and remote SET_FIT_MODE live', () => {
+    const app = readProjectFile('src/App.tsx');
+    expect(app).toContain('const performOpenOutput = useCallback(async (overrideSettings?: OutputSettings)');
+    expect(app).toContain('nativeSetOutputAlwaysOnTop(next.outputAlwaysOnTop !== false)');
+    expect(app).toContain('if (engineChanged)');
+    expect(app).toContain('else if (monitorChanged)');
+    expect(app).toContain("case 'SET_FIT_MODE':");
+    expect(app).toContain('engine.setOutputConfig(next.width, next.height, next.fitMode);');
+  });
+
+  it('SettingsDialog tracks dirty edits through updateDraft and exposes ecoPreview & computeMode controls', () => {
+    const dialog = readProjectFile('src/components/SettingsDialog.tsx');
+    const directSetCalls = dialog.match(/\bsetDraftSettings\(/g) ?? [];
+    // Only updateDraft helper and incoming-prop sync useEffect may call setDraftSettings directly.
+    expect(directSetCalls.length).toBe(2);
+    expect(dialog).toContain('ecoPreviewWhileOutputOpen !== false');
+    expect(dialog).toContain('draftSettings.computeMode');
+  });
+
+  it('MobileRemoteTab validates TCP port range and surfaces start/stop errors', () => {
+    const tab = readProjectFile('src/components/MobileRemoteTab.tsx');
+    expect(tab).toContain('portInput');
+    expect(tab).toContain('localError');
+    expect(tab).toContain('1024');
+    expect(tab).toContain('65535');
+  });
+
+  it('Rust backend defines and registers set_output_always_on_top -> PresenterCommand::SetAlwaysOnTop', () => {
+    const libRs = readProjectFile('src-tauri/src/lib.rs');
+    const modRs = readProjectFile('src-tauri/src/native_engine/mod.rs');
+    const backendRs = readProjectFile('src-tauri/src/native_engine/d3d11_backend.rs');
+
+    expect(libRs).toContain('fn set_output_always_on_top(');
+    expect(libRs).toContain('set_output_always_on_top,');
+    expect(modRs).toContain('pub fn set_native_always_on_top(&self, always_on_top: bool)');
+    expect(modRs).toContain('PresenterCommand::SetAlwaysOnTop(always_on_top)');
+    expect(backendRs).toContain('SetAlwaysOnTop(bool),');
+    expect(backendRs).toContain('PresenterCommand::SetAlwaysOnTop(val) =>');
+  });
+
+  it('enables full native default stack in Cargo.toml and high-perf native defaults in TS', () => {
+    const cargo = readProjectFile('src-tauri/Cargo.toml');
+    expect(cargo).toContain(
+      'default = ["hap", "native-audio", "native-directwrite", "d3d11va-mf", "spout", "ndi"]'
+    );
+    expect(DEFAULT_OUTPUT_SETTINGS.outputEngine).toBe('d3d11');
+    expect(DEFAULT_OUTPUT_SETTINGS.performanceMode).toBe('high');
+    expect(DEFAULT_OUTPUT_SETTINGS.outputAlwaysOnTop).toBe(true);
+    expect(computeModePreferHw(DEFAULT_OUTPUT_SETTINGS.computeMode)).toBe(true);
+  });
+
+  it('re-syncs immediately when d3d11va-mf fails, resizes output live, and protects PreviewMirror/HLSL/URI invariants', () => {
+    const app = readProjectFile('src/App.tsx');
+    expect(app).toContain('d3d11HwRetryTick');
+    expect(app).toContain('setD3d11HwRetryTick((n) => n + 1)');
+    expect(app).toContain('else if (monitorChanged || sizeChanged)');
+    expect(app).toContain("nativeMirrorFpsCap={perfProfile.tier === 'low-end' ? 15 : 30}");
+
+    const sceneCanvas = readProjectFile('src/components/SceneCanvas.tsx');
+    expect(sceneCanvas).toContain("const [visibleBackend, setVisibleBackend] = useState<'webgl' | 'canvas2d'>('canvas2d')");
+    expect(sceneCanvas).toContain("style={{ display: visibleBackend === 'webgl' ? 'block' : 'none' }}");
+
+    const remoteOut = readProjectFile('src/components/RemoteOutputWindow.tsx');
+    expect(remoteOut).toContain("const [visibleBackend, setVisibleBackend] = useState<'webgl' | 'canvas2d'>('canvas2d')");
+
+    const backendRs = readProjectFile('src-tauri/src/native_engine/d3d11_backend.rs');
+    const rendererRs = readProjectFile('src-tauri/src/native_engine/d3d11_renderer.rs');
+    expect(rendererRs).toContain('float  screen_x : TEXCOORD1;');
+    expect(backendRs).toContain('float screen_x : TEXCOORD1');
+    expect(backendRs).toContain('self.capture_preview_mirror_if_due(&sc, preview_mirror_cfg, blackout, preview_encoder);');
+    expect(backendRs).toContain('effective_preview_fps(0, GpuClass::DedicatedNvidia), 30');
+
+    const decoderRs = readProjectFile('src-tauri/src/native_engine/d3d11va_decoder.rs');
+    const poolRs = readProjectFile('src-tauri/src/native_engine/layer_pool.rs');
+    expect(decoderRs).toContain('fn percent_decode_uri_path(');
+    expect(poolRs).toContain('fn percent_decode_source_uri(');
+    expect(poolRs).toContain('strip_windows_verbatim_str');
+  });
+});

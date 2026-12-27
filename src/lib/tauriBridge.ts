@@ -187,6 +187,10 @@ interface RawNativeRendererStatus {
   spout_error?: string | null;
   ndi_active?: boolean;
   ndi_error?: string | null;
+  hw_decode_verified?: boolean;
+  hw_active_sources?: number;
+  hw_failed_paths?: string[];
+  hw_fallback_reason?: string | null;
   last_error: string | null;
 }
 
@@ -217,6 +221,10 @@ function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDi
     spoutError: raw.spout_error ?? null,
     ndiActive: Boolean(raw.ndi_active),
     ndiError: raw.ndi_error ?? null,
+    hwDecodeVerified: Boolean(raw.hw_decode_verified),
+    hwActiveSources: raw.hw_active_sources ?? 0,
+    hwFailedPaths: Array.isArray(raw.hw_failed_paths) ? raw.hw_failed_paths : [],
+    hwFallbackReason: raw.hw_fallback_reason ?? null,
     lastError: raw.last_error ?? null,
   };
 }
@@ -484,6 +492,22 @@ export async function nativeSetComputeMode(mode: 'auto' | 'gpu' | 'cpu'): Promis
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function nativeSetOutputAlwaysOnTop(
+  alwaysOnTop: boolean
+): Promise<{ ok: boolean; error?: string }> {
+  const internals = getTauriInternals();
+  if (!internals) return { ok: true };
+  try {
+    await internals.invoke('set_output_always_on_top', { alwaysOnTop });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -954,15 +978,21 @@ export async function nativeLoadProjectFile(filePath: string): Promise<string | 
   return internals.invoke<string>('load_project_file', { filePath });
 }
 
-export async function nativeSavePreferences(settings: OutputSettings): Promise<void> {
+export async function nativeSavePreferences(
+  settings: OutputSettings
+): Promise<{ ok: boolean; error?: string }> {
   const internals = getTauriInternals();
-  if (!internals) return;
+  if (!internals) return { ok: true };
   try {
     await internals.invoke('save_preferences', {
       contents: JSON.stringify(settings, null, 2),
     });
-  } catch {
-    // ignore preference write failure
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 

@@ -101,10 +101,10 @@ pub fn compute_preview_dims(
 }
 
 /// Computes the effective preview mirror frame-rate cap based on GPU class.
-/// Dedicated GPUs cap at `30 fps` (default `24`); iGPU/WARP cap at `20 fps` (default `15`).
+/// Dedicated GPUs cap at `30 fps` (default `30`); iGPU/WARP cap at `20 fps` (default `15`).
 pub fn effective_preview_fps(requested_fps: u32, gpu_class: GpuClass) -> u32 {
     let (default_fps, hard_cap) = match gpu_class {
-        GpuClass::DedicatedNvidia | GpuClass::DedicatedAmd => (24u32, 30u32),
+        GpuClass::DedicatedNvidia | GpuClass::DedicatedAmd => (30u32, 30u32),
         GpuClass::IntegratedIntel
         | GpuClass::IntegratedAmd
         | GpuClass::Software
@@ -429,6 +429,8 @@ pub struct NativeRendererStatus {
     #[serde(default)]
     pub hw_failed_paths: Vec<String>,
     #[serde(default)]
+    pub hw_fallback_reason: Option<String>,
+    #[serde(default)]
     pub vram_used_bytes: usize,
     pub last_error: Option<String>,
 }
@@ -569,6 +571,7 @@ pub enum PresenterCommand {
     SetExternalVideoIo(crate::native_engine::video_io::ExternalVideoIoConfig),
     SetPreviewMirror(PreviewMirrorConfig),
     SetComputeMode(crate::native_engine::ComputeMode),
+    SetAlwaysOnTop(bool),
     CloseOutput,
     Shutdown,
 }
@@ -751,7 +754,7 @@ mod win_impl {
     use crate::native_engine::hap_decoder::is_hap_file_candidate;
     #[cfg(feature = "d3d11va-mf")]
     use crate::native_engine::d3d11va_decoder::{
-        mf_win::{try_activate_hw_reader, D3d11vaFrame, MfHwReader},
+        mf_win::{try_activate_hw_reader_detailed, D3d11vaFrame, MfHwReader},
         D3d11vaDecoderPool, D3d11vaSurfaceFormat, HwFallbackReason, HwPtsPacer,
     };
     #[cfg(feature = "native-directwrite")]
@@ -1489,6 +1492,8 @@ mod win_impl {
         hw_sources: HashMap<String, HwSourceEntry>,
         #[cfg(feature = "d3d11va-mf")]
         hw_failed_paths: HashSet<String>,
+        #[cfg(feature = "d3d11va-mf")]
+        hw_fallback_reason: Option<String>,
         #[cfg(feature = "d3d11va-mf")]
         hw_surface_formats: HashMap<String, D3d11vaSurfaceFormat>,
         #[cfg(feature = "d3d11va-mf")]
@@ -2241,6 +2246,8 @@ mod win_impl {
                 hw_sources: HashMap::new(),
                 #[cfg(feature = "d3d11va-mf")]
                 hw_failed_paths: HashSet::new(),
+                #[cfg(feature = "d3d11va-mf")]
+                hw_fallback_reason: None,
                 #[cfg(feature = "d3d11va-mf")]
                 hw_surface_formats: HashMap::new(),
                 #[cfg(feature = "d3d11va-mf")]
@@ -3462,6 +3469,16 @@ mod win_impl {
             Vec::new()
         }
 
+        #[cfg(feature = "d3d11va-mf")]
+        fn hw_fallback_reason_snapshot(&self) -> Option<String> {
+            self.hw_fallback_reason.clone()
+        }
+
+        #[cfg(not(feature = "d3d11va-mf"))]
+        fn hw_fallback_reason_snapshot(&self) -> Option<String> {
+            None
+        }
+
         fn clear_layer_textures(&mut self) {
             self.layer_textures.clear();
             self.layer_texture_versions.clear();
@@ -3483,6 +3500,7 @@ mod win_impl {
             self.hw_surface_formats.clear();
             // Clear transient failures so clips re-attempt d3d11va-mf after driver reset.
             self.hw_failed_paths.clear();
+            self.hw_fallback_reason = None;
             self.d3d11va_pool.record_device_lost();
         }
 
@@ -3662,24 +3680,30 @@ mod win_impl {
                 let allow_p010 =
                     self.p010_srv_supported && self.d3d11va_pool.status().budget.allow_p010;
                 // Reserve conservatively for 1080p NV12 first; re-check actual dimensions below.
-                if self
+                if let Err(reason) = self
                     .d3d11va_pool
                     .try_reserve(source_key, 1920, 1080, D3d11vaSurfaceFormat::Nv12, 4)
-                    .is_err()
                 {
+                    self.hw_fallback_reason = Some(format!(
+                        "d3d11va-mf budget reserve failed ({:?}) — falling back to FFmpeg",
+                        reason
+                    ));
                     self.hw_failed_paths.insert(path.to_string());
                     return HwPollResult::FallbackToFfmpeg;
                 }
-                match try_activate_hw_reader(&self.device, path, allow_p010) {
+                match try_activate_hw_reader_detailed(&self.device, path, allow_p010) {
                     Ok(mut reader) => {
                         let (rw, rh) = reader.dimensions();
                         let fmt = reader.format();
                         self.d3d11va_pool.release_session(source_key);
-                        if self
+                        if let Err(reason) = self
                             .d3d11va_pool
                             .try_reserve(source_key, rw.max(320), rh.max(180), fmt, 4)
-                            .is_err()
                         {
+                            self.hw_fallback_reason = Some(format!(
+                                "d3d11va-mf {}x{} reserve failed ({:?}) — falling back to FFmpeg",
+                                rw, rh, reason
+                            ));
                             self.hw_failed_paths.insert(path.to_string());
                             return HwPollResult::FallbackToFfmpeg;
                         }
@@ -3704,14 +3728,20 @@ mod win_impl {
                             },
                         );
                     }
-                    Err(HwFallbackReason::DeviceLost) => {
+                    Err((HwFallbackReason::DeviceLost, detail)) => {
+                        self.hw_fallback_reason = Some(detail.clone());
                         self.record_hw_device_lost();
-                        return HwPollResult::DeviceLost(
-                            "D3D11VA device lost during Media Foundation init".to_string(),
-                        );
+                        return HwPollResult::DeviceLost(format!(
+                            "D3D11VA device lost during Media Foundation init: {}",
+                            detail
+                        ));
                     }
-                    Err(_) => {
+                    Err((_reason, detail)) => {
                         self.d3d11va_pool.release_session(source_key);
+                        self.hw_fallback_reason = Some(format!(
+                            "d3d11va-mf init failed ({}) — falling back to FFmpeg",
+                            detail
+                        ));
                         self.hw_failed_paths.insert(path.to_string());
                         return HwPollResult::FallbackToFfmpeg;
                     }
@@ -3724,6 +3754,7 @@ mod win_impl {
             } else {
                 LoopMode::Once
             };
+            let need_initial_frame = !self.layer_textures.contains_key(source_key);
             let hw_opt: Result<Option<D3d11vaFrame>, HwFallbackReason> = {
                 let Some(entry) = self.hw_sources.get_mut(source_key) else {
                     return HwPollResult::FallbackToFfmpeg;
@@ -3740,6 +3771,9 @@ mod win_impl {
                         let _ = entry.reader.seek_100ns(target_100ns);
                         entry.reader.read_next_frame()
                     }
+                } else if !playing && need_initial_frame {
+                    // Decode frame 0 immediately so paused clips display on Output Screen 2 instead of black.
+                    entry.reader.read_next_frame()
                 } else if !playing {
                     return HwPollResult::Waiting;
                 } else if now < entry.next_frame_at {
@@ -3774,10 +3808,14 @@ mod win_impl {
                                 self.hw_surface_formats.insert(source_key.to_string(), hw.format);
                                 self.sync_vram_accounting();
                             }
-                            Err(_) => {
+                            Err(err) => {
                                 self.hw_sources.remove(source_key);
                                 self.hw_surface_formats.remove(source_key);
                                 self.d3d11va_pool.release_session(source_key);
+                                self.hw_fallback_reason = Some(format!(
+                                    "d3d11va-mf texture create failed ({}) — falling back to FFmpeg",
+                                    err
+                                ));
                                 self.hw_failed_paths.insert(path.to_string());
                                 return HwPollResult::FallbackToFfmpeg;
                             }
@@ -3786,6 +3824,22 @@ mod win_impl {
                     if let Some(ft) = self.layer_textures.get_mut(source_key) {
                         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
                         unsafe { hw.texture.GetDesc(&mut src_desc) };
+                        let expected_tex_fmt = match hw.format {
+                            D3d11vaSurfaceFormat::P010 => DXGI_FORMAT_P010,
+                            D3d11vaSurfaceFormat::Nv12 => DXGI_FORMAT_NV12,
+                            D3d11vaSurfaceFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
+                        };
+                        if src_desc.Format != expected_tex_fmt {
+                            self.hw_sources.remove(source_key);
+                            self.hw_surface_formats.remove(source_key);
+                            self.d3d11va_pool.release_session(source_key);
+                            self.hw_fallback_reason = Some(format!(
+                                "d3d11va-mf surface format mismatch (got {:?}, expected {:?}) — falling back to FFmpeg",
+                                src_desc.Format, expected_tex_fmt
+                            ));
+                            self.hw_failed_paths.insert(path.to_string());
+                            return HwPollResult::FallbackToFfmpeg;
+                        }
                         let max_subresources = src_desc
                             .ArraySize
                             .saturating_mul(src_desc.MipLevels.max(1));
@@ -3802,6 +3856,10 @@ mod win_impl {
                             self.hw_sources.remove(source_key);
                             self.hw_surface_formats.remove(source_key);
                             self.d3d11va_pool.release_session(source_key);
+                            self.hw_fallback_reason = Some(format!(
+                                "d3d11va-mf invalid copy geometry (sub={}, max={}, {}x{}) — falling back to FFmpeg",
+                                hw.subresource_index, max_subresources, copy_w, copy_h
+                            ));
                             self.hw_failed_paths.insert(path.to_string());
                             return HwPollResult::FallbackToFfmpeg;
                         }
@@ -3852,10 +3910,14 @@ mod win_impl {
                         "D3D11VA device lost while reading hardware video frame".to_string(),
                     )
                 }
-                Err(_) => {
+                Err(reason) => {
                     self.hw_sources.remove(source_key);
                     self.hw_surface_formats.remove(source_key);
                     self.d3d11va_pool.release_session(source_key);
+                    self.hw_fallback_reason = Some(format!(
+                        "d3d11va-mf read failed ({:?}) — falling back to FFmpeg",
+                        reason
+                    ));
                     self.hw_failed_paths.insert(path.to_string());
                     HwPollResult::FallbackToFfmpeg
                 }
@@ -4100,8 +4162,16 @@ mod win_impl {
                 }
             }
 
+            let has_visible_content = blackout
+                || self.has_frame
+                || !visualizers.is_empty()
+                || !text_layers.is_empty()
+                || flash_active
+                || mapping.test_pattern;
             self.sync_and_publish_external_io(&sc, external_io);
-            self.capture_preview_mirror_if_due(&sc, preview_mirror_cfg, blackout, preview_encoder);
+            if has_visible_content {
+                self.capture_preview_mirror_if_due(&sc, preview_mirror_cfg, blackout, preview_encoder);
+            }
 
             let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
             if hr.is_err() {
@@ -4197,8 +4267,18 @@ mod win_impl {
                 }
             }
 
+            let has_visible_content = blackout
+                || !visualizers.is_empty()
+                || !text_layers.is_empty()
+                || flash_active
+                || mapping.test_pattern
+                || bindings.iter().any(|b| {
+                    b.params.opacity > 0.0001 && self.layer_textures.contains_key(&b.source_key)
+                });
             self.sync_and_publish_external_io(&sc, external_io);
-            self.capture_preview_mirror_if_due(&sc, preview_mirror_cfg, blackout, preview_encoder);
+            if has_visible_content {
+                self.capture_preview_mirror_if_due(&sc, preview_mirror_cfg, blackout, preview_encoder);
+            }
 
             let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
             if hr.is_err() {
@@ -4778,6 +4858,17 @@ mod win_impl {
                             params.cover = cover;
                             dirty = true;
                         }
+                        PresenterCommand::SetAlwaysOnTop(val) => {
+                            always_on_top_state = val;
+                            lifecycle.always_on_top = val;
+                            if lifecycle.visible {
+                                if let (Some(h), Some((lx, ly, lw, lh))) =
+                                    (hwnd, lifecycle.last_rect)
+                                {
+                                    show_output_noactivate(h, lx, ly, lw, lh, val);
+                                }
+                            }
+                        }
                         PresenterCommand::SetMirror(mirror) => {
                             params.mirror_x = mirror;
                             dirty = true;
@@ -4902,6 +4993,7 @@ mod win_impl {
                                                             s.hw_active_sources = 0;
                                                             s.hw_decode_verified = false;
                                                             s.hw_failed_paths.clear();
+                                                            s.hw_fallback_reason = None;
                                                             s.vram_used_bytes = new_p.vram_used_bytes();
                                                             s.last_error = None;
                                                         }
@@ -4934,6 +5026,7 @@ mod win_impl {
                                                             s.hw_active_sources = 0;
                                                             s.hw_decode_verified = false;
                                                             s.hw_failed_paths.clear();
+                                                            s.hw_fallback_reason = None;
                                                             s.vram_used_bytes = 0;
                                                             s.presented_fps = 0.0;
                                                             s.last_error = Some(err);
@@ -4963,6 +5056,7 @@ mod win_impl {
                                                 s.hw_active_sources = 0;
                                                 s.hw_decode_verified = false;
                                                 s.hw_failed_paths.clear();
+                                                s.hw_fallback_reason = None;
                                                 s.vram_used_bytes = 0;
                                                 s.last_error = None;
                                             }
@@ -4984,6 +5078,7 @@ mod win_impl {
                                                 s.hw_active_sources = 0;
                                                 s.hw_decode_verified = false;
                                                 s.hw_failed_paths.clear();
+                                                s.hw_fallback_reason = None;
                                                 s.vram_used_bytes = 0;
                                                 s.presented_fps = 0.0;
                                                 s.last_error = Some(err);
@@ -5098,6 +5193,7 @@ mod win_impl {
                             s.hw_active_sources = 0;
                             s.hw_decode_verified = false;
                             s.hw_failed_paths.clear();
+                            s.hw_fallback_reason = None;
                             s.vram_used_bytes = 0;
                             s.presented_fps = 0.0;
                             s.last_error = None;
@@ -5248,6 +5344,7 @@ mod win_impl {
                                                 s.hw_decode_verified = true;
                                                 s.hw_active_sources = p.hw_active_sources();
                                                 s.hw_failed_paths = p.hw_failed_paths_snapshot();
+                                                s.hw_fallback_reason = p.hw_fallback_reason_snapshot();
                                                 s.vram_used_bytes = p.vram_used_bytes();
                                             }
                                             continue;
@@ -5264,6 +5361,7 @@ mod win_impl {
                                                     s.hw_decode_verified = false;
                                                 }
                                                 s.hw_failed_paths = p.hw_failed_paths_snapshot();
+                                                s.hw_fallback_reason = p.hw_fallback_reason_snapshot();
                                                 s.last_error = Some(err);
                                             }
                                         }
@@ -5275,6 +5373,7 @@ mod win_impl {
                                                     s.hw_decode_verified = false;
                                                 }
                                                 s.hw_failed_paths = p.hw_failed_paths_snapshot();
+                                                s.hw_fallback_reason = p.hw_fallback_reason_snapshot();
                                             }
                                         }
                                     }
@@ -5399,6 +5498,7 @@ mod win_impl {
                                 let vram_used = p.vram_used_bytes();
                                 let hw_active = p.hw_active_sources();
                                 let hw_failed = p.hw_failed_paths_snapshot();
+                                let hw_reason = p.hw_fallback_reason_snapshot();
                                 if let Ok(mut s) = status.lock() {
                                     s.presented_frames = s.presented_frames.saturating_add(1);
                                     s.text_rasterizer_ready = txt_ready;
@@ -5412,6 +5512,7 @@ mod win_impl {
                                         s.hw_decode_verified = false;
                                     }
                                     s.hw_failed_paths = hw_failed;
+                                    s.hw_fallback_reason = hw_reason;
                                     s.vram_used_bytes = vram_used;
                                     if let Some(fps) = updated_fps {
                                         s.presented_fps = fps;
@@ -5431,6 +5532,7 @@ mod win_impl {
                                         s.hw_active_sources = 0;
                                         s.hw_decode_verified = false;
                                         s.hw_failed_paths.clear();
+                                        s.hw_fallback_reason = None;
                                         s.vram_used_bytes = 0;
                                         s.last_error = Some(format!(
                                             "{} (recreating device, attempt {})",
@@ -5650,6 +5752,7 @@ mod win_impl {
                                             s.hw_active_sources = 0;
                                             s.hw_decode_verified = false;
                                             s.hw_failed_paths.clear();
+                                            s.hw_fallback_reason = None;
                                             s.vram_used_bytes = 0;
                                         }
                                         s.swapchain_active = false;
@@ -6148,7 +6251,7 @@ mod tests {
             compute_preview_dims(320, 180, 960, 540, GpuClass::DedicatedAmd),
             (320, 180)
         );
-        assert_eq!(effective_preview_fps(0, GpuClass::DedicatedNvidia), 24);
+        assert_eq!(effective_preview_fps(0, GpuClass::DedicatedNvidia), 30);
         assert_eq!(effective_preview_fps(60, GpuClass::DedicatedNvidia), 30);
         assert_eq!(effective_preview_fps(0, GpuClass::IntegratedIntel), 15);
         assert_eq!(effective_preview_fps(60, GpuClass::Software), 20);
