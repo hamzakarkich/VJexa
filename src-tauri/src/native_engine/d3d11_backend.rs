@@ -1201,21 +1201,28 @@ mod win_impl {
                         jpeg_buf.clear();
                         let mut enc =
                             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, 72);
-                        if enc
+                        match enc
                             .encode(&raw.rgb, raw.width, raw.height, image::ExtendedColorType::Rgb8)
-                            .is_ok()
                         {
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
-                            seq = seq.saturating_add(1);
-                            let encoded = PreviewMirrorFrame {
-                                seq,
-                                width: raw.width,
-                                height: raw.height,
-                                format: "jpeg".to_string(),
-                                data_url: format!("data:image/jpeg;base64,{}", b64),
-                            };
-                            if let Ok(mut out) = l_w.lock() {
-                                *out = Some(encoded);
+                            Ok(()) => {
+                                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
+                                seq = seq.saturating_add(1);
+                                let encoded = PreviewMirrorFrame {
+                                    seq,
+                                    width: raw.width,
+                                    height: raw.height,
+                                    format: "jpeg".to_string(),
+                                    data_url: format!("data:image/jpeg;base64,{}", b64),
+                                };
+                                if let Ok(mut out) = l_w.lock() {
+                                    *out = Some(encoded);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[vjexa-preview-encoder] JPEG encode failed ({}x{}): {}",
+                                    raw.width, raw.height, err
+                                );
                             }
                         }
                     }
@@ -1286,6 +1293,7 @@ mod win_impl {
         out_h: u32,
         next_capture_at: Instant,
         last_blackout: Option<bool>,
+        last_empty: Option<bool>,
     }
 
     impl PreviewMirrorGpuPass {
@@ -1322,6 +1330,7 @@ mod win_impl {
                 out_h: 0,
                 next_capture_at: Instant::now(),
                 last_blackout: None,
+                last_empty: None,
             })
         }
 
@@ -1338,6 +1347,7 @@ mod win_impl {
             self.out_w = 0;
             self.out_h = 0;
             self.last_blackout = None;
+            self.last_empty = None;
             self.next_capture_at = Instant::now();
         }
 
@@ -1498,8 +1508,6 @@ mod win_impl {
         hw_surface_formats: HashMap<String, D3d11vaSurfaceFormat>,
         #[cfg(feature = "d3d11va-mf")]
         hw_loop_mode: LoopMode,
-        #[cfg(feature = "d3d11va-mf")]
-        hw_speed: f64,
         frame_tex: Option<FrameTextures>,
         layer_textures: HashMap<String, FrameTextures>,
         layer_texture_versions: HashMap<String, u64>,
@@ -1523,14 +1531,22 @@ mod win_impl {
         next_frame_at: Instant,
         pending_seek_100ns: Option<i64>,
         last_seek_target_ms: Option<u64>,
+        was_playing: bool,
+        eof_reached: bool,
     }
 
     #[cfg(feature = "d3d11va-mf")]
     enum HwPollResult {
         FrameReady(PixelFormat),
         Waiting,
+        Ended,
         FallbackToFfmpeg,
         DeviceLost(String),
+    }
+
+    #[cfg(feature = "d3d11va-mf")]
+    fn normalize_hw_path_key(path: &str) -> String {
+        path.trim().replace('/', "\\").to_ascii_lowercase()
     }
 
     unsafe extern "system" fn output_wnd_proc(
@@ -2252,8 +2268,6 @@ mod win_impl {
                 hw_surface_formats: HashMap::new(),
                 #[cfg(feature = "d3d11va-mf")]
                 hw_loop_mode: LoopMode::Forward,
-                #[cfg(feature = "d3d11va-mf")]
-                hw_speed: 1.0,
                 frame_tex: None,
                 layer_textures: HashMap::new(),
                 layer_texture_versions: HashMap::new(),
@@ -2311,19 +2325,21 @@ mod win_impl {
             sc: &IDXGISwapChain1,
             cfg: &PreviewMirrorConfig,
             blackout: bool,
+            has_visible_content: bool,
+            force_capture: bool,
             encoder: &PreviewMirrorEncoder,
-        ) {
+        ) -> bool {
             if !cfg.enabled {
                 if self.preview_mirror.is_some() {
                     self.release_preview_mirror();
                 }
-                return;
+                return true;
             }
             let now = Instant::now();
             if self.preview_mirror.is_none() {
                 match PreviewMirrorGpuPass::new(&self.device) {
                     Ok(pass) => self.preview_mirror = Some(pass),
-                    Err(_) => return,
+                    Err(_) => return false,
                 }
             }
             let (out_w, out_h) =
@@ -2332,20 +2348,25 @@ mod win_impl {
             let interval = Duration::from_millis((1000 / fps.max(1)) as u64);
 
             let Some(pm) = self.preview_mirror.as_mut() else {
-                return;
+                return false;
             };
-            if now < pm.next_capture_at {
-                return;
-            }
+            let is_empty = !blackout && !has_visible_content;
             if blackout && pm.last_blackout == Some(true) {
                 pm.next_capture_at = now + interval;
-                return;
+                return true;
+            }
+            if is_empty && pm.last_empty == Some(true) {
+                pm.next_capture_at = now + interval;
+                return true;
+            }
+            if !force_capture && now < pm.next_capture_at {
+                return false;
             }
             if pm
                 .ensure_targets(&self.device, self.width, self.height, out_w, out_h)
                 .is_err()
             {
-                return;
+                return false;
             }
 
             // Step 1: non-blocking readback from the older staging slot (`DO_NOT_WAIT`).
@@ -2354,7 +2375,7 @@ mod win_impl {
             if pm.slot_pending[read_slot] {
                 if let Some(staging_tex) = pm.staging[read_slot].as_ref() {
                     let Ok(staging_res) = staging_tex.cast::<ID3D11Resource>() else {
-                        return;
+                        return false;
                     };
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     let map_res = unsafe {
@@ -2368,10 +2389,10 @@ mod win_impl {
                     };
                     if let Err(err) = map_res {
                         if err.code() == DXGI_ERROR_WAS_STILL_DRAWING {
-                            return;
+                            return false;
                         }
                         pm.slot_pending[read_slot] = false;
-                        return;
+                        return false;
                     }
                     let ow = pm.out_w as usize;
                     let oh = pm.out_h as usize;
@@ -2408,7 +2429,7 @@ mod win_impl {
 
             // Step 2: copy backbuffer -> SRV copy texture -> GPU downscale quad -> staging[write_slot].
             let Ok(back_buffer) = (unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) }) else {
-                return;
+                return false;
             };
             let (Some(src_tex), Some(src_srv), Some(rt_tex), Some(rt_rtv), Some(write_stg)) = (
                 pm.src_copy_tex.as_ref(),
@@ -2417,7 +2438,7 @@ mod win_impl {
                 pm.rt_rtv.as_ref(),
                 pm.staging[pm.write_slot].as_ref(),
             ) else {
-                return;
+                return false;
             };
             let (Ok(src_res), Ok(bb_res), Ok(rt_res), Ok(stg_res)) = (
                 src_tex.cast::<ID3D11Resource>(),
@@ -2425,7 +2446,7 @@ mod win_impl {
                 rt_tex.cast::<ID3D11Resource>(),
                 write_stg.cast::<ID3D11Resource>(),
             ) else {
-                return;
+                return false;
             };
 
             let bypass_cb = OutputMappingConstants {
@@ -2433,7 +2454,7 @@ mod win_impl {
                 ..OutputMappingConstants::default()
             };
             if write_constant_buffer(&self.context, &pm.cb_mapping, &bypass_cb).is_err() {
-                return;
+                return false;
             }
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
@@ -2472,7 +2493,9 @@ mod win_impl {
             pm.slot_pending[pm.write_slot] = true;
             pm.write_slot = read_slot;
             pm.last_blackout = Some(blackout);
+            pm.last_empty = Some(is_empty);
             pm.next_capture_at = now + interval;
+            true
         }
 
         /// Non-blocking readback flush for pending staging slots when the scene is static/paused,
@@ -3515,7 +3538,6 @@ mod win_impl {
         #[cfg(feature = "d3d11va-mf")]
         fn set_hw_playback_speed(&mut self, speed: f64) {
             let safe = clamp_playback_speed(speed);
-            self.hw_speed = safe;
             for entry in self.hw_sources.values_mut() {
                 entry.reader.set_playback_speed(safe);
                 entry.pacer.reset();
@@ -3534,6 +3556,7 @@ mod win_impl {
                 if force || changed {
                     entry.pending_seek_100ns = Some(target_100ns);
                     entry.last_seek_target_ms = Some(position_ms);
+                    entry.eof_reached = false;
                     entry.pacer.reset();
                     entry.next_frame_at = now;
                 }
@@ -3640,7 +3663,10 @@ mod win_impl {
             path: &str,
             playing: bool,
             loop_enabled: bool,
+            speed: f64,
         ) -> HwPollResult {
+            let safe_speed = clamp_playback_speed(speed);
+            let norm_path = normalize_hw_path_key(path);
             let desired_loop_mode = if loop_enabled {
                 self.hw_loop_mode
             } else {
@@ -3663,6 +3689,10 @@ mod win_impl {
                 || path.trim().is_empty()
                 || is_hap_file_candidate(path)
                 || self.hw_failed_paths.contains(path)
+                || self
+                    .hw_failed_paths
+                    .iter()
+                    .any(|p| normalize_hw_path_key(p) == norm_path)
             {
                 return HwPollResult::FallbackToFfmpeg;
             }
@@ -3712,7 +3742,7 @@ mod win_impl {
                         } else {
                             LoopMode::Once
                         });
-                        reader.set_playback_speed(self.hw_speed);
+                        reader.set_playback_speed(safe_speed);
                         let (fps_num, fps_den) = reader.frame_rate();
                         let now = Instant::now();
                         self.hw_sources.insert(
@@ -3725,6 +3755,8 @@ mod win_impl {
                                 next_frame_at: now,
                                 pending_seek_100ns: None,
                                 last_seek_target_ms: None,
+                                was_playing: playing,
+                                eof_reached: false,
                             },
                         );
                     }
@@ -3759,11 +3791,21 @@ mod win_impl {
                 let Some(entry) = self.hw_sources.get_mut(source_key) else {
                     return HwPollResult::FallbackToFfmpeg;
                 };
+                if desired_loop != LoopMode::Once {
+                    entry.eof_reached = false;
+                }
+                let resumed = playing && !entry.was_playing;
+                entry.was_playing = playing;
+                if resumed {
+                    entry.pacer.reset();
+                    entry.next_frame_at = now;
+                }
                 entry.reader.set_loop_mode(desired_loop);
-                entry.reader.set_playback_speed(self.hw_speed);
+                entry.reader.set_playback_speed(safe_speed);
 
                 if let Some(target_100ns) = entry.pending_seek_100ns.take() {
                     entry.pacer.reset();
+                    entry.eof_reached = false;
                     if !playing {
                         // When paused, seek AND decode the exact target frame immediately for scrubbing.
                         entry.reader.seek_and_decode_100ns(target_100ns)
@@ -3776,6 +3818,8 @@ mod win_impl {
                     entry.reader.read_next_frame()
                 } else if !playing {
                     return HwPollResult::Waiting;
+                } else if entry.eof_reached && desired_loop == LoopMode::Once {
+                    return HwPollResult::Ended;
                 } else if now < entry.next_frame_at {
                     return HwPollResult::Waiting;
                 } else {
@@ -3892,10 +3936,11 @@ mod win_impl {
                                 let wait_ms = entry.pacer.compute_next_wait_ms(
                                     hw.pts_100ns,
                                     now_wall_us,
-                                    self.hw_speed,
+                                    safe_speed,
                                 );
                                 entry.next_frame_at = now + Duration::from_millis(wait_ms);
                             }
+                            entry.eof_reached = false;
                         }
                         self.has_frame = true;
                         HwPollResult::FrameReady(px_fmt)
@@ -3903,7 +3948,15 @@ mod win_impl {
                         HwPollResult::FallbackToFfmpeg
                     }
                 }
-                Ok(None) => HwPollResult::Waiting,
+                Ok(None) => {
+                    if let Some(entry) = self.hw_sources.get_mut(source_key) {
+                        if desired_loop == LoopMode::Once && entry.reader.last_eof() {
+                            entry.eof_reached = true;
+                            return HwPollResult::Ended;
+                        }
+                    }
+                    HwPollResult::Waiting
+                }
                 Err(HwFallbackReason::DeviceLost) => {
                     self.record_hw_device_lost();
                     HwPollResult::DeviceLost(
@@ -4101,13 +4154,14 @@ mod win_impl {
             external_io: &ExternalVideoIoConfig,
             preview_mirror_cfg: &PreviewMirrorConfig,
             preview_encoder: &PreviewMirrorEncoder,
+            force_mirror_capture: bool,
             sync_interval: u32,
-        ) -> Result<(), (bool, String)> {
+        ) -> Result<bool, (bool, String)> {
             let Some(rtv) = self.rtv.clone() else {
-                return Ok(());
+                return Ok(false);
             };
             let Some(sc) = self.swap_chain.clone() else {
-                return Ok(());
+                return Ok(false);
             };
 
             let offscreen = if blackout {
@@ -4169,16 +4223,21 @@ mod win_impl {
                 || flash_active
                 || mapping.test_pattern;
             self.sync_and_publish_external_io(&sc, external_io);
-            if has_visible_content {
-                self.capture_preview_mirror_if_due(&sc, preview_mirror_cfg, blackout, preview_encoder);
-            }
+            let mirror_captured = self.capture_preview_mirror_if_due(
+                &sc,
+                preview_mirror_cfg,
+                blackout,
+                has_visible_content,
+                force_mirror_capture,
+                preview_encoder,
+            );
 
             let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
             if hr.is_err() {
                 let device_lost = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
                 return Err((device_lost, format!("SwapChain::Present failed: {:?}", hr)));
             }
-            Ok(())
+            Ok(mirror_captured)
         }
 
         fn render_layers_and_present(
@@ -4192,13 +4251,14 @@ mod win_impl {
             external_io: &ExternalVideoIoConfig,
             preview_mirror_cfg: &PreviewMirrorConfig,
             preview_encoder: &PreviewMirrorEncoder,
+            force_mirror_capture: bool,
             sync_interval: u32,
-        ) -> Result<(), (bool, String)> {
+        ) -> Result<bool, (bool, String)> {
             let Some(rtv) = self.rtv.clone() else {
-                return Ok(());
+                return Ok(false);
             };
             let Some(sc) = self.swap_chain.clone() else {
-                return Ok(());
+                return Ok(false);
             };
 
             let offscreen = if blackout {
@@ -4276,16 +4336,21 @@ mod win_impl {
                     b.params.opacity > 0.0001 && self.layer_textures.contains_key(&b.source_key)
                 });
             self.sync_and_publish_external_io(&sc, external_io);
-            if has_visible_content {
-                self.capture_preview_mirror_if_due(&sc, preview_mirror_cfg, blackout, preview_encoder);
-            }
+            let mirror_captured = self.capture_preview_mirror_if_due(
+                &sc,
+                preview_mirror_cfg,
+                blackout,
+                has_visible_content,
+                force_mirror_capture,
+                preview_encoder,
+            );
 
             let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
             if hr.is_err() {
                 let device_lost = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
                 return Err((device_lost, format!("SwapChain::Present failed: {:?}", hr)));
             }
-            Ok(())
+            Ok(mirror_captured)
         }
     }
 
@@ -4429,6 +4494,7 @@ mod win_impl {
             let mut preview_encoder = PreviewMirrorEncoder::spawn(latest_preview);
             let mut recovery = DeviceLossRecovery::new(3);
             let mut dirty = false;
+            let mut force_mirror_capture = false;
             let mut always_on_top_state = true;
             let mut clock = PresentationClock::default();
             let mut compute_mode = crate::native_engine::ComputeMode::Auto;
@@ -4538,6 +4604,7 @@ mod win_impl {
                                                     &external_io_cfg,
                                                     &PreviewMirrorConfig::default(),
                                                     &preview_encoder,
+                                                    false,
                                                     0,
                                                 );
                                             }
@@ -4604,6 +4671,7 @@ mod win_impl {
                                                         &external_io_cfg,
                                                         &PreviewMirrorConfig::default(),
                                                         &preview_encoder,
+                                                        false,
                                                         0,
                                                     );
                                                     show_output_noactivate(
@@ -4695,6 +4763,7 @@ mod win_impl {
                             }
                             if lifecycle.visible {
                                 dirty = true;
+                                force_mirror_capture = true;
                             }
                         }
                         PresenterCommand::SetFrameSource(src) => {
@@ -4713,9 +4782,11 @@ mod win_impl {
                                     p.has_frame = false;
                                 }
                                 dirty = true;
+                                force_mirror_capture = true;
                             }
                         }
                         PresenterCommand::SetLayerBindings(mut bindings) => {
+                            let was_multi_layer = use_multi_layer;
                             bindings.sort_by(|a, b| {
                                 a.z_index
                                     .cmp(&b.z_index)
@@ -4728,6 +4799,9 @@ mod win_impl {
                             Self::rebuild_layer_clocks(&bindings, &mut layer_clocks);
                             if let Some(p) = pipeline.as_mut() {
                                 p.retain_source_textures(&active_keys);
+                                if was_multi_layer && bindings.is_empty() && p.frame_tex.is_none() {
+                                    p.has_frame = false;
+                                }
                                 for b in &bindings {
                                     if let Some(static_frame) = b.static_frame.as_ref() {
                                         match p.upload_static_frame_for_source(
@@ -4753,6 +4827,7 @@ mod win_impl {
                             use_multi_layer = !bindings.is_empty();
                             layer_bindings = bindings;
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetVisualizerLayers(mut layers) => {
                             layers.sort_by(|a, b| {
@@ -4774,6 +4849,7 @@ mod win_impl {
                             text_layers = layers;
                             if lifecycle.visible {
                                 dirty = true;
+                                force_mirror_capture = true;
                             }
                         }
                         PresenterCommand::SetLoopMode(mode) => {
@@ -4824,6 +4900,7 @@ mod win_impl {
                                 s.presented_fps = 0.0;
                             }
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetTargetClock {
                             position_ms,
@@ -4849,14 +4926,17 @@ mod win_impl {
                         PresenterCommand::SetBlackout(val) => {
                             blackout = val;
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetFlash(val) => {
                             flash_active = val;
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetFitCover(cover) => {
                             params.cover = cover;
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetAlwaysOnTop(val) => {
                             always_on_top_state = val;
@@ -4872,11 +4952,13 @@ mod win_impl {
                         PresenterCommand::SetMirror(mirror) => {
                             params.mirror_x = mirror;
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetBlendMode(mode) => {
                             params.blend_mode =
                                 crate::native_engine::d3d11_renderer::blend_mode_shader_id(&mode);
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetEffects {
                             opacity,
@@ -4911,10 +4993,12 @@ mod win_impl {
                             params.blur_px = blur_px;
                             params.wipe_x = wipe_x;
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetOutputMapping(cfg) => {
                             output_mapping = cfg.sanitized();
                             dirty = true;
+                            force_mirror_capture = true;
                         }
                         PresenterCommand::SetExternalVideoIo(cfg) => {
                             external_io_cfg = cfg;
@@ -4942,8 +5026,10 @@ mod win_impl {
                                     p.release_preview_mirror();
                                 }
                                 preview_encoder.clear();
+                                force_mirror_capture = false;
                             } else if !was_enabled && lifecycle.visible {
                                 dirty = true;
+                                force_mirror_capture = true;
                             }
                         }
                         PresenterCommand::SetComputeMode(new_mode) => {
@@ -5334,6 +5420,7 @@ mod win_impl {
                                         &binding.path,
                                         binding.playing,
                                         binding.loop_enabled,
+                                        binding.speed,
                                     ) {
                                         HwPollResult::FrameReady(px_fmt) => {
                                             dirty = true;
@@ -5351,6 +5438,9 @@ mod win_impl {
                                         }
                                         HwPollResult::Waiting => {
                                             min_sleep_ms = min_sleep_ms.min(4);
+                                            continue;
+                                        }
+                                        HwPollResult::Ended => {
                                             continue;
                                         }
                                         HwPollResult::DeviceLost(err) => {
@@ -5461,6 +5551,7 @@ mod win_impl {
                                 &external_io_cfg,
                                 &preview_mirror_cfg,
                                 &preview_encoder,
+                                force_mirror_capture,
                                 1,
                             )
                         } else {
@@ -5474,6 +5565,7 @@ mod win_impl {
                                 &external_io_cfg,
                                 &preview_mirror_cfg,
                                 &preview_encoder,
+                                force_mirror_capture,
                                 1,
                             )
                         };
@@ -5481,8 +5573,11 @@ mod win_impl {
                         let txt_err = p.text_error();
                         let io_state = p.external_io_runtime_state();
                         match present_res {
-                            Ok(()) => {
+                            Ok(mirror_captured) => {
                                 dirty = false;
+                                if force_mirror_capture && mirror_captured {
+                                    force_mirror_capture = false;
+                                }
                                 recovery.record_healthy_frame();
                                 fps_window_presents = fps_window_presents.saturating_add(1);
                                 let win_elapsed = fps_window_start.elapsed().as_secs_f64();

@@ -260,7 +260,9 @@ describe('Settings wiring invariants (React & Rust)', () => {
     const rendererRs = readProjectFile('src-tauri/src/native_engine/d3d11_renderer.rs');
     expect(rendererRs).toContain('float  screen_x : TEXCOORD1;');
     expect(backendRs).toContain('float screen_x : TEXCOORD1');
-    expect(backendRs).toContain('self.capture_preview_mirror_if_due(&sc, preview_mirror_cfg, blackout, preview_encoder);');
+    expect(backendRs).toContain('let mirror_captured = self.capture_preview_mirror_if_due(');
+    expect(backendRs).toContain('has_visible_content,');
+    expect(backendRs).toContain('force_mirror_capture,');
     expect(backendRs).toContain('effective_preview_fps(0, GpuClass::DedicatedNvidia), 30');
 
     const decoderRs = readProjectFile('src-tauri/src/native_engine/d3d11va_decoder.rs');

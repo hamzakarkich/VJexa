@@ -6,6 +6,7 @@ import {
   acceptMirrorFrame,
   createPreviewMirrorState,
   evaluateMirrorHealth,
+  markMirrorDecodeError,
   setMirrorEnabled,
 } from '../lib/previewMirror';
 import {
@@ -138,6 +139,11 @@ export function SceneCanvas({
         const dx = Math.floor((cw - dw) / 2);
         const dy = Math.floor((ch - dh) / 2);
         ctx.drawImage(img, dx, dy, dw, dh);
+      };
+      img.onerror = () => {
+        if (!active || !mirrorStateRef.current.enabled || seq < decodeSeq) return;
+        mirrorStateRef.current = markMirrorDecodeError(mirrorStateRef.current);
+        notifyHealth(false);
       };
       img.src = dataUrl;
     };

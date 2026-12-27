@@ -3,9 +3,12 @@ import {
   acceptMirrorFrame,
   createPreviewMirrorState,
   evaluateMirrorHealth,
+  markMirrorDecodeError,
   MIRROR_STALE_MS,
   setMirrorEnabled,
 } from '../src/lib/previewMirror';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { PreviewMirrorFramePayload } from '../src/lib/tauriBridge';
 
 const makeFrame = (seq: number, dataUrl = `data:image/jpeg;base64,f${seq}`): PreviewMirrorFramePayload => ({
@@ -89,4 +92,44 @@ describe('previewMirror state machine', () => {
     expect(closed.lastSeq).toBe(0);
     expect(evaluateMirrorHealth(closed, 1700, false).useMirror).toBe(false);
   });
+
+  it('drops back to local preview on image decode error and recovers on next valid frame', () => {
+    let state = setMirrorEnabled(createPreviewMirrorState(), true, 0);
+    state = acceptMirrorFrame(state, makeFrame(10), 100).state;
+    expect(evaluateMirrorHealth(state, 120, false).useMirror).toBe(true);
+
+    const errored = markMirrorDecodeError(state);
+    expect(errored.healthy).toBe(false);
+    expect(errored.hasFrame).toBe(false);
+    expect(errored.lastSeq).toBe(10);
+    expect(evaluateMirrorHealth(errored, 130, false).useMirror).toBe(false);
+
+    // Repeating decode error on already-cleared state is a no-op.
+    expect(markMirrorDecodeError(errored)).toBe(errored);
+
+    // A newer valid frame restores mirror cleanly.
+    const next = acceptMirrorFrame(errored, makeFrame(11), 200);
+    expect(next.accepted).toBe(true);
+    expect(evaluateMirrorHealth(next.state, 220, true).useMirror).toBe(true);
+  });
+
+  it('wires SceneCanvas img.onerror and native D3D11 empty/static mirror capture + HW pacing fixes', () => {
+    const sceneCanvas = readFileSync(resolve('src/components/SceneCanvas.tsx'), 'utf8');
+    expect(sceneCanvas).toContain('img.onerror = () =>');
+    expect(sceneCanvas).toContain('markMirrorDecodeError(mirrorStateRef.current)');
+
+    const d3d11Backend = readFileSync(
+      resolve('src-tauri/src/native_engine/d3d11_backend.rs'),
+      'utf8'
+    );
+    expect(d3d11Backend).toContain('last_empty: Option<bool>');
+    expect(d3d11Backend).toContain('force_mirror_capture');
+    expect(d3d11Backend).toContain('was_playing: bool');
+    expect(d3d11Backend).toContain('eof_reached: bool');
+    expect(d3d11Backend).toContain('HwPollResult::Ended');
+    expect(d3d11Backend).toContain('normalize_hw_path_key');
+    expect(d3d11Backend).toContain('binding.speed,');
+    expect(d3d11Backend).toContain('JPEG encode failed');
+  });
 });
+

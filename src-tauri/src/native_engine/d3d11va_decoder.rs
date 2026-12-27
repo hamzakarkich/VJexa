@@ -495,11 +495,13 @@ impl HwPtsPacer {
         let target_wall_us = anchor_wall as f64 + (media_elapsed_us / safe_speed);
         let remaining_us = target_wall_us - (now_wall_us as f64);
 
-        // If severely behind (> 250ms), re-anchor so we don't fast-forward uncontrollably.
+        // If severely behind (> 250ms), re-anchor and pace to the next frame interval
+        // instead of rushing at 4ms (which causes double-frame bursts on resume/stall).
         if remaining_us < -250_000.0 {
             self.anchor_pts_100ns = Some(pts_100ns);
             self.anchor_wall_us = Some(now_wall_us);
-            return 4;
+            let wait_us = ((default_dur as f64) / 10.0 / safe_speed).round();
+            return (wait_us / 1000.0).round().clamp(4.0, 100.0) as u64;
         }
         if remaining_us <= 0.0 {
             return 1;
@@ -606,9 +608,10 @@ pub mod mf_win {
         MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
         MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
         MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
-        MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -720,6 +723,7 @@ pub mod mf_win {
         duration_100ns: i64,
         loop_mode: LoopMode,
         playback_speed: f64,
+        last_eof: bool,
         _mf_guard: MfLifetimeGuard,
     }
 
@@ -760,6 +764,10 @@ pub mod mf_win {
             self.playback_speed = clamp_playback_speed(speed);
         }
 
+        pub fn last_eof(&self) -> bool {
+            self.last_eof
+        }
+
         /// Flushes queued samples and seeks to `target_100ns` using a `VT_I8` `PROPVARIANT`.
         pub fn seek_100ns(&mut self, target_100ns: i64) -> Result<(), HwFallbackReason> {
             let clamped = target_100ns.max(0);
@@ -773,6 +781,7 @@ pub mod mf_win {
                 let _ = PropVariantClear(&mut pos_var);
                 seek_res.map_err(|e| map_mf_hresult(e.code()))?;
             }
+            self.last_eof = false;
             Ok(())
         }
 
@@ -818,14 +827,58 @@ pub mod mf_win {
             if (stream_flags & (MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
                 return Err(HwFallbackReason::DecoderInitFailed);
             }
+            if (stream_flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+                if let Ok(cur_type) = unsafe { self.reader.GetCurrentMediaType(stream_idx) } {
+                    let subtype = unsafe { cur_type.GetGUID(&MF_MT_SUBTYPE) }.ok();
+                    if let Some(sub) = subtype {
+                        if sub == MFVideoFormat_P010 {
+                            self.format = D3d11vaSurfaceFormat::P010;
+                        } else if sub == MFVideoFormat_NV12 {
+                            self.format = D3d11vaSurfaceFormat::Nv12;
+                        } else {
+                            return Err(HwFallbackReason::UnsupportedFormat);
+                        }
+                    }
+                    if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
+                        let (w, h) = unpack_frame_size(packed);
+                        if w == 0 || h == 0 {
+                            return Err(HwFallbackReason::DecoderInitFailed);
+                        }
+                        self.width = w;
+                        self.height = h;
+                    }
+                    if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_RATE) } {
+                        let (n, d) = unpack_frame_size(packed);
+                        if n > 0 && d > 0 {
+                            self.frame_rate_num = n;
+                            self.frame_rate_den = d;
+                        }
+                    }
+                    let yuv_matrix = unsafe { cur_type.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+                    let nominal_range =
+                        unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+                    let primaries = unsafe { cur_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok();
+                    self.yuv_color_space = resolve_mf_yuv_color_space(
+                        yuv_matrix,
+                        nominal_range,
+                        primaries,
+                        self.width,
+                        self.height,
+                    );
+                }
+            }
             if (stream_flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
                 if let Some(restart_pos) =
                     resolve_loop_restart_100ns(self.duration_100ns, self.loop_mode)
                 {
+                    self.last_eof = false;
                     let _ = self.seek_100ns(restart_pos);
+                } else {
+                    self.last_eof = true;
                 }
                 return Ok(None);
             }
+            self.last_eof = false;
             let Some(sample) = sample_opt else {
                 return Ok(None);
             };
@@ -1166,6 +1219,7 @@ pub mod mf_win {
             duration_100ns,
             loop_mode: LoopMode::Forward,
             playback_speed: 1.0,
+            last_eof: false,
             _mf_guard: mf_guard,
         })
     }
@@ -1476,5 +1530,17 @@ mod tests {
         let _ = ploop.compute_next_wait_ms(3_000_000, 5_000_000, 1.0);
         let wrapped = ploop.compute_next_wait_ms(0, 5_033_000, 1.0);
         assert!((wrapped as i64 - 33).abs() <= 1, "wrapped wait={wrapped}");
+
+        // Severe stall / pause (> 250ms behind) re-anchors to one paced frame interval
+        // instead of returning a 4ms burst.
+        let mut pstall = HwPtsPacer::new(24, 1);
+        let _ = pstall.compute_next_wait_ms(0, 0, 1.0);
+        let after_stall = pstall.compute_next_wait_ms(416_667, 2_000_000, 1.0);
+        assert!((after_stall as i64 - 42).abs() <= 1, "stall wait={after_stall}");
+
+        // Explicit reset after pause->resume anchors cleanly to one frame duration.
+        pstall.reset();
+        let after_resume = pstall.compute_next_wait_ms(833_333, 5_000_000, 1.0);
+        assert!((after_resume as i64 - 42).abs() <= 1, "resume wait={after_resume}");
     }
 }

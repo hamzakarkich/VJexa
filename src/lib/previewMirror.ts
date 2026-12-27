@@ -107,3 +107,18 @@ export function evaluateMirrorHealth(
     useMirror: healthy,
   };
 }
+
+/**
+ * Marks the mirror temporarily unhealthy when an accepted data URL fails to decode
+ * in `<img>` so the Preview Monitor immediately falls back to local compositing
+ * instead of remaining frozen on a blank or stale frame.
+ */
+export function markMirrorDecodeError(state: PreviewMirrorState): PreviewMirrorState {
+  if (!state.hasFrame && !state.healthy) return state;
+  return {
+    ...state,
+    hasFrame: false,
+    healthy: false,
+  };
+}
+
