@@ -129,6 +129,109 @@ pub struct PreviewMirrorFrame {
     pub data_url: String,
 }
 
+/// Bounds and visibility of the native DXGI child HWND Preview Surface inside Screen 1.
+/// Coordinates are logical CSS pixels relative to the main Tauri window client area;
+/// `dpi_scale` converts them into physical Win32 pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewSurfaceRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub visible: bool,
+    pub dpi_scale: f32,
+}
+
+impl Default for PreviewSurfaceRect {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            visible: false,
+            dpi_scale: 1.0,
+        }
+    }
+}
+
+impl PreviewSurfaceRect {
+    /// Clamps coordinates, dimensions, and DPI scale to safe Win32/DXGI bounds.
+    pub fn sanitized(self) -> Self {
+        let dpi = if self.dpi_scale.is_finite() {
+            self.dpi_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let x = self.x.clamp(-16_384, 16_384);
+        let y = self.y.clamp(-16_384, 16_384);
+        let width = self.width.min(4096);
+        let height = self.height.min(4096);
+        let visible = self.visible && width >= 2 && height >= 2;
+        Self {
+            x,
+            y,
+            width,
+            height,
+            visible,
+            dpi_scale: dpi,
+        }
+    }
+
+    pub fn is_usable(self) -> bool {
+        let s = self.sanitized();
+        s.visible && s.width >= 2 && s.height >= 2
+    }
+
+    /// Converts logical CSS coordinates into clamped physical pixels `(x, y, w, h)`.
+    pub fn physical_bounds(self) -> (i32, i32, u32, u32) {
+        let s = self.sanitized();
+        let px = ((s.x as f32) * s.dpi_scale).round().clamp(-32_768.0, 32_768.0) as i32;
+        let py = ((s.y as f32) * s.dpi_scale).round().clamp(-32_768.0, 32_768.0) as i32;
+        let pw = ((s.width as f32) * s.dpi_scale).round().clamp(0.0, 8192.0) as u32;
+        let ph = ((s.height as f32) * s.dpi_scale).round().clamp(0.0, 8192.0) as u32;
+        (px, py, pw, ph)
+    }
+}
+
+/// Returns `true` when the always-on D3D11 render loop should decode/composite frames.
+/// Stays active while Screen 2 is visible OR any Preview surface / mirror consumes frames.
+pub fn should_render_tick(
+    output_visible: bool,
+    preview_mirror_enabled: bool,
+    preview_surface_visible: bool,
+) -> bool {
+    output_visible || preview_mirror_enabled || preview_surface_visible
+}
+
+/// Disables CPU JPEG readback/IPC encoding whenever the zero-copy child HWND preview is healthy.
+pub fn should_encode_preview_mirror(
+    mirror_enabled: bool,
+    preview_surface_healthy: bool,
+) -> bool {
+    mirror_enabled && !preview_surface_healthy
+}
+
+/// Computes an aspect-preserving centered letterbox viewport `(x, y, w, h)` in pixels.
+pub fn compute_aspect_fit_viewport(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> (f32, f32, f32, f32) {
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let dw = dst_w.max(1) as f32;
+    let dh = dst_h.max(1) as f32;
+    let scale = (dw / sw).min(dh / sh);
+    let vw = (sw * scale).max(1.0);
+    let vh = (sh * scale).max(1.0);
+    let vx = (dw - vw) * 0.5;
+    let vy = (dh - vh) * 0.5;
+    (vx, vy, vw, vh)
+}
+
 /// Computes aspect-preserving, even-aligned downscale dimensions for the preview mirror.
 /// Caps integrated/software GPUs at `640x360` and dedicated GPUs at `960x540` by default.
 pub fn compute_preview_dims(
@@ -562,6 +665,12 @@ pub struct NativeRendererStatus {
     pub nv12_srv_supported: bool,
     pub swapchain_active: bool,
     pub output_hwnd_active: bool,
+    #[serde(default)]
+    pub offscreen_active: bool,
+    #[serde(default)]
+    pub preview_surface_active: bool,
+    #[serde(default)]
+    pub preview_surface_error: Option<String>,
     pub width: u32,
     pub height: u32,
     pub presented_frames: u64,
@@ -751,6 +860,13 @@ pub enum PresenterCommand {
     SetOutputMapping(OutputMappingConfig),
     SetExternalVideoIo(crate::native_engine::video_io::ExternalVideoIoConfig),
     SetPreviewMirror(PreviewMirrorConfig),
+    EnsureEngine,
+    AttachPreviewSurface {
+        parent_hwnd: isize,
+        rect: PreviewSurfaceRect,
+    },
+    UpdatePreviewSurfaceRect(PreviewSurfaceRect),
+    DetachPreviewSurface,
     SetComputeMode(crate::native_engine::ComputeMode),
     SetAlwaysOnTop(bool),
     CloseOutput,
@@ -766,6 +882,7 @@ pub fn is_critical_presenter_command(cmd: &PresenterCommand) -> bool {
             | PresenterCommand::SetTargetClock { .. }
             | PresenterCommand::SetEffects { .. }
             | PresenterCommand::SetPreviewMirror(_)
+            | PresenterCommand::UpdatePreviewSurfaceRect(_)
     )
 }
 
@@ -826,6 +943,17 @@ impl CoalescingCommandQueue {
                     .iter_mut()
                     .rev()
                     .find(|c| matches!(c, PresenterCommand::SetPreviewMirror(_)))
+                {
+                    *slot = cmd;
+                    return;
+                }
+            }
+            PresenterCommand::UpdatePreviewSurfaceRect(_) => {
+                if let Some(slot) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|c| matches!(c, PresenterCommand::UpdatePreviewSurfaceRect(_)))
                 {
                     *slot = cmd;
                     return;
@@ -1093,10 +1221,11 @@ mod win_impl {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
         IsIconic, IsWindow, LoadCursorW, PeekMessageW, RegisterClassW, SetCursor,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HCURSOR,
-        HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_NCDESTROY, WM_SETCURSOR, WM_SYSCOMMAND,
-        WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+        WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_NCDESTROY, WM_SETCURSOR,
+        WM_SYSCOMMAND, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     /// Per-window state attached via `GWLP_USERDATA` (`Arc::into_raw`) and freed on `WM_NCDESTROY`.
@@ -1750,6 +1879,13 @@ mod win_impl {
         visualizer_init_error: Option<String>,
         mapping_pass: Option<OutputMappingGpuPass>,
         mapping_init_error: Option<String>,
+        blit_pass: Option<OutputMappingGpuPass>,
+        scene_rt_tex: Option<ID3D11Texture2D>,
+        scene_rt_rtv: Option<ID3D11RenderTargetView>,
+        scene_rt_srv: Option<ID3D11ShaderResourceView>,
+        scene_rt_w: u32,
+        scene_rt_h: u32,
+        preview_surface: Option<PreviewSurfaceState>,
         preview_mirror: Option<PreviewMirrorGpuPass>,
         #[cfg(feature = "native-directwrite")]
         text_cache: Option<DWriteTextCache>,
@@ -2002,6 +2138,77 @@ mod win_impl {
                 );
             }
         }
+    }
+
+    const PREVIEW_CLASS_NAME: windows::core::PCWSTR = w!("VJexaPreviewSurface");
+
+    struct PreviewSurfaceState {
+        hwnd: HWND,
+        parent_hwnd: HWND,
+        swap_chain: IDXGISwapChain1,
+        rtv: ID3D11RenderTargetView,
+        width: u32,
+        height: u32,
+        visible: bool,
+        last_rect: PreviewSurfaceRect,
+    }
+
+    fn ensure_preview_window_class(hinstance: HINSTANCE) -> Result<(), String> {
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: hinstance,
+            hCursor: arrow,
+            lpszClassName: PREVIEW_CLASS_NAME,
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassW(&wc) };
+        if atom == 0 {
+            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            if err != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(format!("Preview RegisterClassW failed: {:?}", err));
+            }
+        }
+        Ok(())
+    }
+
+    fn create_preview_child_hwnd(
+        parent_hwnd: HWND,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        visible: bool,
+    ) -> Result<HWND, String> {
+        if !unsafe { IsWindow(parent_hwnd).as_bool() } {
+            return Err("Parent window handle is no longer valid".to_string());
+        }
+        let hmod = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {}", e))?;
+        let hinstance = HINSTANCE(hmod.0);
+        ensure_preview_window_class(hinstance)?;
+        let style = if visible {
+            WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE
+        } else {
+            WS_CHILD | WS_CLIPSIBLINGS
+        };
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PREVIEW_CLASS_NAME,
+                w!("VJexa Native Preview"),
+                style,
+                x,
+                y,
+                width.max(2) as i32,
+                height.max(2) as i32,
+                parent_hwnd,
+                None,
+                hinstance,
+                None,
+            )
+        }
+        .map_err(|e| format!("Preview CreateWindowExW failed: {}", e))
     }
 
     fn compile_hlsl(source: &str, target: PCSTR) -> Result<ID3DBlob, String> {
@@ -2538,6 +2745,13 @@ mod win_impl {
                 visualizer_init_error,
                 mapping_pass,
                 mapping_init_error,
+                blit_pass: None,
+                scene_rt_tex: None,
+                scene_rt_rtv: None,
+                scene_rt_srv: None,
+                scene_rt_w: 0,
+                scene_rt_h: 0,
+                preview_surface: None,
                 preview_mirror: None,
                 #[cfg(feature = "native-directwrite")]
                 text_cache,
@@ -2618,9 +2832,422 @@ mod win_impl {
             self.preview_mirror = None;
         }
 
+        fn ensure_blit_pass(&mut self) -> Result<&OutputMappingGpuPass, String> {
+            if self.blit_pass.is_none() {
+                let pass = OutputMappingGpuPass::new(&self.device)?;
+                self.blit_pass = Some(pass);
+            }
+            self.blit_pass
+                .as_ref()
+                .ok_or_else(|| "Blit pass unavailable".to_string())
+        }
+
+        fn release_blit_pass(&mut self) {
+            self.blit_pass = None;
+        }
+
+        fn ensure_scene_target(
+            &mut self,
+            width: u32,
+            height: u32,
+        ) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView), String> {
+            let w = width.max(2);
+            let h = height.max(2);
+            if self.scene_rt_w == w && self.scene_rt_h == h {
+                if let (Some(tex), Some(rtv), Some(srv)) = (
+                    self.scene_rt_tex.clone(),
+                    self.scene_rt_rtv.clone(),
+                    self.scene_rt_srv.clone(),
+                ) {
+                    return Ok((tex, rtv, srv));
+                }
+            }
+            self.release_scene_target();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }
+                .map_err(|e| format!("Offscreen scene CreateTexture2D failed: {}", e))?;
+            let tex = tex_opt.ok_or_else(|| "Offscreen scene Texture2D was None".to_string())?;
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            unsafe { self.device.CreateRenderTargetView(&tex, None, Some(&mut rtv_opt)) }
+                .map_err(|e| format!("Offscreen scene CreateRenderTargetView failed: {}", e))?;
+            let rtv = rtv_opt.ok_or_else(|| "Offscreen scene RTV was None".to_string())?;
+            let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+            unsafe { self.device.CreateShaderResourceView(&tex, None, Some(&mut srv_opt)) }
+                .map_err(|e| format!("Offscreen scene CreateShaderResourceView failed: {}", e))?;
+            let srv = srv_opt.ok_or_else(|| "Offscreen scene SRV was None".to_string())?;
+            self.scene_rt_tex = Some(tex.clone());
+            self.scene_rt_rtv = Some(rtv.clone());
+            self.scene_rt_srv = Some(srv.clone());
+            self.scene_rt_w = w;
+            self.scene_rt_h = h;
+            Ok((tex, rtv, srv))
+        }
+
+        fn release_scene_target(&mut self) {
+            unsafe {
+                self.context.PSSetShaderResources(0, Some(&[None]));
+                self.context.OMSetRenderTargets(None, None);
+            }
+            self.scene_rt_tex = None;
+            self.scene_rt_rtv = None;
+            self.scene_rt_srv = None;
+            self.scene_rt_w = 0;
+            self.scene_rt_h = 0;
+        }
+
+        fn is_preview_surface_visible(&self) -> bool {
+            let Some(ps) = self.preview_surface.as_ref() else {
+                return false;
+            };
+            ps.visible
+                && ps.width >= 2
+                && ps.height >= 2
+                && unsafe { IsWindow(ps.hwnd).as_bool() && IsWindow(ps.parent_hwnd).as_bool() }
+        }
+
+        fn release_preview_surface(&mut self) {
+            if let Some(ps) = self.preview_surface.take() {
+                unsafe {
+                    self.context.OMSetRenderTargets(None, None);
+                    self.context.PSSetShaderResources(0, Some(&[None]));
+                }
+                drop(ps.rtv);
+                drop(ps.swap_chain);
+                unsafe {
+                    if IsWindow(ps.hwnd).as_bool() {
+                        let _ = DestroyWindow(ps.hwnd);
+                    }
+                }
+            }
+        }
+
+        fn attach_preview_surface(
+            &mut self,
+            parent_hwnd_raw: isize,
+            rect: PreviewSurfaceRect,
+        ) -> Result<(), String> {
+            self.release_preview_surface();
+            if parent_hwnd_raw == 0 {
+                return Err("Preview parent HWND is null".to_string());
+            }
+            let safe_rect = rect.sanitized();
+            let parent_hwnd = HWND(parent_hwnd_raw as *mut c_void);
+            let (px, py, pw, ph) = safe_rect.physical_bounds();
+            let init_w = pw.max(2);
+            let init_h = ph.max(2);
+            let child_hwnd =
+                create_preview_child_hwnd(parent_hwnd, px, py, init_w, init_h, safe_rect.visible)?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: init_w,
+                Height: init_h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+            };
+            let sc_res = unsafe {
+                self.factory2
+                    .CreateSwapChainForHwnd(&self.device, child_hwnd, &desc, None, None)
+            };
+            let sc = match sc_res {
+                Ok(s) => s,
+                Err(e) => {
+                    unsafe {
+                        let _ = DestroyWindow(child_hwnd);
+                    }
+                    return Err(format!("Preview CreateSwapChainForHwnd failed: {}", e));
+                }
+            };
+            if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
+                let _ = unsafe { sc2.SetMaximumFrameLatency(1) };
+            }
+            let back_buffer: ID3D11Texture2D = unsafe { sc.GetBuffer(0) }.map_err(|e| {
+                unsafe {
+                    let _ = DestroyWindow(child_hwnd);
+                }
+                format!("Preview SwapChain::GetBuffer failed: {}", e)
+            })?;
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            unsafe {
+                self.device
+                    .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv_opt))
+            }
+            .map_err(|e| {
+                unsafe {
+                    let _ = DestroyWindow(child_hwnd);
+                }
+                format!("Preview CreateRenderTargetView failed: {}", e)
+            })?;
+            let rtv = match rtv_opt {
+                Some(r) => r,
+                None => {
+                    unsafe {
+                        let _ = DestroyWindow(child_hwnd);
+                    }
+                    return Err("Preview CreateRenderTargetView returned None".to_string());
+                }
+            };
+            let _ = self.ensure_blit_pass();
+            self.preview_surface = Some(PreviewSurfaceState {
+                hwnd: child_hwnd,
+                parent_hwnd,
+                swap_chain: sc,
+                rtv,
+                width: init_w,
+                height: init_h,
+                visible: safe_rect.visible,
+                last_rect: safe_rect,
+            });
+            Ok(())
+        }
+
+        fn update_preview_surface_rect(
+            &mut self,
+            rect: PreviewSurfaceRect,
+        ) -> Result<bool, String> {
+            let safe_rect = rect.sanitized();
+            let Some(ps) = self.preview_surface.as_mut() else {
+                return Ok(false);
+            };
+            if !unsafe { IsWindow(ps.hwnd).as_bool() && IsWindow(ps.parent_hwnd).as_bool() } {
+                self.release_preview_surface();
+                return Err("Preview child HWND or parent HWND invalidated".to_string());
+            }
+            if !safe_rect.visible {
+                if ps.visible {
+                    unsafe {
+                        let _ = ShowWindow(ps.hwnd, SW_HIDE);
+                    }
+                    ps.visible = false;
+                }
+                ps.last_rect = safe_rect;
+                return Ok(false);
+            }
+            let (px, py, pw, ph) = safe_rect.physical_bounds();
+            let target_w = pw.max(2);
+            let target_h = ph.max(2);
+            let rect_changed = ps.last_rect != safe_rect || !ps.visible;
+            let size_changed = target_w != ps.width || target_h != ps.height;
+            if rect_changed {
+                unsafe {
+                    let _ = SetWindowPos(
+                        ps.hwnd,
+                        HWND_TOP,
+                        px,
+                        py,
+                        target_w as i32,
+                        target_h as i32,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            if size_changed {
+                unsafe {
+                    self.context.OMSetRenderTargets(None, None);
+                }
+                // Release old RTV before ResizeBuffers; use a dummy swap trick only after resize succeeds.
+                let placeholder_desc = D3D11_TEXTURE2D_DESC {
+                    Width: 2,
+                    Height: 2,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut temp_tex: Option<ID3D11Texture2D> = None;
+                let mut temp_rtv: Option<ID3D11RenderTargetView> = None;
+                if unsafe { self.device.CreateTexture2D(&placeholder_desc, None, Some(&mut temp_tex)) }.is_ok() {
+                    if let Some(tt) = temp_tex.as_ref() {
+                        let _ = unsafe { self.device.CreateRenderTargetView(tt, None, Some(&mut temp_rtv)) };
+                    }
+                }
+                let Some(dummy_rtv) = temp_rtv else {
+                    self.release_preview_surface();
+                    return Err("Preview resize failed to allocate temporary RTV handle".to_string());
+                };
+                ps.rtv = dummy_rtv;
+                if let Err(e) = unsafe {
+                    ps.swap_chain
+                        .ResizeBuffers(0, target_w, target_h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+                } {
+                    self.release_preview_surface();
+                    return Err(format!("Preview ResizeBuffers failed: {}", e));
+                }
+                let back_buffer: ID3D11Texture2D =
+                    unsafe { ps.swap_chain.GetBuffer(0) }.map_err(|e| {
+                        format!("Preview ResizeBuffers GetBuffer failed: {}", e)
+                    })?;
+                let mut new_rtv_opt: Option<ID3D11RenderTargetView> = None;
+                unsafe {
+                    self.device
+                        .CreateRenderTargetView(&back_buffer, None, Some(&mut new_rtv_opt))
+                }
+                .map_err(|e| format!("Preview ResizeBuffers CreateRenderTargetView failed: {}", e))?;
+                ps.rtv = new_rtv_opt
+                    .ok_or_else(|| "Preview ResizeBuffers RTV was None".to_string())?;
+                ps.width = target_w;
+                ps.height = target_h;
+            }
+            ps.visible = true;
+            ps.last_rect = safe_rect;
+            Ok(rect_changed || size_changed)
+        }
+
+        fn blit_srv_to_rtv(
+            &mut self,
+            dst_rtv: &ID3D11RenderTargetView,
+            dst_w: u32,
+            dst_h: u32,
+            src_srv: &ID3D11ShaderResourceView,
+            src_w: u32,
+            src_h: u32,
+            aspect_fit: bool,
+        ) -> Result<(), (bool, String)> {
+            self.ensure_blit_pass().map_err(|e| (false, e))?;
+            let Some(bp) = self.blit_pass.as_ref() else {
+                return Ok(());
+            };
+            let bypass_cb = OutputMappingConstants {
+                flags: [0.0, 1.0, 0.0, 0.0],
+                ..OutputMappingConstants::default()
+            };
+            write_constant_buffer(&self.context, &bp.cb_mapping, &bypass_cb)
+                .map_err(|e| (false, e))?;
+            let (vx, vy, vw, vh) = if aspect_fit {
+                compute_aspect_fit_viewport(src_w, src_h, dst_w, dst_h)
+            } else {
+                (0.0, 0.0, dst_w.max(1) as f32, dst_h.max(1) as f32)
+            };
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: vx,
+                TopLeftY: vy,
+                Width: vw,
+                Height: vh,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            unsafe {
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(dst_rtv.clone())]), None);
+                self.context
+                    .ClearRenderTargetView(dst_rtv, &[0.0, 0.0, 0.0, 1.0]);
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context.RSSetState(Some(&self.rasterizer_cull_none));
+                self.context.IASetInputLayout(None);
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                self.context.VSSetShader(&bp.vs, None);
+                self.context.PSSetShader(&bp.ps, None);
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(bp.cb_mapping.clone())]));
+                self.context
+                    .PSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                self.context
+                    .OMSetBlendState(Some(&self.blend_normal), None, 0xFFFF_FFFF);
+                self.context.Draw(4, 0);
+                self.context.PSSetShaderResources(0, Some(&[None]));
+                self.context.OMSetRenderTargets(None, None);
+            }
+            Ok(())
+        }
+
+        fn present_preview_surface_from_srv(
+            &mut self,
+            scene_srv: Option<&ID3D11ShaderResourceView>,
+            blackout: bool,
+        ) -> Result<(), String> {
+            if !self.is_preview_surface_visible() {
+                return Ok(());
+            }
+            let (rtv, sc, pw, ph) = match self.preview_surface.as_ref() {
+                Some(ps) => (ps.rtv.clone(), ps.swap_chain.clone(), ps.width, ps.height),
+                None => return Ok(()),
+            };
+            if blackout || scene_srv.is_none() {
+                unsafe {
+                    self.context
+                        .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                    self.context
+                        .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    self.context.OMSetRenderTargets(None, None);
+                }
+            } else if let Some(srv) = scene_srv {
+                let sw = self.width.max(1);
+                let sh = self.height.max(1);
+                if let Err((_, err)) = self.blit_srv_to_rtv(&rtv, pw, ph, srv, sw, sh, true) {
+                    self.release_preview_surface();
+                    return Err(err);
+                }
+            }
+            let hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
+            if hr.is_err() {
+                self.release_preview_surface();
+                return Err(format!("Preview SwapChain::Present failed: {:?}", hr));
+            }
+            Ok(())
+        }
+
+        fn release_all_gpu_resources(&mut self) {
+            self.clear_layer_textures();
+            self.release_external_io();
+            self.release_preview_mirror();
+            self.release_preview_surface();
+            self.release_scene_target();
+            self.release_blit_pass();
+            self.release_visualizer_pass();
+            self.release_mapping_pass();
+            self.release_text_pass();
+            self.detach_swapchain();
+        }
+
         fn capture_preview_mirror_if_due(
             &mut self,
             sc: &IDXGISwapChain1,
+            cfg: &PreviewMirrorConfig,
+            blackout: bool,
+            has_visible_content: bool,
+            force_capture: bool,
+            encoder: &PreviewMirrorEncoder,
+        ) -> bool {
+            let Ok(back_buffer) = (unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) }) else {
+                return !cfg.enabled;
+            };
+            self.capture_preview_mirror_from_tex_if_due(
+                &back_buffer,
+                cfg,
+                blackout,
+                has_visible_content,
+                force_capture,
+                encoder,
+            )
+        }
+
+        fn capture_preview_mirror_from_tex_if_due(
+            &mut self,
+            source_tex: &ID3D11Texture2D,
             cfg: &PreviewMirrorConfig,
             blackout: bool,
             has_visible_content: bool,
@@ -2725,10 +3352,7 @@ mod win_impl {
                 }
             }
 
-            // Step 2: copy backbuffer -> SRV copy texture -> GPU downscale quad -> staging[write_slot].
-            let Ok(back_buffer) = (unsafe { sc.GetBuffer::<ID3D11Texture2D>(0) }) else {
-                return false;
-            };
+            // Step 2: copy source_tex -> SRV copy texture -> GPU downscale quad -> staging[write_slot].
             let (Some(src_tex), Some(src_srv), Some(rt_tex), Some(rt_rtv), Some(write_stg)) = (
                 pm.src_copy_tex.as_ref(),
                 pm.src_copy_srv.as_ref(),
@@ -2740,7 +3364,7 @@ mod win_impl {
             };
             let (Ok(src_res), Ok(bb_res), Ok(rt_res), Ok(stg_res)) = (
                 src_tex.cast::<ID3D11Resource>(),
-                back_buffer.cast::<ID3D11Resource>(),
+                source_tex.cast::<ID3D11Resource>(),
                 rt_tex.cast::<ID3D11Resource>(),
                 write_stg.cast::<ID3D11Resource>(),
             ) else {
@@ -4631,23 +5255,42 @@ mod win_impl {
             preview_encoder: &PreviewMirrorEncoder,
             force_mirror_capture: bool,
             sync_interval: u32,
-        ) -> Result<bool, (bool, String)> {
-            let Some(rtv) = self.rtv.clone() else {
-                return Ok(false);
-            };
-            let Some(sc) = self.swap_chain.clone() else {
-                return Ok(false);
+            present_output: bool,
+        ) -> Result<(bool, Option<String>), (bool, String)> {
+            let preview_visible = self.is_preview_surface_visible();
+            let output_ready = present_output && self.rtv.is_some() && self.swap_chain.is_some();
+            if !output_ready && !preview_visible && !preview_mirror_cfg.enabled {
+                return Ok((false, None));
+            }
+
+            let need_scene_rt = !blackout
+                && (!output_ready || preview_visible || !mapping.is_identity());
+            let scene_target = if need_scene_rt {
+                if !mapping.is_identity() {
+                    self.ensure_mapping_pass_and_target(mapping)
+                        .map(|(rtv, srv)| (self.mapping_pass.as_ref().and_then(|m| m.scene_tex.clone()), rtv, srv))
+                } else {
+                    self.ensure_scene_target(self.width, self.height)
+                        .ok()
+                        .map(|(tex, rtv, srv)| (Some(tex), rtv, srv))
+                }
+            } else {
+                None
             };
 
-            let offscreen = if blackout {
-                None
-            } else {
-                self.ensure_mapping_pass_and_target(mapping)
-            };
-            let active_rtv = offscreen
+            let fallback_rtv = self.rtv.clone();
+            let active_rtv = scene_target
                 .as_ref()
-                .map(|(scene_rtv, _)| scene_rtv.clone())
-                .unwrap_or_else(|| rtv.clone());
+                .map(|(_, rtv, _)| rtv.clone())
+                .or(fallback_rtv);
+            let Some(active_rtv) = active_rtv else {
+                let preview_err = if preview_visible {
+                    self.present_preview_surface_from_srv(None, blackout).err()
+                } else {
+                    None
+                };
+                return Ok((false, preview_err));
+            };
 
             unsafe {
                 self.context
@@ -4686,10 +5329,18 @@ mod win_impl {
                 if flash_active {
                     self.draw_flash_overlay()?;
                 }
-                if let Some((_, scene_srv)) = offscreen.as_ref() {
-                    self.draw_output_mapping_warp(&rtv, scene_srv, mapping)?;
-                }
             }
+
+            unsafe {
+                self.context.OMSetRenderTargets(None, None);
+            }
+
+            let preview_err = if preview_visible {
+                let srv_ref = scene_target.as_ref().map(|(_, _, srv)| srv);
+                self.present_preview_surface_from_srv(srv_ref, blackout).err()
+            } else {
+                None
+            };
 
             let has_visible_content = blackout
                 || self.has_frame
@@ -4697,22 +5348,74 @@ mod win_impl {
                 || !text_layers.is_empty()
                 || flash_active
                 || mapping.test_pattern;
-            self.sync_and_publish_external_io(&sc, external_io);
-            let mirror_captured = self.capture_preview_mirror_if_due(
-                &sc,
-                preview_mirror_cfg,
-                blackout,
-                has_visible_content,
-                force_mirror_capture,
-                preview_encoder,
-            );
 
-            let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
-            if hr.is_err() {
-                let device_lost = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
-                return Err((device_lost, format!("SwapChain::Present failed: {:?}", hr)));
+            if output_ready {
+                let (Some(out_rtv), Some(sc)) = (self.rtv.clone(), self.swap_chain.clone()) else {
+                    return Ok((false, preview_err));
+                };
+                if !blackout {
+                    if let Some((_, _, scene_srv)) = scene_target.as_ref() {
+                        if !mapping.is_identity() {
+                            self.draw_output_mapping_warp(&out_rtv, scene_srv, mapping)?;
+                        } else {
+                            let sw = self.width.max(1);
+                            let sh = self.height.max(1);
+                            self.blit_srv_to_rtv(&out_rtv, sw, sh, scene_srv, sw, sh, false)?;
+                        }
+                    }
+                }
+                self.sync_and_publish_external_io(&sc, external_io);
+                let mirror_captured = self.capture_preview_mirror_if_due(
+                    &sc,
+                    preview_mirror_cfg,
+                    blackout,
+                    has_visible_content,
+                    force_mirror_capture,
+                    preview_encoder,
+                );
+                let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
+                if hr.is_err() {
+                    let device_lost =
+                        hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+                    return Err((device_lost, format!("SwapChain::Present failed: {:?}", hr)));
+                }
+                return Ok((mirror_captured, preview_err));
             }
-            Ok(mirror_captured)
+
+            let mirror_captured = if blackout {
+                if let Ok((tex, rtv, _)) = self.ensure_scene_target(self.width, self.height) {
+                    unsafe {
+                        self.context
+                            .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                        self.context
+                            .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                        self.context.OMSetRenderTargets(None, None);
+                    }
+                    self.capture_preview_mirror_from_tex_if_due(
+                        &tex,
+                        preview_mirror_cfg,
+                        true,
+                        has_visible_content,
+                        force_mirror_capture,
+                        preview_encoder,
+                    )
+                } else {
+                    false
+                }
+            } else if let Some((Some(scene_tex), _, _)) = scene_target.as_ref() {
+                self.capture_preview_mirror_from_tex_if_due(
+                    scene_tex,
+                    preview_mirror_cfg,
+                    false,
+                    has_visible_content,
+                    force_mirror_capture,
+                    preview_encoder,
+                )
+            } else {
+                false
+            };
+
+            Ok((mirror_captured, preview_err))
         }
 
         fn render_layers_and_present(
@@ -4728,23 +5431,42 @@ mod win_impl {
             preview_encoder: &PreviewMirrorEncoder,
             force_mirror_capture: bool,
             sync_interval: u32,
-        ) -> Result<bool, (bool, String)> {
-            let Some(rtv) = self.rtv.clone() else {
-                return Ok(false);
-            };
-            let Some(sc) = self.swap_chain.clone() else {
-                return Ok(false);
+            present_output: bool,
+        ) -> Result<(bool, Option<String>), (bool, String)> {
+            let preview_visible = self.is_preview_surface_visible();
+            let output_ready = present_output && self.rtv.is_some() && self.swap_chain.is_some();
+            if !output_ready && !preview_visible && !preview_mirror_cfg.enabled {
+                return Ok((false, None));
+            }
+
+            let need_scene_rt = !blackout
+                && (!output_ready || preview_visible || !mapping.is_identity());
+            let scene_target = if need_scene_rt {
+                if !mapping.is_identity() {
+                    self.ensure_mapping_pass_and_target(mapping)
+                        .map(|(rtv, srv)| (self.mapping_pass.as_ref().and_then(|m| m.scene_tex.clone()), rtv, srv))
+                } else {
+                    self.ensure_scene_target(self.width, self.height)
+                        .ok()
+                        .map(|(tex, rtv, srv)| (Some(tex), rtv, srv))
+                }
+            } else {
+                None
             };
 
-            let offscreen = if blackout {
-                None
-            } else {
-                self.ensure_mapping_pass_and_target(mapping)
-            };
-            let active_rtv = offscreen
+            let fallback_rtv = self.rtv.clone();
+            let active_rtv = scene_target
                 .as_ref()
-                .map(|(scene_rtv, _)| scene_rtv.clone())
-                .unwrap_or_else(|| rtv.clone());
+                .map(|(_, rtv, _)| rtv.clone())
+                .or(fallback_rtv);
+            let Some(active_rtv) = active_rtv else {
+                let preview_err = if preview_visible {
+                    self.present_preview_surface_from_srv(None, blackout).err()
+                } else {
+                    None
+                };
+                return Ok((false, preview_err));
+            };
 
             unsafe {
                 self.context
@@ -4797,10 +5519,18 @@ mod win_impl {
                 if flash_active {
                     self.draw_flash_overlay()?;
                 }
-                if let Some((_, scene_srv)) = offscreen.as_ref() {
-                    self.draw_output_mapping_warp(&rtv, scene_srv, mapping)?;
-                }
             }
+
+            unsafe {
+                self.context.OMSetRenderTargets(None, None);
+            }
+
+            let preview_err = if preview_visible {
+                let srv_ref = scene_target.as_ref().map(|(_, _, srv)| srv);
+                self.present_preview_surface_from_srv(srv_ref, blackout).err()
+            } else {
+                None
+            };
 
             let has_visible_content = blackout
                 || !visualizers.is_empty()
@@ -4810,22 +5540,74 @@ mod win_impl {
                 || bindings.iter().any(|b| {
                     b.params.opacity > 0.0001 && self.layer_textures.contains_key(&b.source_key)
                 });
-            self.sync_and_publish_external_io(&sc, external_io);
-            let mirror_captured = self.capture_preview_mirror_if_due(
-                &sc,
-                preview_mirror_cfg,
-                blackout,
-                has_visible_content,
-                force_mirror_capture,
-                preview_encoder,
-            );
 
-            let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
-            if hr.is_err() {
-                let device_lost = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
-                return Err((device_lost, format!("SwapChain::Present failed: {:?}", hr)));
+            if output_ready {
+                let (Some(out_rtv), Some(sc)) = (self.rtv.clone(), self.swap_chain.clone()) else {
+                    return Ok((false, preview_err));
+                };
+                if !blackout {
+                    if let Some((_, _, scene_srv)) = scene_target.as_ref() {
+                        if !mapping.is_identity() {
+                            self.draw_output_mapping_warp(&out_rtv, scene_srv, mapping)?;
+                        } else {
+                            let sw = self.width.max(1);
+                            let sh = self.height.max(1);
+                            self.blit_srv_to_rtv(&out_rtv, sw, sh, scene_srv, sw, sh, false)?;
+                        }
+                    }
+                }
+                self.sync_and_publish_external_io(&sc, external_io);
+                let mirror_captured = self.capture_preview_mirror_if_due(
+                    &sc,
+                    preview_mirror_cfg,
+                    blackout,
+                    has_visible_content,
+                    force_mirror_capture,
+                    preview_encoder,
+                );
+                let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
+                if hr.is_err() {
+                    let device_lost =
+                        hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+                    return Err((device_lost, format!("SwapChain::Present failed: {:?}", hr)));
+                }
+                return Ok((mirror_captured, preview_err));
             }
-            Ok(mirror_captured)
+
+            let mirror_captured = if blackout {
+                if let Ok((tex, rtv, _)) = self.ensure_scene_target(self.width, self.height) {
+                    unsafe {
+                        self.context
+                            .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                        self.context
+                            .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                        self.context.OMSetRenderTargets(None, None);
+                    }
+                    self.capture_preview_mirror_from_tex_if_due(
+                        &tex,
+                        preview_mirror_cfg,
+                        true,
+                        has_visible_content,
+                        force_mirror_capture,
+                        preview_encoder,
+                    )
+                } else {
+                    false
+                }
+            } else if let Some((Some(scene_tex), _, _)) = scene_target.as_ref() {
+                self.capture_preview_mirror_from_tex_if_due(
+                    scene_tex,
+                    preview_mirror_cfg,
+                    false,
+                    has_visible_content,
+                    force_mirror_capture,
+                    preview_encoder,
+                )
+            } else {
+                false
+            };
+
+            Ok((mirror_captured, preview_err))
         }
     }
 
@@ -4889,52 +5671,48 @@ mod win_impl {
             }
         }
 
+        /// Phase 1 Always-On Engine park: hides Screen 2 HWND while keeping the
+        /// D3D11 device, compiled shaders, live layer textures, DirectWrite cache,
+        /// preview surface, and swapchain warm for instant (<20ms) re-open.
         fn park_output_closed(
             hwnd: Option<HWND>,
             pipeline: &mut Option<D3d11Pipeline>,
             lifecycle: &mut OutputWindowLifecycle,
             status: &Arc<Mutex<NativeRendererStatus>>,
-            dirty: &mut bool,
             fps_window_presents: &mut u64,
             fps_window_start: &mut Instant,
         ) {
             if let Some(h) = hwnd {
                 hide_parked_output(h);
             }
-            if let Some(p) = pipeline.as_mut() {
-                p.has_frame = false;
-                p.clear_layer_textures();
-                p.release_external_io();
-                p.release_preview_mirror();
-                p.release_visualizer_pass();
-                p.release_mapping_pass();
-                p.release_text_pass();
-            }
             lifecycle.handle_close();
-            *dirty = false;
             *fps_window_presents = 0;
             *fps_window_start = Instant::now();
-            set_native_d3d11_active(false);
+            let engine_alive = pipeline.is_some();
+            let has_swapchain = pipeline
+                .as_ref()
+                .map(|p| p.swap_chain.is_some())
+                .unwrap_or(false);
+            let preview_alive = pipeline
+                .as_ref()
+                .map(D3d11Pipeline::is_preview_surface_visible)
+                .unwrap_or(false);
+            set_native_d3d11_active(engine_alive);
             if let Ok(mut s) = status.lock() {
-                s.swapchain_active = false;
+                s.swapchain_active = has_swapchain;
                 s.output_hwnd_active = false;
+                s.offscreen_active = engine_alive;
+                s.preview_surface_active = preview_alive;
                 s.presented_fps = 0.0;
-                s.visualizer_shader_ready = false;
-                s.text_rasterizer_ready = false;
-                s.spout_active = false;
-                s.spout_error = None;
-                s.ndi_active = false;
-                s.ndi_error = None;
-                s.hw_active_sources = 0;
-                s.hw_eof_sources = 0;
-                s.hw_max_watchdog_empty_polls = 0;
-                s.hw_decode_verified = false;
-                s.active_video_backend = None;
-                s.decoded_width = 0;
-                s.decoded_height = 0;
-                s.surface_width = 0;
-                s.surface_height = 0;
-                s.vram_used_bytes = pipeline.as_ref().map(D3d11Pipeline::vram_used_bytes).unwrap_or(0);
+                if let Some(p) = pipeline.as_ref() {
+                    s.visualizer_shader_ready = p.visualizer_pass.is_some();
+                    s.text_rasterizer_ready = p.text_rasterizer_ready();
+                    s.vram_used_bytes = p.vram_used_bytes();
+                } else {
+                    s.visualizer_shader_ready = false;
+                    s.text_rasterizer_ready = false;
+                    s.vram_used_bytes = 0;
+                }
                 s.last_error = None;
             }
         }
@@ -5056,14 +5834,7 @@ mod win_impl {
                                 if !unsafe { IsWindow(existing).as_bool() } {
                                     if let Some(p) = pipeline.as_mut() {
                                         p.detach_swapchain();
-                                        p.clear_layer_textures();
-                                        p.release_external_io();
-                                        p.release_preview_mirror();
-                                        p.release_visualizer_pass();
-                                        p.release_mapping_pass();
-                                        p.release_text_pass();
                                     }
-                                    layer_clocks.clear();
                                     hwnd = None;
                                     lifecycle.handle_hwnd_invalidated();
                                 }
@@ -5092,21 +5863,38 @@ mod win_impl {
                                             let txt_ready = p.text_rasterizer_ready();
                                             let txt_err = p.text_error();
                                             if plan.was_hidden {
-                                                // Clear any previous session's frame before revealing.
-                                                p.has_frame = false;
-                                                let _ = p.render_and_present(
-                                                    true,
-                                                    false,
-                                                    params,
-                                                    &[],
-                                                    &[],
-                                                    &output_mapping,
-                                                    &external_io_cfg,
-                                                    &PreviewMirrorConfig::default(),
-                                                    &preview_encoder,
-                                                    false,
-                                                    0,
-                                                );
+                                                // Present the live warm frame immediately before revealing (zero black flash).
+                                                let _ = if use_multi_layer {
+                                                    p.render_layers_and_present(
+                                                        blackout,
+                                                        flash_active,
+                                                        &layer_bindings,
+                                                        &visualizer_layers,
+                                                        &text_layers,
+                                                        &output_mapping,
+                                                        &external_io_cfg,
+                                                        &PreviewMirrorConfig::default(),
+                                                        &preview_encoder,
+                                                        false,
+                                                        0,
+                                                        true,
+                                                    )
+                                                } else {
+                                                    p.render_and_present(
+                                                        blackout,
+                                                        flash_active,
+                                                        params,
+                                                        &visualizer_layers,
+                                                        &text_layers,
+                                                        &output_mapping,
+                                                        &external_io_cfg,
+                                                        &PreviewMirrorConfig::default(),
+                                                        &preview_encoder,
+                                                        false,
+                                                        0,
+                                                        true,
+                                                    )
+                                                };
                                             }
                                             if plan.needs_reposition || plan.was_hidden {
                                                 show_output_noactivate(
@@ -5119,10 +5907,12 @@ mod win_impl {
                                                 );
                                             }
                                             ready = p.swap_chain.is_some();
-                                            set_native_d3d11_active(ready);
+                                            set_native_d3d11_active(true);
                                             if let Ok(mut s) = status.lock() {
                                                 s.swapchain_active = ready;
                                                 s.output_hwnd_active = ready;
+                                                s.offscreen_active = true;
+                                                s.preview_surface_active = p.is_preview_surface_visible();
                                                 s.width = p.width;
                                                 s.height = p.height;
                                                 s.presented_fps = 0.0;
@@ -5160,20 +5950,37 @@ mod win_impl {
                                                     let viz_err = p.visualizer_init_error.clone();
                                                     let txt_ready = p.text_rasterizer_ready();
                                                     let txt_err = p.text_error();
-                                                    p.has_frame = false;
-                                                    let _ = p.render_and_present(
-                                                        true,
-                                                        false,
-                                                        params,
-                                                        &[],
-                                                        &[],
-                                                        &output_mapping,
-                                                        &external_io_cfg,
-                                                        &PreviewMirrorConfig::default(),
-                                                        &preview_encoder,
-                                                        false,
-                                                        0,
-                                                    );
+                                                    let _ = if use_multi_layer {
+                                                        p.render_layers_and_present(
+                                                            blackout,
+                                                            flash_active,
+                                                            &layer_bindings,
+                                                            &visualizer_layers,
+                                                            &text_layers,
+                                                            &output_mapping,
+                                                            &external_io_cfg,
+                                                            &PreviewMirrorConfig::default(),
+                                                            &preview_encoder,
+                                                            false,
+                                                            0,
+                                                            true,
+                                                        )
+                                                    } else {
+                                                        p.render_and_present(
+                                                            blackout,
+                                                            flash_active,
+                                                            params,
+                                                            &visualizer_layers,
+                                                            &text_layers,
+                                                            &output_mapping,
+                                                            &external_io_cfg,
+                                                            &PreviewMirrorConfig::default(),
+                                                            &preview_encoder,
+                                                            false,
+                                                            0,
+                                                            true,
+                                                        )
+                                                    };
                                                     show_output_noactivate(
                                                         h,
                                                         x,
@@ -5186,6 +5993,8 @@ mod win_impl {
                                                     if let Ok(mut s) = status.lock() {
                                                         s.swapchain_active = true;
                                                         s.output_hwnd_active = true;
+                                                        s.offscreen_active = true;
+                                                        s.preview_surface_active = p.is_preview_surface_visible();
                                                         s.width = p.width;
                                                         s.height = p.height;
                                                         s.presented_fps = 0.0;
@@ -5381,7 +6190,15 @@ mod win_impl {
                                     .then_with(|| a.layer_id.cmp(&b.layer_id))
                             });
                             visualizer_layers = layers;
-                            if lifecycle.visible {
+                            let preview_vis = pipeline
+                                .as_ref()
+                                .map(D3d11Pipeline::is_preview_surface_visible)
+                                .unwrap_or(false);
+                            if should_render_tick(
+                                lifecycle.visible,
+                                preview_mirror_cfg.enabled,
+                                preview_vis,
+                            ) {
                                 dirty = true;
                             }
                         }
@@ -5392,7 +6209,15 @@ mod win_impl {
                                     .then_with(|| a.layer_id.cmp(&b.layer_id))
                             });
                             text_layers = layers;
-                            if lifecycle.visible {
+                            let preview_vis = pipeline
+                                .as_ref()
+                                .map(D3d11Pipeline::is_preview_surface_visible)
+                                .unwrap_or(false);
+                            if should_render_tick(
+                                lifecycle.visible,
+                                preview_mirror_cfg.enabled,
+                                preview_vis,
+                            ) {
                                 dirty = true;
                                 force_mirror_capture = true;
                             }
@@ -5405,7 +6230,15 @@ mod win_impl {
                             if let Ok(mut s) = status.lock() {
                                 s.loop_mode = mode;
                             }
-                            if lifecycle.visible {
+                            let preview_vis = pipeline
+                                .as_ref()
+                                .map(D3d11Pipeline::is_preview_surface_visible)
+                                .unwrap_or(false);
+                            if should_render_tick(
+                                lifecycle.visible,
+                                preview_mirror_cfg.enabled,
+                                preview_vis,
+                            ) {
                                 dirty = true;
                             }
                         }
@@ -5566,15 +6399,138 @@ mod win_impl {
                         PresenterCommand::SetPreviewMirror(cfg) => {
                             let was_enabled = preview_mirror_cfg.enabled;
                             preview_mirror_cfg = cfg;
+                            let preview_vis = pipeline
+                                .as_ref()
+                                .map(D3d11Pipeline::is_preview_surface_visible)
+                                .unwrap_or(false);
                             if !preview_mirror_cfg.enabled {
                                 if let Some(p) = pipeline.as_mut() {
                                     p.release_preview_mirror();
                                 }
                                 preview_encoder.clear();
                                 force_mirror_capture = false;
-                            } else if !was_enabled && lifecycle.visible {
+                            } else if !was_enabled
+                                && should_render_tick(lifecycle.visible, true, preview_vis)
+                            {
                                 dirty = true;
                                 force_mirror_capture = true;
+                            }
+                        }
+                        PresenterCommand::EnsureEngine => {
+                            if pipeline.is_none() {
+                                match D3d11Pipeline::new(compute_mode) {
+                                    Ok(p) => {
+                                        set_native_d3d11_active(true);
+                                        if let Ok(mut s) = status.lock() {
+                                            s.device_created = true;
+                                            s.offscreen_active = true;
+                                            s.adapter_name = Some(p.adapter_name.clone());
+                                            s.gpu_class = Some(p.gpu_class);
+                                            s.is_hardware_adapter = p.is_hardware;
+                                            s.video_support_enabled = p.video_support_enabled;
+                                            s.nv12_srv_supported = p.nv12_srv_supported;
+                                            s.visualizer_shader_ready = p.visualizer_pass.is_some();
+                                            s.visualizer_error = p.visualizer_init_error.clone();
+                                            s.text_rasterizer_ready = p.text_rasterizer_ready();
+                                            s.text_error = p.text_error();
+                                            s.last_error = None;
+                                        }
+                                        pipeline = Some(p);
+                                        dirty = true;
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.device_created = false;
+                                            s.offscreen_active = false;
+                                            s.last_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PresenterCommand::AttachPreviewSurface { parent_hwnd, rect } => {
+                            if pipeline.is_none() {
+                                match D3d11Pipeline::new(compute_mode) {
+                                    Ok(p) => {
+                                        set_native_d3d11_active(true);
+                                        if let Ok(mut s) = status.lock() {
+                                            s.device_created = true;
+                                            s.offscreen_active = true;
+                                            s.adapter_name = Some(p.adapter_name.clone());
+                                            s.gpu_class = Some(p.gpu_class);
+                                            s.is_hardware_adapter = p.is_hardware;
+                                            s.video_support_enabled = p.video_support_enabled;
+                                            s.nv12_srv_supported = p.nv12_srv_supported;
+                                            s.visualizer_shader_ready = p.visualizer_pass.is_some();
+                                            s.visualizer_error = p.visualizer_init_error.clone();
+                                            s.text_rasterizer_ready = p.text_rasterizer_ready();
+                                            s.text_error = p.text_error();
+                                            s.last_error = None;
+                                        }
+                                        pipeline = Some(p);
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.device_created = false;
+                                            s.offscreen_active = false;
+                                            s.preview_surface_active = false;
+                                            s.preview_surface_error = Some(err.clone());
+                                            s.last_error = Some(err);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(p) = pipeline.as_mut() {
+                                match p.attach_preview_surface(parent_hwnd, rect) {
+                                    Ok(()) => {
+                                        let vis = p.is_preview_surface_visible();
+                                        if let Ok(mut s) = status.lock() {
+                                            s.preview_surface_active = vis;
+                                            s.preview_surface_error = None;
+                                        }
+                                        if vis {
+                                            dirty = true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.preview_surface_active = false;
+                                            s.preview_surface_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PresenterCommand::UpdatePreviewSurfaceRect(rect) => {
+                            if let Some(p) = pipeline.as_mut() {
+                                match p.update_preview_surface_rect(rect) {
+                                    Ok(changed) => {
+                                        let vis = p.is_preview_surface_visible();
+                                        if let Ok(mut s) = status.lock() {
+                                            s.preview_surface_active = vis;
+                                            s.preview_surface_error = None;
+                                        }
+                                        if changed && vis {
+                                            dirty = true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.preview_surface_active = false;
+                                            s.preview_surface_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        PresenterCommand::DetachPreviewSurface => {
+                            if let Some(p) = pipeline.as_mut() {
+                                p.release_preview_surface();
+                            }
+                            if let Ok(mut s) = status.lock() {
+                                s.preview_surface_active = false;
+                                s.preview_surface_error = None;
                             }
                         }
                         PresenterCommand::SetComputeMode(new_mode) => {
@@ -5583,13 +6539,7 @@ mod win_impl {
                                 if let Some(mut old_p) = pipeline.take() {
                                     let prev_w = old_p.width.max(320);
                                     let prev_h = old_p.height.max(180);
-                                    old_p.clear_layer_textures();
-                                    old_p.release_external_io();
-                                    old_p.release_preview_mirror();
-                                    old_p.release_visualizer_pass();
-                                    old_p.release_mapping_pass();
-                                    old_p.release_text_pass();
-                                    old_p.detach_swapchain();
+                                    old_p.release_all_gpu_resources();
                                     drop(old_p);
                                     match D3d11Pipeline::new(new_mode) {
                                         Ok(mut new_p) => {
@@ -5601,11 +6551,14 @@ mod win_impl {
                                                 match new_p.attach_hwnd(h, prev_w, prev_h) {
                                                     Ok(()) => {
                                                         let active = lifecycle.visible;
-                                                        set_native_d3d11_active(active);
+                                                        set_native_d3d11_active(true);
                                                         if let Ok(mut s) = status.lock() {
                                                             s.device_created = true;
-                                                            s.swapchain_active = active;
+                                                            s.swapchain_active = true;
                                                             s.output_hwnd_active = active;
+                                                            s.offscreen_active = true;
+                                                            s.preview_surface_active = false;
+                                                            s.preview_surface_error = None;
                                                             s.adapter_name =
                                                                 Some(new_p.adapter_name.clone());
                                                             s.gpu_class = Some(new_p.gpu_class);
@@ -5653,6 +6606,9 @@ mod win_impl {
                                                                 new_p.nv12_srv_supported;
                                                             s.swapchain_active = false;
                                                             s.output_hwnd_active = false;
+                                                            s.offscreen_active = true;
+                                                            s.preview_surface_active = false;
+                                                            s.preview_surface_error = None;
                                                             s.visualizer_shader_ready = false;
                                                             s.visualizer_error =
                                                                 new_p.visualizer_init_error.clone();
@@ -5673,10 +6629,13 @@ mod win_impl {
                                                     }
                                                 }
                                             } else if let Ok(mut s) = status.lock() {
-                                                set_native_d3d11_active(false);
+                                                set_native_d3d11_active(true);
                                                 s.device_created = true;
                                                 s.swapchain_active = false;
                                                 s.output_hwnd_active = false;
+                                                s.offscreen_active = true;
+                                                s.preview_surface_active = false;
+                                                s.preview_surface_error = None;
                                                 s.adapter_name = Some(new_p.adapter_name.clone());
                                                 s.gpu_class = Some(new_p.gpu_class);
                                                 s.is_hardware_adapter = new_p.is_hardware;
@@ -5710,6 +6669,9 @@ mod win_impl {
                                                 s.device_created = false;
                                                 s.swapchain_active = false;
                                                 s.output_hwnd_active = false;
+                                                s.offscreen_active = false;
+                                                s.preview_surface_active = false;
+                                                s.preview_surface_error = None;
                                                 s.visualizer_shader_ready = false;
                                                 s.text_rasterizer_ready = false;
                                                 s.spout_active = false;
@@ -5732,22 +6694,17 @@ mod win_impl {
                             }
                         }
                         PresenterCommand::CloseOutput => {
-                            // Park/hide the HWND & swapchain instead of destroying them so
-                            // re-opening does not re-trigger GPU overlay/DWM hooks or lag.
+                            // Phase 1 Always-On Engine park: hide Screen 2 HWND without tearing down
+                            // live textures, compiled shader passes, DirectWrite cache, or preview surface.
                             if let Some(ws) = window_state.as_ref() {
                                 ws.close_requested.store(false, Ordering::Release);
                             }
-                            visualizer_layers.clear();
-                            text_layers.clear();
-                            layer_clocks.clear();
                             flash_active = false;
-                            preview_encoder.clear();
                             Self::park_output_closed(
                                 hwnd,
                                 &mut pipeline,
                                 &mut lifecycle,
                                 &status,
-                                &mut dirty,
                                 &mut fps_window_presents,
                                 &mut fps_window_start,
                             );
@@ -5761,13 +6718,7 @@ mod win_impl {
                             text_layers.clear();
                             layer_clocks.clear();
                             if let Some(p) = pipeline.as_mut() {
-                                p.clear_layer_textures();
-                                p.release_external_io();
-                                p.release_preview_mirror();
-                                p.release_visualizer_pass();
-                                p.release_mapping_pass();
-                                p.release_text_pass();
-                                p.detach_swapchain();
+                                p.release_all_gpu_resources();
                             }
                             preview_encoder.shutdown();
                             drop(pipeline);
@@ -5787,6 +6738,9 @@ mod win_impl {
                                 s.ndi_error = None;
                                 s.swapchain_active = false;
                                 s.output_hwnd_active = false;
+                                s.offscreen_active = false;
+                                s.preview_surface_active = false;
+                                s.preview_surface_error = None;
                                 s.device_created = false;
                                 s.visualizer_shader_ready = false;
                                 s.text_rasterizer_ready = false;
@@ -5805,25 +6759,19 @@ mod win_impl {
                     pump_window_messages();
                     if !unsafe { IsWindow(h).as_bool() } {
                         if let Some(p) = pipeline.as_mut() {
-                            p.clear_layer_textures();
-                            p.release_external_io();
-                            p.release_preview_mirror();
-                            p.release_visualizer_pass();
-                            p.release_mapping_pass();
-                            p.release_text_pass();
                             p.detach_swapchain();
                         }
-                        preview_encoder.clear();
-                        visualizer_layers.clear();
-                        text_layers.clear();
-                        layer_clocks.clear();
                         flash_active = false;
                         hwnd = None;
                         window_state = None;
                         let was_visible = lifecycle.visible;
                         lifecycle.handle_hwnd_invalidated();
-                        dirty = false;
-                        set_native_d3d11_active(false);
+                        let engine_alive = pipeline.is_some();
+                        let preview_alive = pipeline
+                            .as_ref()
+                            .map(D3d11Pipeline::is_preview_surface_visible)
+                            .unwrap_or(false);
+                        set_native_d3d11_active(engine_alive);
                         if let Ok(mut s) = status.lock() {
                             s.spout_active = false;
                             s.spout_error = None;
@@ -5831,11 +6779,12 @@ mod win_impl {
                             s.ndi_error = None;
                             s.swapchain_active = false;
                             s.output_hwnd_active = false;
-                            s.hw_active_sources = 0;
-                            s.hw_decode_verified = false;
-                            s.hw_failed_paths.clear();
-                            s.hw_fallback_reason = None;
-                            s.vram_used_bytes = 0;
+                            s.offscreen_active = engine_alive;
+                            s.preview_surface_active = preview_alive;
+                            s.vram_used_bytes = pipeline
+                                .as_ref()
+                                .map(D3d11Pipeline::vram_used_bytes)
+                                .unwrap_or(0);
                             s.presented_fps = 0.0;
                             s.last_error = None;
                         }
@@ -5893,16 +6842,12 @@ mod win_impl {
                     .unwrap_or(false);
                 if close_requested {
                     if lifecycle.handle_user_close_request() {
-                        visualizer_layers.clear();
-                        text_layers.clear();
-                        layer_clocks.clear();
                         flash_active = false;
                         Self::park_output_closed(
                             hwnd,
                             &mut pipeline,
                             &mut lifecycle,
                             &status,
-                            &mut dirty,
                             &mut fps_window_presents,
                             &mut fps_window_start,
                         );
@@ -5912,12 +6857,29 @@ mod win_impl {
                     }
                 }
 
-                // While parked/hidden, consume zero CPU/GPU on frame decoding/uploading.
-                if !lifecycle.visible {
+                // Always-on engine: continue decoding/compositing whenever Screen 2 is visible
+                // OR either Preview Surface (zero-copy child HWND) or Preview Mirror is active.
+                let preview_surface_visible = pipeline
+                    .as_ref()
+                    .map(D3d11Pipeline::is_preview_surface_visible)
+                    .unwrap_or(false);
+                let mirror_needed =
+                    should_encode_preview_mirror(preview_mirror_cfg.enabled, preview_surface_visible);
+                let should_tick = should_render_tick(
+                    lifecycle.visible,
+                    mirror_needed,
+                    preview_surface_visible,
+                );
+                if !should_tick {
                     last_clock_tick = Instant::now();
                     thread::sleep(Duration::from_millis(32));
                     continue;
                 }
+                let effective_mirror_cfg = if mirror_needed {
+                    preview_mirror_cfg
+                } else {
+                    PreviewMirrorConfig::default()
+                };
 
                 // Advance true wall-clock presentation timer (paused / unanchored is a no-op).
                 let now = Instant::now();
@@ -6165,8 +7127,10 @@ mod win_impl {
                     }
                 }
 
-                if dirty && hwnd.is_some() {
+                let present_output = lifecycle.visible && hwnd.is_some();
+                if dirty && should_tick {
                     if let Some(p) = pipeline.as_mut() {
+                        let sync_interval = if present_output { 1 } else { 0 };
                         let present_res = if use_multi_layer {
                             p.render_layers_and_present(
                                 blackout,
@@ -6176,10 +7140,11 @@ mod win_impl {
                                 &text_layers,
                                 &output_mapping,
                                 &external_io_cfg,
-                                &preview_mirror_cfg,
+                                &effective_mirror_cfg,
                                 &preview_encoder,
                                 force_mirror_capture,
-                                1,
+                                sync_interval,
+                                present_output,
                             )
                         } else {
                             p.render_and_present(
@@ -6190,29 +7155,35 @@ mod win_impl {
                                 &text_layers,
                                 &output_mapping,
                                 &external_io_cfg,
-                                &preview_mirror_cfg,
+                                &effective_mirror_cfg,
                                 &preview_encoder,
                                 force_mirror_capture,
-                                1,
+                                sync_interval,
+                                present_output,
                             )
                         };
                         let txt_ready = p.text_rasterizer_ready();
                         let txt_err = p.text_error();
                         let io_state = p.external_io_runtime_state();
+                        let preview_now_visible = p.is_preview_surface_visible();
                         match present_res {
-                            Ok(mirror_captured) => {
+                            Ok((mirror_captured, preview_err)) => {
                                 dirty = false;
-                                if force_mirror_capture && mirror_captured {
+                                if force_mirror_capture && (!mirror_needed || mirror_captured) {
                                     force_mirror_capture = false;
                                 }
                                 recovery.record_healthy_frame();
-                                fps_window_presents = fps_window_presents.saturating_add(1);
-                                let win_elapsed = fps_window_start.elapsed().as_secs_f64();
-                                let updated_fps = if win_elapsed >= 0.5 {
-                                    let fps = (fps_window_presents as f64) / win_elapsed;
-                                    fps_window_start = Instant::now();
-                                    fps_window_presents = 0;
-                                    Some(fps)
+                                let updated_fps = if present_output {
+                                    fps_window_presents = fps_window_presents.saturating_add(1);
+                                    let win_elapsed = fps_window_start.elapsed().as_secs_f64();
+                                    if win_elapsed >= 0.5 {
+                                        let fps = (fps_window_presents as f64) / win_elapsed;
+                                        fps_window_start = Instant::now();
+                                        fps_window_presents = 0;
+                                        Some(fps)
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 };
@@ -6225,6 +7196,13 @@ mod win_impl {
                                 let hw_reason = p.hw_fallback_reason_snapshot();
                                 if let Ok(mut s) = status.lock() {
                                     s.presented_frames = s.presented_frames.saturating_add(1);
+                                    s.offscreen_active = true;
+                                    s.preview_surface_active = preview_now_visible;
+                                    if preview_err.is_some() {
+                                        s.preview_surface_error = preview_err;
+                                    } else if preview_now_visible {
+                                        s.preview_surface_error = None;
+                                    }
                                     s.text_rasterizer_ready = txt_ready;
                                     s.text_error = txt_err;
                                     s.spout_active = io_state.spout_active;
@@ -6267,15 +7245,9 @@ mod win_impl {
                                             err, recovery.attempts
                                         ));
                                     }
-                                    p.clear_layer_textures();
                                     #[cfg(feature = "d3d11va-mf")]
                                     p.record_hw_device_lost();
-                                    p.release_external_io();
-                                    p.release_preview_mirror();
-                                    p.release_visualizer_pass();
-                                    p.release_mapping_pass();
-                                    p.release_text_pass();
-                                    p.detach_swapchain();
+                                    p.release_all_gpu_resources();
                                     preview_encoder.clear();
                                     pipeline = None;
                                     let mut cancelled_during_backoff = false;
@@ -6295,7 +7267,6 @@ mod win_impl {
                                                 &mut pipeline,
                                                 &mut lifecycle,
                                                 &status,
-                                                &mut dirty,
                                                 &mut fps_window_presents,
                                                 &mut fps_window_start,
                                             );
@@ -6354,7 +7325,6 @@ mod win_impl {
                                                     &mut pipeline,
                                                     &mut lifecycle,
                                                     &status,
-                                                    &mut dirty,
                                                     &mut fps_window_presents,
                                                     &mut fps_window_start,
                                                 );
@@ -6458,21 +7428,17 @@ mod win_impl {
                                     dirty = false;
                                     set_native_d3d11_active(false);
                                     if device_lost {
-                                        p.clear_layer_textures();
                                         #[cfg(feature = "d3d11va-mf")]
                                         p.record_hw_device_lost();
-                                        p.release_external_io();
-                                        p.release_preview_mirror();
-                                        p.release_visualizer_pass();
-                                        p.release_mapping_pass();
-                                        p.release_text_pass();
-                                        p.detach_swapchain();
+                                        p.release_all_gpu_resources();
                                         preview_encoder.clear();
                                         pipeline = None;
                                     }
                                     if let Ok(mut s) = status.lock() {
                                         if device_lost {
                                             s.device_created = false;
+                                            s.offscreen_active = false;
+                                            s.preview_surface_active = false;
                                             s.visualizer_shader_ready = false;
                                             s.text_rasterizer_ready = false;
                                             s.spout_active = false;
@@ -6495,7 +7461,7 @@ mod win_impl {
                     }
                 } else {
                     let mut pending_mirror = false;
-                    if preview_mirror_cfg.enabled {
+                    if mirror_needed {
                         if let Some(p) = pipeline.as_mut() {
                             pending_mirror = p.flush_pending_preview_mirror(&preview_encoder);
                         }
@@ -6506,12 +7472,19 @@ mod win_impl {
                     } else {
                         clock.is_playing()
                     };
-                    let wait = match hwnd {
-                        Some(h) if unsafe { IsIconic(h).as_bool() } => 32,
-                        Some(_) if pending_mirror => 8,
-                        Some(_) if !any_playing => 32,
-                        Some(_) => sleep_ms,
-                        None => 32,
+                    let output_iconic = hwnd
+                        .map(|h| unsafe { IsIconic(h).as_bool() })
+                        .unwrap_or(false);
+                    let wait = if !should_tick && !pending_mirror {
+                        32
+                    } else if output_iconic && !preview_surface_visible && !mirror_needed {
+                        32
+                    } else if pending_mirror {
+                        8
+                    } else if !any_playing {
+                        32
+                    } else {
+                        sleep_ms
                     };
                     frame_timer.sleep_ms(wait);
                 }
@@ -7128,20 +8101,97 @@ mod tests {
         same.opacity = 1.0 - 1e-5;
         assert!(!layer_params_visually_differ(&base, &same));
 
-        let mut diff_fit = base;
-        diff_fit.cover = true;
-        assert!(layer_params_visually_differ(&base, &diff_fit));
+        let checks: Vec<(&str, LayerRenderParams)> = vec![
+            ("opacity", LayerRenderParams { opacity: 0.8, ..base }),
+            ("brightness", LayerRenderParams { brightness: 1.2, ..base }),
+            ("contrast", LayerRenderParams { contrast: 1.3, ..base }),
+            ("saturation", LayerRenderParams { saturation: 0.5, ..base }),
+            ("invert", LayerRenderParams { invert: true, ..base }),
+            ("mirror_x", LayerRenderParams { mirror_x: true, ..base }),
+            ("cover", LayerRenderParams { cover: true, ..base }),
+            ("blend_mode", LayerRenderParams { blend_mode: 2, ..base }),
+            ("offset_x", LayerRenderParams { offset_x: 0.25, ..base }),
+            ("offset_y", LayerRenderParams { offset_y: -0.25, ..base }),
+            ("scale_x", LayerRenderParams { scale_x: 1.5, ..base }),
+            ("scale_y", LayerRenderParams { scale_y: 0.75, ..base }),
+            ("rotation_rad", LayerRenderParams { rotation_rad: 0.4, ..base }),
+            ("hue_shift_rad", LayerRenderParams { hue_shift_rad: 0.5, ..base }),
+            ("vignette", LayerRenderParams { vignette: 0.6, ..base }),
+            ("rgb_split", LayerRenderParams { rgb_split: 0.015, ..base }),
+            ("blur_px", LayerRenderParams { blur_px: 4.0, ..base }),
+            ("wipe_x", LayerRenderParams { wipe_x: 0.5, ..base }),
+        ];
+        assert_eq!(checks.len(), 18);
+        for (name, mutated) in checks {
+            assert!(
+                layer_params_visually_differ(&base, &mutated),
+                "expected layer_params_visually_differ to detect change in {name}"
+            );
+        }
+    }
 
-        let mut diff_fx = base;
-        diff_fx.hue_shift_rad = 0.5;
-        assert!(layer_params_visually_differ(&base, &diff_fx));
+    #[test]
+    fn preview_surface_rect_sanitizes_clamps_and_scales_dpi() {
+        let nan_rect = PreviewSurfaceRect {
+            x: -50_000,
+            y: 40_000,
+            width: 9_999,
+            height: 1,
+            visible: true,
+            dpi_scale: f32::NAN,
+        };
+        let sanitized = nan_rect.sanitized();
+        assert_eq!(sanitized.x, -16_384);
+        assert_eq!(sanitized.y, 16_384);
+        assert_eq!(sanitized.width, 4096);
+        assert_eq!(sanitized.height, 1);
+        assert!(!sanitized.visible);
+        assert_eq!(sanitized.dpi_scale, 1.0);
+        assert!(!nan_rect.is_usable());
 
-        let mut diff_blend = base;
-        diff_blend.blend_mode = 2;
-        assert!(layer_params_visually_differ(&base, &diff_blend));
+        let valid = PreviewSurfaceRect {
+            x: 100,
+            y: 50,
+            width: 480,
+            height: 270,
+            visible: true,
+            dpi_scale: 1.5,
+        };
+        assert!(valid.is_usable());
+        assert_eq!(valid.physical_bounds(), (150, 75, 720, 405));
+    }
 
-        let mut diff_opacity = base;
-        diff_opacity.opacity = 0.8;
-        assert!(layer_params_visually_differ(&base, &diff_opacity));
+    #[test]
+    fn always_on_engine_tick_and_mirror_encode_decisions_are_truthful() {
+        assert!(!should_render_tick(false, false, false));
+        assert!(should_render_tick(true, false, false));
+        assert!(should_render_tick(false, true, false));
+        assert!(should_render_tick(false, false, true));
+
+        // Healthy native child HWND disables CPU JPEG readback completely.
+        assert!(should_encode_preview_mirror(true, false));
+        assert!(!should_encode_preview_mirror(true, true));
+        assert!(!should_encode_preview_mirror(false, false));
+
+        // Coalescing queue deduplicates UpdatePreviewSurfaceRect while keeping Attach/Detach critical.
+        assert!(!is_critical_presenter_command(
+            &PresenterCommand::UpdatePreviewSurfaceRect(PreviewSurfaceRect::default())
+        ));
+        assert!(is_critical_presenter_command(&PresenterCommand::DetachPreviewSurface));
+        assert!(is_critical_presenter_command(&PresenterCommand::AttachPreviewSurface {
+            parent_hwnd: 1,
+            rect: PreviewSurfaceRect::default(),
+        }));
+    }
+
+    #[test]
+    fn compute_aspect_fit_viewport_letterboxes_and_pillarboxes_cleanly() {
+        let (x, y, w, h) = compute_aspect_fit_viewport(1920, 1080, 960, 540);
+        assert!(x.abs() < 0.5 && y.abs() < 0.5);
+        assert!((w - 960.0).abs() < 0.5 && (h - 540.0).abs() < 0.5);
+
+        let (px, py, pw, ph) = compute_aspect_fit_viewport(1920, 1080, 800, 800);
+        assert!(px.abs() < 0.5 && (py - 175.0).abs() < 0.5);
+        assert!((pw - 800.0).abs() < 0.5 && (ph - 450.0).abs() < 0.5);
     }
 }

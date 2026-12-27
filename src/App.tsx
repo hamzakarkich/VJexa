@@ -170,6 +170,7 @@ import {
   nativePickSaveProjectPath,
   nativeProbeMedia,
   nativeRendererCloseOutput,
+  nativeRendererEnsureEngine,
   nativeExpandMediaPaths,
   nativeRendererOpenOutput,
   nativeRendererSetBlackout,
@@ -407,6 +408,7 @@ function VJexaStudio() {
   const [nativeOutputActive, setNativeOutputActive] = useState(false);
   const [d3d11OutputActive, setD3d11OutputActive] = useState(false);
   const [d3d11MirrorHealthy, setD3d11MirrorHealthy] = useState(false);
+  const [d3d11PreviewSurfaceHealthy, setD3d11PreviewSurfaceHealthy] = useState(false);
   const [d3d11HwFallbackPending, setD3d11HwFallbackPending] = useState(false);
   const [d3d11HwRetryTick, setD3d11HwRetryTick] = useState(0);
   const [d3d11VisualizerReady, setD3d11VisualizerReady] = useState(false);
@@ -539,6 +541,7 @@ function VJexaStudio() {
   const [nativeAudioTick, setNativeAudioTick] = useState(0);
   const outputMetricsRef = useRef<OutputMetricsPayload | null>(null);
   const d3d11ImageFallbackRef = useRef(false);
+  const d3d11BootstrapAttemptedRef = useRef(false);
   const settingsRef = useRef<OutputSettings>(initialSettings);
   settingsRef.current = settings;
   const settingsModifiedByUserRef = useRef(false);
@@ -995,39 +998,50 @@ function VJexaStudio() {
         outputMetricsRef.current = null;
         const wasD3d11 = d3d11OutputActiveRef.current;
         outputControllerRef.current.clearPending();
-        d3d11IpcQueueRef.current.invalidate();
         nativeOutputActiveRef.current = false;
-        d3d11OutputActiveRef.current = false;
-        d3d11VisualizerReadyRef.current = false;
-        d3d11VisualizerHadLayersRef.current = false;
-        d3d11VisualizerLastSentAtRef.current = 0;
-        d3d11TextReadyRef.current = false;
-        d3d11TextErrorRef.current = null;
-        d3d11TextSigRef.current = '';
-        d3d11TextHadLayersRef.current = false;
-        d3d11ImageFallbackRef.current = false;
-        d3d11SyncCacheRef.current = createD3d11SyncCache();
-        d3d11MultiLayerSigRef.current = '';
-        d3d11HwFailedSigRef.current = '';
-        d3d11HwFallbackWarnedRef.current = '';
-        d3d11HwFallbackBaselineFramesRef.current = 0;
         outputOpenRef.current = false;
         setNativeOutputActive(false);
-        setD3d11OutputActive(false);
-        setD3d11HwFallbackPending(false);
-        setD3d11VisualizerReady(false);
-        setD3d11TextReady(false);
         setOutputOpen(false);
-        if (wasD3d11) {
-          void d3d11IpcQueueRef.current.enqueueForce(async () => {
-            await nativeRendererSyncVisualizers([]);
-            await nativeRendererSyncTextLayers([]);
-            await nativeStopMultiLayers();
-            await nativeEngineControl({ type: 'stop' });
-            await nativeSetPreferredMediaBackend('webview2-html5');
-          });
+        if (
+          wasD3d11 &&
+          settingsRef.current.outputEngine === 'd3d11' &&
+          !d3d11ImageFallbackRef.current
+        ) {
+          // Phase 1: keep always-on D3D11 engine, textures, visualizers, text, and WASAPI audio alive
+          // so Preview stays 1:1 native and Output Screen 2 re-opens instantaneously.
+          showStatus('Output window closed', 2500);
+        } else {
+          d3d11IpcQueueRef.current.invalidate();
+          d3d11OutputActiveRef.current = false;
+          d3d11VisualizerReadyRef.current = false;
+          d3d11VisualizerHadLayersRef.current = false;
+          d3d11VisualizerLastSentAtRef.current = 0;
+          d3d11TextReadyRef.current = false;
+          d3d11TextErrorRef.current = null;
+          d3d11TextSigRef.current = '';
+          d3d11TextHadLayersRef.current = false;
+          d3d11ImageFallbackRef.current = false;
+          d3d11SyncCacheRef.current = createD3d11SyncCache();
+          d3d11MultiLayerSigRef.current = '';
+          d3d11HwFailedSigRef.current = '';
+          d3d11HwFallbackWarnedRef.current = '';
+          d3d11HwFallbackBaselineFramesRef.current = 0;
+          setD3d11OutputActive(false);
+          setD3d11PreviewSurfaceHealthy(false);
+          setD3d11HwFallbackPending(false);
+          setD3d11VisualizerReady(false);
+          setD3d11TextReady(false);
+          if (wasD3d11) {
+            void d3d11IpcQueueRef.current.enqueueForce(async () => {
+              await nativeRendererSyncVisualizers([]);
+              await nativeRendererSyncTextLayers([]);
+              await nativeStopMultiLayers();
+              await nativeEngineControl({ type: 'stop' });
+              await nativeSetPreferredMediaBackend('webview2-html5');
+            });
+          }
+          showStatus('Output window closed', 2500);
         }
-        showStatus('Output window closed', 2500);
       }
     });
 
@@ -1087,6 +1101,15 @@ function VJexaStudio() {
           }
           const health = classifyD3d11HealthStatus(rStatus);
           if (health === 'healthy') {
+            if (outputOpenRef.current && rStatus && !rStatus.outputHwndActive) {
+              // Screen 2 was parked externally (e.g. Alt+F4 / close button) while offscreen engine stayed alive.
+              outputMetricsRef.current = null;
+              nativeOutputActiveRef.current = false;
+              outputOpenRef.current = false;
+              setNativeOutputActive(false);
+              setOutputOpen(false);
+              showStatus('Output window closed', 2500);
+            }
             const nextVizReady = Boolean(rStatus?.visualizerShaderReady);
             if (nextVizReady !== d3d11VisualizerReadyRef.current) {
               d3d11VisualizerReadyRef.current = nextVizReady;
@@ -1160,6 +1183,7 @@ function VJexaStudio() {
             d3d11TextSigRef.current = '';
             d3d11TextHadLayersRef.current = false;
             setD3d11OutputActive(false);
+            setD3d11PreviewSurfaceHealthy(false);
             setD3d11HwFallbackPending(false);
             setD3d11VisualizerReady(false);
             setD3d11TextReady(false);
@@ -1259,9 +1283,18 @@ function VJexaStudio() {
           d3d11TextSigRef.current = '';
           d3d11TextHadLayersRef.current = false;
           setD3d11OutputActive(false);
+          setD3d11PreviewSurfaceHealthy(false);
           setD3d11HwFallbackPending(false);
           setD3d11VisualizerReady(false);
           setD3d11TextReady(false);
+          if (!outputOpenRef.current) {
+            // Headless preview engine stepped aside for a non-native layer without popping Output Screen 2.
+            showStatus(
+              `Direct3D 11 paused for ${reasonLabel} — Preview using WebView2`,
+              5000
+            );
+            return;
+          }
           const opened = await nativeOpenOutputWindow(
             targetMonitorId,
             outW,
@@ -1621,10 +1654,76 @@ function VJexaStudio() {
     !hasVisibleCameraLayer &&
     !hasNonNativeD3d11VideoLayer(layers);
 
-  // Suspend redundant local WebView2 <video> decode only while the D3D11 mirror is actively healthy
-  // AND we will not silence an unmuted playing video whose audio is not owned by native WASAPI.
+  // Phase 1/2: Warm up the always-on headless D3D11 engine on Tauri Windows startup so
+  // Preview runs natively (exact HLSL FX parity + zero-JPEG child HWND) even before
+  // Output Screen 2 is opened once. Gracefully skips non-Windows or unsupported GPUs.
   useEffect(() => {
-    if (!previewMirrorEligible || !d3d11MirrorHealthy) {
+    if (!isTauriRuntime()) return;
+    if (settings.outputEngine !== 'd3d11') return;
+    if (d3d11OutputActive || d3d11ImageFallbackRef.current || d3d11BootstrapAttemptedRef.current) {
+      return;
+    }
+    const activeLayers = engine.getLayers();
+    if (
+      hasNonNativeD3d11ImageLayer(activeLayers) ||
+      hasNonNativeD3d11VideoLayer(activeLayers) ||
+      hasVisibleCameraLayer
+    ) {
+      return;
+    }
+    let cancelled = false;
+    d3d11BootstrapAttemptedRef.current = true;
+    void (async () => {
+      try {
+        await nativeSetPreferredMediaBackend('native-ffmpeg-d3d11');
+        const started = await nativeRendererEnsureEngine();
+        if (!started || cancelled) return;
+        let rStatus = await nativeGetRendererStatus();
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          if (
+            cancelled ||
+            !rStatus ||
+            !rStatus.d3d11Compiled ||
+            rStatus.lastError ||
+            (rStatus.deviceCreated && (rStatus.offscreenActive || rStatus.swapchainActive))
+          ) {
+            break;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 60));
+          rStatus = await nativeGetRendererStatus();
+        }
+        if (cancelled) return;
+        if (
+          rStatus?.d3d11Compiled &&
+          rStatus.deviceCreated &&
+          (rStatus.offscreenActive || rStatus.swapchainActive) &&
+          !rStatus.lastError &&
+          settingsRef.current.outputEngine === 'd3d11'
+        ) {
+          d3d11OutputActiveRef.current = true;
+          d3d11VisualizerReadyRef.current = Boolean(rStatus.visualizerShaderReady);
+          d3d11TextReadyRef.current = Boolean(rStatus.textRasterizerReady);
+          d3d11TextErrorRef.current = rStatus.textError ?? null;
+          setD3d11OutputActive(true);
+          setD3d11VisualizerReady(Boolean(rStatus.visualizerShaderReady));
+          setD3d11TextReady(Boolean(rStatus.textRasterizerReady));
+        } else {
+          await nativeSetPreferredMediaBackend('webview2-html5').catch(() => {});
+        }
+      } catch {
+        await nativeSetPreferredMediaBackend('webview2-html5').catch(() => {});
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.outputEngine, d3d11OutputActive, hasVisibleCameraLayer, engine]);
+
+  // Suspend redundant local WebView2 <video> decode only while the D3D11 native preview surface
+  // or JPEG mirror is actively healthy AND we will not silence an unmuted playing video whose audio
+  // is not owned by native WASAPI.
+  useEffect(() => {
+    if (!previewMirrorEligible || (!d3d11MirrorHealthy && !d3d11PreviewSurfaceHealthy)) {
       engine.setMirroredLayerSuspend([]);
       return;
     }
@@ -1642,6 +1741,7 @@ function VJexaStudio() {
   }, [
     previewMirrorEligible,
     d3d11MirrorHealthy,
+    d3d11PreviewSurfaceHealthy,
     layers,
     masterVolume,
     masterMute,
@@ -4090,8 +4190,11 @@ function VJexaStudio() {
       } else if (activeSettings.outputEngine === 'd3d11' && nonNativeVideoVisible) {
         d3d11FallbackReason = 'non-local or URL-only video layers use WebView2 Output';
       } else if (activeSettings.outputEngine === 'd3d11') {
+        const wasWarm = d3d11OutputActiveRef.current && !d3d11ImageFallbackRef.current;
         try {
-          await nativeSetPreferredMediaBackend('native-ffmpeg-d3d11');
+          if (!wasWarm) {
+            await nativeSetPreferredMediaBackend('native-ffmpeg-d3d11');
+          }
           await nativeRendererOpenOutput(
             targetMonitorId,
             activeSettings.width,
@@ -4107,7 +4210,7 @@ function VJexaStudio() {
               !rStatus ||
               !rStatus.d3d11Compiled ||
               rStatus.lastError ||
-              (rStatus.deviceCreated && rStatus.swapchainActive)
+              (rStatus.deviceCreated && rStatus.swapchainActive && rStatus.outputHwndActive)
             ) {
               break;
             }
@@ -4125,19 +4228,21 @@ function VJexaStudio() {
             (!audioLayerVisible || vizReady) &&
             (!textLayerVisible || textReady)
           ) {
-            d3d11SyncCacheRef.current = createD3d11SyncCache();
-            d3d11MultiLayerSigRef.current = '';
-            d3d11HwFailedSigRef.current = '';
-            d3d11HwFallbackWarnedRef.current = '';
-            d3d11HwFallbackBaselineFramesRef.current = 0;
-            d3d11IpcQueueRef.current.invalidate();
+            if (!wasWarm) {
+              d3d11SyncCacheRef.current = createD3d11SyncCache();
+              d3d11MultiLayerSigRef.current = '';
+              d3d11HwFailedSigRef.current = '';
+              d3d11HwFallbackWarnedRef.current = '';
+              d3d11HwFallbackBaselineFramesRef.current = 0;
+              d3d11IpcQueueRef.current.invalidate();
+              d3d11VisualizerHadLayersRef.current = false;
+              d3d11VisualizerLastSentAtRef.current = 0;
+              d3d11TextSigRef.current = '';
+              d3d11TextHadLayersRef.current = false;
+            }
             d3d11OutputActiveRef.current = true;
             d3d11VisualizerReadyRef.current = vizReady;
-            d3d11VisualizerHadLayersRef.current = false;
-            d3d11VisualizerLastSentAtRef.current = 0;
             d3d11TextReadyRef.current = textReady;
-            d3d11TextSigRef.current = '';
-            d3d11TextHadLayersRef.current = false;
             nativeOutputActiveRef.current = true;
             outputOpenRef.current = true;
             setD3d11OutputActive(true);
@@ -4256,9 +4361,33 @@ function VJexaStudio() {
     return true;
   }, [engine, showStatus]);
 
-  const performCloseOutput = useCallback(async (): Promise<boolean> => {
+  const performCloseOutput = useCallback(async (options?: { teardownEngine?: boolean }): Promise<boolean> => {
     let closeFailed = false;
-    if (d3d11OutputActiveRef.current) {
+    const shouldParkOnly =
+      d3d11OutputActiveRef.current &&
+      settingsRef.current.outputEngine === 'd3d11' &&
+      !d3d11ImageFallbackRef.current &&
+      !options?.teardownEngine;
+
+    if (shouldParkOnly) {
+      // Phase 1: Park Output Screen 2 HWND only — keep D3D11 pipeline, textures, decoders,
+      // visualizers, DirectWrite text, audioMod, and WASAPI audio continuously alive for
+      // instant re-open and 1:1 Preview ↔ Output FX parity.
+      try {
+        await nativeRendererCloseOutput();
+      } catch (err) {
+        closeFailed = true;
+        showStatus(
+          err instanceof Error
+            ? `Could not hide Direct3D 11 output: ${err.message}`
+            : 'Could not hide Direct3D 11 output',
+          5000
+        );
+      } finally {
+        nativeOutputActiveRef.current = false;
+        setNativeOutputActive(false);
+      }
+    } else if (d3d11OutputActiveRef.current) {
       d3d11IpcQueueRef.current.invalidate();
       try {
         await d3d11IpcQueueRef.current.enqueueForce(async () => {
@@ -4294,6 +4423,7 @@ function VJexaStudio() {
         d3d11ImageFallbackRef.current = false;
         nativeOutputActiveRef.current = false;
         setD3d11OutputActive(false);
+        setD3d11PreviewSurfaceHealthy(false);
         setD3d11HwFallbackPending(false);
         setD3d11VisualizerReady(false);
         setD3d11TextReady(false);
@@ -4456,11 +4586,14 @@ function VJexaStudio() {
           (next.outputAlwaysOnTop !== false) !== (prevSettings.outputAlwaysOnTop !== false);
         if (engineChanged) {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
+          if (next.outputEngine === 'd3d11') {
+            d3d11BootstrapAttemptedRef.current = false;
+          }
         }
         if (outputOpenRef.current) {
           if (engineChanged) {
             void (async () => {
-              await performCloseOutput();
+              await performCloseOutput({ teardownEngine: next.outputEngine !== 'd3d11' });
               await performOpenOutput(next);
             })();
           } else if (monitorChanged || sizeChanged) {
@@ -4475,6 +4608,8 @@ function VJexaStudio() {
               }
             });
           }
+        } else if (engineChanged && next.outputEngine !== 'd3d11' && d3d11OutputActiveRef.current) {
+          void performCloseOutput({ teardownEngine: true });
         }
       }
 
@@ -4956,7 +5091,7 @@ function VJexaStudio() {
   const previewConfig = useMemo(
     () =>
       resolvePreviewConfig({
-        outputOpen: outputOpen || d3d11OutputActive,
+        outputOpen,
         ecoPreviewWhileOutputOpen: settings.ecoPreviewWhileOutputOpen,
         width: settings.width,
         height: settings.height,
@@ -4964,13 +5099,25 @@ function VJexaStudio() {
       }),
     [
       outputOpen,
-      d3d11OutputActive,
       settings.ecoPreviewWhileOutputOpen,
       settings.width,
       settings.height,
       perfProfile,
     ]
   );
+
+  const previewOverlayBlocked =
+    blackout ||
+    settingsOpen ||
+    templatesOpen ||
+    midiDialogOpen ||
+    cameraDialogOpen ||
+    Boolean(pendingPermission) ||
+    Boolean(audioInputPrompt) ||
+    Boolean(dialog) ||
+    Boolean(contextMenu) ||
+    Boolean(workspaceContextMenu) ||
+    Boolean(mediaContextMenu);
 
   const deckGridRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -5979,7 +6126,10 @@ function VJexaStudio() {
                 previewFpsCap={previewConfig.fpsCap}
                 maxWidth={perfProfile.maxOutputCanvasWidth}
                 maxHeight={perfProfile.maxOutputCanvasHeight}
-                nativeMirrorActive={previewMirrorEligible}
+                nativePreviewSurfaceActive={previewMirrorEligible}
+                overlayBlocked={previewOverlayBlocked}
+                onNativePreviewSurfaceHealthChange={setD3d11PreviewSurfaceHealthy}
+                nativeMirrorActive={previewMirrorEligible && !d3d11PreviewSurfaceHealthy}
                 nativeMirrorMaxWidth={perfProfile.tier === 'low-end' ? 640 : 960}
                 nativeMirrorMaxHeight={perfProfile.tier === 'low-end' ? 360 : 540}
                 nativeMirrorFpsCap={perfProfile.tier === 'low-end' ? 15 : 30}

@@ -290,6 +290,9 @@ export interface NativeRendererDiagnostics {
   nv12SrvSupported: boolean;
   swapchainActive: boolean;
   outputHwndActive: boolean;
+  offscreenActive?: boolean;
+  previewSurfaceActive?: boolean;
+  previewSurfaceError?: string | null;
   width: number;
   height: number;
   presentedFrames: number;

@@ -238,6 +238,8 @@ export class WebGLCompositor {
   private uniforms: UniformLocations | null = null;
   private textures = new Map<string, TextureRecord>();
   private failedUploads = new Map<string, string>();
+  private failedUploadAttempts = new Map<string, number>();
+  private warnedUploadErrors = new Set<string>();
   private activeIdsScratch = new Set<string>();
   private contextLost = false;
   private ready = false;
@@ -249,6 +251,8 @@ export class WebGLCompositor {
     this.ready = false;
     this.textures.clear();
     this.failedUploads.clear();
+    this.failedUploadAttempts.clear();
+    this.warnedUploadErrors.clear();
     this.program = null;
     this.quadBuffer = null;
     this.uniforms = null;
@@ -431,14 +435,34 @@ export class WebGLCompositor {
       }
       rec.frameToken = item.frameToken;
       this.failedUploads.delete(item.id);
-    } catch {
-      // Cross-origin tainted or mid-transition frame: drop uninitialized GPU texture
-      // and remember this failing frame token to avoid per-frame upload thrashing.
+      this.failedUploadAttempts.delete(item.id);
+    } catch (err) {
+      // Cross-origin tainted or mid-transition frame: drop uninitialized GPU texture,
+      // log once per failing key, and avoid locking out valid ready video frames permanently
+      // on a single transient transition error.
       if (rec.width === 0 || rec.height === 0) {
         gl.deleteTexture(rec.texture);
         this.textures.delete(item.id);
       }
-      this.failedUploads.set(item.id, uploadKey);
+      const warnKey = `${item.id}|${uploadKey}`;
+      if (!this.warnedUploadErrors.has(warnKey)) {
+        this.warnedUploadErrors.add(warnKey);
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(`[WebGLCompositor] texture upload failed for layer "${item.id}": ${message}`);
+      }
+      const isReadyVideo =
+        typeof HTMLVideoElement !== 'undefined' &&
+        item.source instanceof HTMLVideoElement &&
+        item.source.readyState >= 2;
+      if (isReadyVideo) {
+        const nextAttempts = (this.failedUploadAttempts.get(item.id) ?? 0) + 1;
+        this.failedUploadAttempts.set(item.id, nextAttempts);
+        if (nextAttempts >= 2) {
+          this.failedUploads.set(item.id, uploadKey);
+        }
+      } else {
+        this.failedUploads.set(item.id, uploadKey);
+      }
       return null;
     }
 
@@ -575,6 +599,7 @@ export class WebGLCompositor {
     for (const id of this.failedUploads.keys()) {
       if (!activeIds.has(id)) {
         this.failedUploads.delete(id);
+        this.failedUploadAttempts.delete(id);
       }
     }
   }
@@ -596,6 +621,8 @@ export class WebGLCompositor {
     }
     this.textures.clear();
     this.failedUploads.clear();
+    this.failedUploadAttempts.clear();
+    this.warnedUploadErrors.clear();
     this.quadBuffer = null;
     this.program = null;
     this.uniforms = null;

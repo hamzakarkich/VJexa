@@ -299,14 +299,16 @@ export function classifyD3d11HealthStatus(
   status: {
     swapchainActive: boolean;
     outputHwndActive: boolean;
+    offscreenActive?: boolean;
     lastError?: string | null;
   } | null
 ): D3d11HealthState {
   if (!status) return 'healthy';
-  if (!status.swapchainActive && Boolean(status.lastError)) {
+  const engineAlive = status.swapchainActive || Boolean(status.offscreenActive);
+  if (!engineAlive && Boolean(status.lastError)) {
     return 'fatal-device-loss';
   }
-  if (!status.outputHwndActive && !status.swapchainActive && !status.lastError) {
+  if (!status.outputHwndActive && !engineAlive && !status.lastError) {
     return 'closed-externally';
   }
   return 'healthy';

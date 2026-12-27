@@ -2792,9 +2792,11 @@ export class PlaybackEngine {
       const scaleY = Number.isFinite(fxSource?.scaleY) ? clamp(fxSource!.scaleY!, 0.1, 4) : 1;
       const rotationDeg = Number.isFinite(fxSource?.rotationDeg) ? fxSource!.rotationDeg! : 0;
       const vignette = Number.isFinite(fxSource?.vignette) ? clamp(fxSource!.vignette! / 100, 0, 1) : 0;
+      const rgbSplit = Number.isFinite(fxSource?.rgbSplit) ? clamp(fxSource!.rgbSplit!, 0, 100) : 0;
       const hasTransform =
         offsetX !== 0 || offsetY !== 0 || scaleX !== 1 || scaleY !== 1 || rotationDeg !== 0;
       const hasVignette = vignette > 0.001;
+      const hasRgbSplit = rgbSplit > 0.5;
       const clampedAlpha = clamp(alpha, 0, 1);
 
       const baseScale =
@@ -2806,6 +2808,7 @@ export class PlaybackEngine {
       const drawH = mediaH * scale;
       const dx = (cw - drawW) / 2;
       const dy = (ch - drawH) / 2;
+      const splitOffsetPx = hasRgbSplit ? (rgbSplit / 100) * Math.max(2, drawW * 0.05) : 0;
 
       const needsState =
         needsWipeClip ||
@@ -2814,7 +2817,8 @@ export class PlaybackEngine {
         applyFilter ||
         mirror ||
         hasTransform ||
-        hasVignette;
+        hasVignette ||
+        hasRgbSplit;
       if (needsState) {
         ctx.save();
         if (needsWipeClip) {
@@ -2841,6 +2845,14 @@ export class PlaybackEngine {
           if (applyFilter) {
             ctx.filter = 'none';
           }
+          if (hasRgbSplit) {
+            ctx.globalCompositeOperation = 'screen';
+            ctx.globalAlpha = clampedAlpha * clamp(0.18 + (rgbSplit / 100) * 0.28, 0.18, 0.46);
+            ctx.drawImage(drawSource, -drawW / 2 + splitOffsetPx, -drawH / 2, drawW, drawH);
+            ctx.drawImage(drawSource, -drawW / 2 - splitOffsetPx, -drawH / 2, drawW, drawH);
+            ctx.globalCompositeOperation = compositeOp;
+            ctx.globalAlpha = clampedAlpha;
+          }
           if (hasVignette && typeof ctx.createRadialGradient === 'function') {
             const outerR = Math.hypot(drawW, drawH) * 0.5;
             const grad = ctx.createRadialGradient(0, 0, outerR * 0.28, 0, 0, outerR);
@@ -2853,6 +2865,14 @@ export class PlaybackEngine {
           ctx.drawImage(drawSource, dx, dy, drawW, drawH);
           if (applyFilter) {
             ctx.filter = 'none';
+          }
+          if (hasRgbSplit) {
+            ctx.globalCompositeOperation = 'screen';
+            ctx.globalAlpha = clampedAlpha * clamp(0.18 + (rgbSplit / 100) * 0.28, 0.18, 0.46);
+            ctx.drawImage(drawSource, dx + splitOffsetPx, dy, drawW, drawH);
+            ctx.drawImage(drawSource, dx - splitOffsetPx, dy, drawW, drawH);
+            ctx.globalCompositeOperation = compositeOp;
+            ctx.globalAlpha = clampedAlpha;
           }
           if (hasVignette && typeof ctx.createRadialGradient === 'function') {
             const cx = cw * 0.5;

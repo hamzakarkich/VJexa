@@ -170,6 +170,9 @@ interface RawNativeRendererStatus {
   nv12_srv_supported: boolean;
   swapchain_active: boolean;
   output_hwnd_active: boolean;
+  offscreen_active?: boolean;
+  preview_surface_active?: boolean;
+  preview_surface_error?: string | null;
   width: number;
   height: number;
   presented_frames: number;
@@ -211,6 +214,9 @@ function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDi
     nv12SrvSupported: Boolean(raw.nv12_srv_supported),
     swapchainActive: Boolean(raw.swapchain_active),
     outputHwndActive: Boolean(raw.output_hwnd_active),
+    offscreenActive: Boolean(raw.offscreen_active),
+    previewSurfaceActive: Boolean(raw.preview_surface_active),
+    previewSurfaceError: raw.preview_surface_error ?? null,
     width: raw.width ?? 0,
     height: raw.height ?? 0,
     presentedFrames: raw.presented_frames ?? 0,
@@ -588,6 +594,61 @@ export async function nativeRendererGetPreviewFrame(
     return frame;
   } catch {
     return null;
+  }
+}
+
+export interface PreviewSurfaceRectPayload {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+  dpi_scale: number;
+}
+
+export async function nativeRendererEnsureEngine(): Promise<NativeRendererDiagnostics | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    const raw = await internals.invoke<RawNativeRendererStatus>('native_renderer_ensure_engine');
+    return mapNativeRendererStatus(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeRendererAttachPreviewSurface(
+  rect: PreviewSurfaceRectPayload
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    return await internals.invoke<boolean>('native_renderer_attach_preview_surface', { rect });
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeRendererUpdatePreviewSurface(
+  rect: PreviewSurfaceRectPayload
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    await internals.invoke('native_renderer_update_preview_surface', { rect });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeRendererDetachPreviewSurface(): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('native_renderer_detach_preview_surface');
+  } catch {
+    // non-fatal preview surface detach error
   }
 }
 

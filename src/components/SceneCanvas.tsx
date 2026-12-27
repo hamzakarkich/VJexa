@@ -10,8 +10,12 @@ import {
   setMirrorEnabled,
 } from '../lib/previewMirror';
 import {
+  nativeRendererAttachPreviewSurface,
+  nativeRendererDetachPreviewSurface,
   nativeRendererGetPreviewFrame,
   nativeRendererSetPreviewMirror,
+  nativeRendererUpdatePreviewSurface,
+  type PreviewSurfaceRectPayload,
 } from '../lib/tauriBridge';
 import { WebGLCompositor } from '../lib/webglCompositor';
 
@@ -30,6 +34,11 @@ interface SceneCanvasProps {
   nativeMirrorMaxHeight?: number;
   nativeMirrorFpsCap?: number;
   onNativeMirrorHealthChange?: (healthy: boolean) => void;
+  /** Phase 2: attach a zero-JPEG native DXGI child HWND preview surface inside this viewport. */
+  nativePreviewSurfaceActive?: boolean;
+  /** When true (modal/menu/dialog/blackout overlay open), hide child HWND to avoid Win32 airspace occlusion. */
+  overlayBlocked?: boolean;
+  onNativePreviewSurfaceHealthChange?: (healthy: boolean) => void;
 }
 
 /**
@@ -58,7 +67,11 @@ export function SceneCanvas({
   nativeMirrorMaxHeight = 0,
   nativeMirrorFpsCap = 0,
   onNativeMirrorHealthChange,
+  nativePreviewSurfaceActive = false,
+  overlayBlocked = false,
+  onNativePreviewSurfaceHealthChange,
 }: SceneCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvas2dRef = useRef<HTMLCanvasElement | null>(null);
   const canvasGlRef = useRef<HTMLCanvasElement | null>(null);
   const glCompositorRef = useRef<WebGLCompositor | null>(null);
@@ -70,6 +83,13 @@ export function SceneCanvas({
   mirrorHealthCbRef.current = onNativeMirrorHealthChange;
   const mirrorStateRef = useRef(createPreviewMirrorState());
   const mirrorServingRef = useRef(false);
+  const previewSurfaceHealthCbRef = useRef(onNativePreviewSurfaceHealthChange);
+  previewSurfaceHealthCbRef.current = onNativePreviewSurfaceHealthChange;
+  const previewSurfaceServingRef = useRef(false);
+  const overlayBlockedRef = useRef(overlayBlocked);
+  overlayBlockedRef.current = overlayBlocked;
+  const lastPreviewRectSigRef = useRef('');
+  const syncPreviewRectRef = useRef<(force?: boolean) => void>(() => {});
 
   const safeW = Math.max(320, Math.min(Math.max(320, maxWidth), Math.round(width)));
   const safeH = Math.max(180, Math.min(Math.max(180, maxHeight), Math.round(height)));
@@ -80,6 +100,175 @@ export function SceneCanvas({
       glCompositorRef.current = null;
     };
   }, []);
+
+  // Phase 2: Native DXGI child HWND preview surface (zero-JPEG, 60fps).
+  // Automatically hides on overlayBlocked / document hidden and falls back cleanly
+  // to Preview Mirror / local WebGL if attach fails or returns false.
+  useEffect(() => {
+    let active = true;
+    let attached = false;
+    let rafId: number | null = null;
+
+    const notifySurfaceHealth = (healthy: boolean) => {
+      if (previewSurfaceServingRef.current === healthy) return;
+      previewSurfaceServingRef.current = healthy;
+      previewSurfaceHealthCbRef.current?.(healthy);
+      if (!healthy && active) {
+        scheduleDirtyRef.current();
+      }
+    };
+
+    const isDocHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+    const computeRect = (): PreviewSurfaceRectPayload => {
+      const el = containerRef.current;
+      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+      if (!el) {
+        return { x: 0, y: 0, width: 0, height: 0, visible: false, dpi_scale: dpr };
+      }
+      const r = el.getBoundingClientRect();
+      const rectW = Math.max(0, Math.round(r.width));
+      const rectH = Math.max(0, Math.round(r.height));
+      const visible = !overlayBlockedRef.current && !isDocHidden() && rectW >= 2 && rectH >= 2;
+      return {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: rectW,
+        height: rectH,
+        visible,
+        dpi_scale: dpr,
+      };
+    };
+
+    const rectSig = (r: PreviewSurfaceRectPayload) =>
+      `${r.x}|${r.y}|${r.width}|${r.height}|${r.visible ? 1 : 0}|${r.dpi_scale.toFixed(3)}`;
+
+    const pushRect = (force = false) => {
+      if (!active || !attached) return;
+      const next = computeRect();
+      const sig = rectSig(next);
+      if (!force && sig === lastPreviewRectSigRef.current) return;
+      lastPreviewRectSigRef.current = sig;
+      void nativeRendererUpdatePreviewSurface(next).catch(() => {
+        if (!active) return;
+        attached = false;
+        notifySurfaceHealth(false);
+      });
+    };
+
+    const scheduleRectSync = (force = false) => {
+      if (!active || !attached) return;
+      if (force) {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        pushRect(true);
+        return;
+      }
+      if (rafId !== null) return;
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          pushRect(false);
+        });
+      } else {
+        pushRect(false);
+      }
+    };
+
+    if (!nativePreviewSurfaceActive) {
+      lastPreviewRectSigRef.current = '';
+      syncPreviewRectRef.current = () => {};
+      notifySurfaceHealth(false);
+      void nativeRendererDetachPreviewSurface().catch(() => {});
+      return;
+    }
+
+    syncPreviewRectRef.current = (force = false) => {
+      scheduleRectSync(force);
+    };
+
+    const initialRect = computeRect();
+    lastPreviewRectSigRef.current = rectSig(initialRect);
+
+    let observer: ResizeObserver | null = null;
+    const onResizeOrScroll = () => scheduleRectSync(false);
+    const onVisibility = () => scheduleRectSync(true);
+
+    void nativeRendererAttachPreviewSurface(initialRect)
+      .then((ok) => {
+        if (!active) {
+          if (ok) {
+            void nativeRendererDetachPreviewSurface().catch(() => {});
+          }
+          return;
+        }
+        if (!ok) {
+          attached = false;
+          syncPreviewRectRef.current = () => {};
+          notifySurfaceHealth(false);
+          return;
+        }
+        attached = true;
+        notifySurfaceHealth(true);
+        // Sync latest bounds immediately in case layout/overlay changed while attach was in flight.
+        scheduleRectSync(true);
+        if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+          observer = new ResizeObserver(() => scheduleRectSync(false));
+          observer.observe(containerRef.current);
+        }
+        if (typeof window !== 'undefined') {
+          window.addEventListener('resize', onResizeOrScroll, { passive: true });
+          window.addEventListener('scroll', onResizeOrScroll, { passive: true, capture: true });
+        }
+        if (typeof document !== 'undefined') {
+          document.addEventListener('visibilitychange', onVisibility);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        attached = false;
+        syncPreviewRectRef.current = () => {};
+        notifySurfaceHealth(false);
+      });
+
+    return () => {
+      active = false;
+      syncPreviewRectRef.current = () => {};
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      observer?.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', onResizeOrScroll);
+        window.removeEventListener('scroll', onResizeOrScroll, true);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+      lastPreviewRectSigRef.current = '';
+      if (attached) {
+        attached = false;
+        void nativeRendererDetachPreviewSurface().catch(() => {});
+      }
+      if (previewSurfaceServingRef.current) {
+        previewSurfaceServingRef.current = false;
+        previewSurfaceHealthCbRef.current?.(false);
+      }
+    };
+  }, [nativePreviewSurfaceActive]);
+
+  // Immediately hide/restore the native child HWND whenever modal/menu/blackout overlays toggle.
+  useEffect(() => {
+    overlayBlockedRef.current = overlayBlocked;
+    if (previewSurfaceServingRef.current) {
+      syncPreviewRectRef.current(true);
+    } else if (!overlayBlocked && !mirrorServingRef.current) {
+      scheduleDirtyRef.current();
+    }
+  }, [overlayBlocked]);
 
   useEffect(() => {
     let active = true;
@@ -249,10 +438,13 @@ export function SceneCanvas({
       return glCompositorRef.current.isAvailable() ? glCompositorRef.current : null;
     };
 
+    const isNativeSurfaceOwning = () =>
+      mirrorServingRef.current || previewSurfaceServingRef.current;
+
     const renderFrame = () => {
       if (!active || isHidden()) return;
-      // Skip redundant local WebGL/Canvas2D compositing while healthy D3D11 mirror frames own the viewport.
-      if (mirrorServingRef.current) {
+      // Skip redundant local WebGL/Canvas2D compositing while healthy D3D11 native surface or mirror owns the viewport.
+      if (isNativeSurfaceOwning() || overlayBlockedRef.current) {
         return;
       }
       const c2d = canvas2dRef.current;
@@ -294,7 +486,7 @@ export function SceneCanvas({
     });
 
     const onEngineUpdate = () => {
-      if (!active || isHidden() || mirrorServingRef.current) return;
+      if (!active || isHidden() || isNativeSurfaceOwning() || overlayBlockedRef.current) return;
       if (!engine.hasActiveMotion()) {
         const nextSig = engine.getVisualSignature();
         if (nextSig === lastVisualSig) {
@@ -308,18 +500,18 @@ export function SceneCanvas({
       if (!active) return;
       if (isHidden()) {
         scheduler.cancel();
-      } else if (!mirrorServingRef.current) {
+      } else if (!isNativeSurfaceOwning() && !overlayBlockedRef.current) {
         scheduler.markDirty();
       }
     };
 
     scheduleDirtyRef.current = () => {
-      if (!active || isHidden() || mirrorServingRef.current) return;
+      if (!active || isHidden() || isNativeSurfaceOwning() || overlayBlockedRef.current) return;
       scheduler.markDirty();
     };
 
     // Initial paint + subscribe for state changes and visibility pauses
-    if (!isHidden() && !mirrorServingRef.current) {
+    if (!isHidden() && !isNativeSurfaceOwning() && !overlayBlockedRef.current) {
       scheduler.markDirty();
     }
     const unsub = engine.subscribe(onEngineUpdate);
@@ -339,7 +531,7 @@ export function SceneCanvas({
   }, [engine, fitMode, safeW, safeH, previewFpsCap]);
 
   return (
-    <div className={`relative bg-black overflow-hidden ${className}`}>
+    <div ref={containerRef} className={`relative bg-black overflow-hidden ${className}`}>
       <canvas
         ref={canvas2dRef}
         width={safeW}

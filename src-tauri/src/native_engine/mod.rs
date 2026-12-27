@@ -30,6 +30,7 @@ use compositor::{CompositorSurface, GpuTexturePool};
 use d3d11_backend::{
     CloseRequestedCallback, NativeD3d11Presenter, NativeRendererStatus,
     NativeVisualizerLayerState, PresenterCommand, PreviewMirrorConfig, PreviewMirrorFrame,
+    PreviewSurfaceRect,
 };
 use d3d11_renderer::FramePacingConfig;
 use decoder::{
@@ -226,7 +227,8 @@ pub fn compute_backend_status(
     bool,
     Option<String>,
 ) {
-    let d3d11_active = d3d11_status.device_created && d3d11_status.swapchain_active;
+    let d3d11_active = d3d11_status.device_created
+        && (d3d11_status.swapchain_active || d3d11_status.offscreen_active);
     let renderer_backend = if d3d11_active {
         RendererBackend::NativeD3d11
     } else {
@@ -501,7 +503,8 @@ impl NativeEngineManager {
             .map(NativeD3d11Presenter::status)
             .unwrap_or_default();
         Self::reconcile_hw_fallback_if_needed(&mut guard, &d3d11_status);
-        let d3d11_active = d3d11_status.device_created && d3d11_status.swapchain_active;
+        let d3d11_active = d3d11_status.device_created
+            && (d3d11_status.swapchain_active || d3d11_status.offscreen_active);
         let (single_decoder_backend, single_decoder_active) = guard
             .decoder
             .as_ref()
@@ -881,7 +884,7 @@ impl NativeEngineManager {
                     rs.is_hardware_adapter
                         && rs.video_support_enabled
                         && rs.nv12_srv_supported
-                        && rs.swapchain_active
+                        && (rs.swapchain_active || rs.offscreen_active)
                 })
                 .unwrap_or(false)
     }
@@ -1448,6 +1451,100 @@ impl NativeEngineManager {
         let guard = self.inner.lock().ok()?;
         let presenter = guard.presenter.as_ref()?;
         presenter.latest_preview_frame(since_seq)
+    }
+
+    /// Lazily spawns the presenter and initializes the always-on offscreen D3D11 engine
+    /// so Preview renders natively even before Output Screen 2 is opened.
+    pub fn ensure_native_engine(&self) -> Result<NativeRendererStatus, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if guard.presenter.is_none() {
+            let cb = guard.on_output_closed.clone();
+            let hw_cb = Self::build_hw_fallback_callback(Arc::downgrade(&self.inner), &mut guard);
+            guard.presenter = Some(NativeD3d11Presenter::spawn_with_callbacks(cb, Some(hw_cb)));
+        }
+        let compute_mode = guard.config.compute_mode;
+        let last_blackout = guard.last_blackout;
+        let last_flash = guard.last_flash;
+        let last_fit_cover = guard.last_fit_cover;
+        let last_output_mapping = guard.last_output_mapping.clone();
+        let last_loop_mode = guard.last_loop_mode;
+        let preview_mirror_cfg = guard.last_preview_mirror;
+        let presenter = guard
+            .presenter
+            .as_ref()
+            .ok_or_else(|| "D3D11 presenter failed to initialize".to_string())?;
+        let _ = presenter.send(PresenterCommand::SetComputeMode(compute_mode));
+        let _ = presenter.send(PresenterCommand::SetLoopMode(last_loop_mode));
+        if let Some(blackout) = last_blackout {
+            let _ = presenter.send(PresenterCommand::SetBlackout(blackout));
+        }
+        if let Some(flash) = last_flash {
+            let _ = presenter.send(PresenterCommand::SetFlash(flash));
+        }
+        if let Some(cover) = last_fit_cover {
+            let _ = presenter.send(PresenterCommand::SetFitCover(cover));
+        }
+        let _ = presenter.send(PresenterCommand::SetOutputMapping(last_output_mapping));
+        let _ = presenter.send(PresenterCommand::SetPreviewMirror(preview_mirror_cfg));
+        presenter.send(PresenterCommand::EnsureEngine)?;
+        Ok(presenter.status())
+    }
+
+    /// Attaches a native DXGI child HWND Preview Surface to the given parent window HWND.
+    pub fn attach_preview_surface(
+        &self,
+        parent_hwnd: isize,
+        rect: PreviewSurfaceRect,
+    ) -> Result<bool, String> {
+        if !d3d11_backend::is_d3d11_backend_compiled() || parent_hwnd == 0 {
+            return Ok(false);
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if guard.presenter.is_none() {
+            let cb = guard.on_output_closed.clone();
+            let hw_cb = Self::build_hw_fallback_callback(Arc::downgrade(&self.inner), &mut guard);
+            guard.presenter = Some(NativeD3d11Presenter::spawn_with_callbacks(cb, Some(hw_cb)));
+        }
+        let presenter = guard
+            .presenter
+            .as_ref()
+            .ok_or_else(|| "D3D11 presenter failed to initialize".to_string())?;
+        let safe_rect = rect.sanitized();
+        presenter.send(PresenterCommand::AttachPreviewSurface {
+            parent_hwnd,
+            rect: safe_rect,
+        })?;
+        Ok(true)
+    }
+
+    /// Updates bounds/visibility/DPI scale of the native DXGI child HWND Preview Surface.
+    pub fn update_preview_surface_rect(&self, rect: PreviewSurfaceRect) -> Result<(), String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::UpdatePreviewSurfaceRect(rect.sanitized()))?;
+        }
+        Ok(())
+    }
+
+    /// Detaches and destroys the native DXGI child HWND Preview Surface without stopping the engine.
+    pub fn detach_preview_surface(&self) -> Result<(), String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::DetachPreviewSurface)?;
+        }
+        Ok(())
     }
 
     /// Updates sanitized Spout2 / NDI sender preferences and returns honest status.

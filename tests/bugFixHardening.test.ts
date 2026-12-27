@@ -612,7 +612,8 @@ describe('deep audit regression checks', () => {
       resolve(process.cwd(), 'src-tauri/src/native_engine/d3d11_backend.rs'),
       'utf8'
     );
-    expect(d3d11).toMatch(/!unsafe \{ IsWindow\(h\)\.as_bool\(\) \}[\s\S]{0,240}release_external_io\(\)/);
+    expect(d3d11).toMatch(/!unsafe \{ IsWindow\(h\)\.as_bool\(\) \}[\s\S]{0,240}detach_swapchain\(\)/);
+    expect(d3d11).toMatch(/fn release_all_gpu_resources\(&mut self\)[\s\S]{0,160}self\.release_external_io\(\)/);
 
     const decoder = readFileSync(
       resolve(process.cwd(), 'src-tauri/src/native_engine/decoder.rs'),

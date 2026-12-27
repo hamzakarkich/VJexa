@@ -247,7 +247,7 @@ describe('Native Windows parity and stability source invariants', () => {
     expect(d3d11).toContain('opacity: 0.92');
     expect(d3d11).toContain('clk.set_speed(speed);');
     expect(d3d11).not.toContain('self.text_cache = None;\n                    return Ok(());');
-    expect(d3d11).toMatch(/close_requested\.swap\(false, Ordering::AcqRel\)[\s\S]{0,240}visualizer_layers\.clear\(\);[\s\S]{0,80}text_layers\.clear\(\);/);
+    expect(d3d11).toMatch(/close_requested\.swap\(false, Ordering::AcqRel\)[\s\S]{0,240}Self::park_output_closed\(/);
 
     const libRs = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
     expect(libRs).toContain('fn native_renderer_set_flash');

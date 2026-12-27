@@ -1866,6 +1866,55 @@ fn native_renderer_get_preview_frame(
 }
 
 #[tauri::command]
+fn native_renderer_ensure_engine(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::d3d11_backend::NativeRendererStatus, String> {
+    state.ensure_native_engine()
+}
+
+#[tauri::command]
+fn native_renderer_attach_preview_surface(
+    app: AppHandle,
+    state: tauri::State<'_, NativeEngineManager>,
+    rect: native_engine::d3d11_backend::PreviewSurfaceRect,
+) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        let Some(main_win) = app.get_webview_window("main") else {
+            return Ok(false);
+        };
+        let Ok(raw_hwnd) = main_win.hwnd() else {
+            return Ok(false);
+        };
+        let parent_hwnd = raw_hwnd.0 as isize;
+        if parent_hwnd == 0 {
+            return Ok(false);
+        }
+        return state.attach_preview_surface(parent_hwnd, rect);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, rect);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn native_renderer_update_preview_surface(
+    state: tauri::State<'_, NativeEngineManager>,
+    rect: native_engine::d3d11_backend::PreviewSurfaceRect,
+) -> Result<(), String> {
+    state.update_preview_surface_rect(rect)
+}
+
+#[tauri::command]
+fn native_renderer_detach_preview_surface(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<(), String> {
+    state.detach_preview_surface()
+}
+
+#[tauri::command]
 fn get_external_video_io_status(
     state: tauri::State<'_, NativeEngineManager>,
 ) -> Result<native_engine::video_io::ExternalVideoIoStatus, String> {
@@ -2149,6 +2198,10 @@ pub fn run() {
             native_renderer_sync_clock,
             native_renderer_set_preview_mirror,
             native_renderer_get_preview_frame,
+            native_renderer_ensure_engine,
+            native_renderer_attach_preview_surface,
+            native_renderer_update_preview_surface,
+            native_renderer_detach_preview_surface,
             get_external_video_io_status,
             set_external_video_io_config,
             native_audio_status,
