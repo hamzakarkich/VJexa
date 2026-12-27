@@ -726,7 +726,7 @@ describe('native DirectWrite text sync contract', () => {
 });
 
 describe('shouldUseNativeMultiLayer and visualizer stacking parity', () => {
-  it('routes single video with overlay at or below its zIndex through D3D11 multi-layer merge', () => {
+  it('routes every active local video (including a bare single video) through unified D3D11 multi-layer / d3d11va-mf', () => {
     const vid = { zIndex: 2 };
     const vizBehind = {
       enabled: true,
@@ -757,14 +757,18 @@ describe('shouldUseNativeMultiLayer and visualizer stacking parity', () => {
       textConfig: { ...textBehind.textConfig, text: '   ' },
     };
 
-    expect(shouldUseNativeMultiLayer([vid], [], [vizAbove])).toBe(false);
+    // Single video MUST use unified multi-layer so d3d11va-mf zero-copy runs even without overlays.
+    expect(shouldUseNativeMultiLayer([vid], [], [])).toBe(true);
+    expect(shouldUseNativeMultiLayer([vid], [], [vizAbove])).toBe(true);
     expect(shouldUseNativeMultiLayer([vid], [], [vizBehind])).toBe(true);
     expect(shouldUseNativeMultiLayer([vid], [], [textBehind])).toBe(true);
-    expect(shouldUseNativeMultiLayer([vid], [], [emptyTextBehind])).toBe(false);
-    expect(shouldUseNativeMultiLayer([vid], [], [{ ...vizBehind, enabled: false }])).toBe(false);
-    expect(shouldUseNativeMultiLayer([vid], [], [{ ...vizBehind, opacity: 0 }])).toBe(false);
+    expect(shouldUseNativeMultiLayer([vid], [], [emptyTextBehind])).toBe(true);
+    expect(shouldUseNativeMultiLayer([vid], [], [{ ...vizBehind, enabled: false }])).toBe(true);
+    expect(shouldUseNativeMultiLayer([vid], [], [{ ...vizBehind, opacity: 0 }])).toBe(true);
     // Solo visualizer (no video/image) does not need decoder pool.
     expect(shouldUseNativeMultiLayer([], [], [vizBehind])).toBe(false);
+    // Empty scene does not need decoder pool.
+    expect(shouldUseNativeMultiLayer([], [], [])).toBe(false);
     // 2+ videos or any native static image always uses multi-layer.
     expect(shouldUseNativeMultiLayer([{ zIndex: 1 }, { zIndex: 2 }], [], [])).toBe(true);
     expect(shouldUseNativeMultiLayer([], [{}], [])).toBe(true);

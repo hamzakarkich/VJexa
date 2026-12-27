@@ -31,6 +31,24 @@ pub const HTCLIENT_CODE: u32 = 1;
 /// requests closing the native Direct3D 11 output window.
 pub type CloseRequestedCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
+/// Callback invoked outside presenter locks when `d3d11va-mf` returns
+/// `FallbackToFfmpeg` for a layer that currently has no FFmpeg fallback queue,
+/// so `NativeEngineManager` immediately reconciles and spawns FFmpeg without
+/// waiting on a frontend status poll.
+pub type HwFallbackCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Returns `true` when the presenter should fire the self-healing fallback
+/// reconciliation callback for `source_key` (once per stuck binding until a
+/// fallback queue arrives or hardware decode recovers).
+pub fn should_notify_hw_fallback(
+    hw_mf_requested: bool,
+    has_frame_queue: bool,
+    source_key: &str,
+    already_notified: &std::collections::HashSet<String>,
+) -> bool {
+    hw_mf_requested && !has_frame_queue && !already_notified.contains(source_key)
+}
+
 /// Configuration for the opt-in Single-Decode Native Preview Mirror (`D3D11 -> Preview Monitor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1748,7 +1766,7 @@ mod win_impl {
 
     #[cfg(feature = "d3d11va-mf")]
     fn normalize_hw_path_key(path: &str) -> String {
-        path.trim().replace('/', "\\").to_ascii_lowercase()
+        crate::native_engine::layer_pool::normalize_source_key(path)
     }
 
     unsafe extern "system" fn output_wnd_proc(
@@ -3779,6 +3797,32 @@ mod win_impl {
             }
         }
 
+        #[cfg(feature = "d3d11va-mf")]
+        fn queue_hw_seek_100ns_for_source(
+            &mut self,
+            source_key: &str,
+            position_ms: u64,
+            force: bool,
+        ) {
+            let Some(entry) = self.hw_sources.get_mut(source_key) else {
+                return;
+            };
+            let target_100ns = (position_ms as i64).saturating_mul(10_000).max(0);
+            let changed = entry
+                .last_seek_target_ms
+                .map(|prev| prev.abs_diff(position_ms) > 16)
+                .unwrap_or(true);
+            if force || changed {
+                entry.pending_seek_100ns = Some(target_100ns);
+                entry.last_seek_target_ms = Some(position_ms);
+                entry.eof_reached = false;
+                entry.stuck_watchdog.reset();
+                entry.stall_started_at = None;
+                entry.pacer.reset();
+                entry.next_frame_at = Instant::now();
+            }
+        }
+
         /// Creates a single-slice GPU-only `NV12` or `P010` texture with Y + UV SRVs so
         /// decoder array surfaces (`ArraySize > 1`) stay strictly in VRAM via
         /// `CopySubresourceRegion` with zero CPU readback.
@@ -3880,6 +3924,7 @@ mod win_impl {
             playing: bool,
             loop_enabled: bool,
             speed: f64,
+            initial_seek_ms: u64,
         ) -> HwPollResult {
             let safe_speed = clamp_playback_speed(speed);
             let norm_path = normalize_hw_path_key(path);
@@ -3900,9 +3945,17 @@ mod win_impl {
             }
 
             // Skip WARP software mode, HAP codec files, and paths that already fell back.
-            if !self.is_hardware
-                || !self.nv12_srv_supported
-                || path.trim().is_empty()
+            if !self.is_hardware || !self.nv12_srv_supported {
+                if self.hw_fallback_reason.is_none() {
+                    self.hw_fallback_reason = Some(if !self.is_hardware {
+                        "Software/WARP adapter active — falling back to FFmpeg".to_string()
+                    } else {
+                        "GPU adapter does not support NV12 shader resource views — falling back to FFmpeg".to_string()
+                    });
+                }
+                return HwPollResult::FallbackToFfmpeg;
+            }
+            if path.trim().is_empty()
                 || is_hap_file_candidate(path)
                 || self.hw_failed_paths.contains(path)
                 || self
@@ -3913,9 +3966,9 @@ mod win_impl {
                 return HwPollResult::FallbackToFfmpeg;
             }
 
-            // Replace reader cleanly if the disk path changed for this source key.
+            // Replace reader cleanly if the normalized disk path changed for this source key.
             if let Some(existing) = self.hw_sources.get(source_key) {
-                if existing.path != path {
+                if normalize_hw_path_key(&existing.path) != norm_path {
                     self.hw_sources.remove(source_key);
                     self.hw_surface_formats.remove(source_key);
                     self.d3d11va_pool.release_session(source_key);
@@ -3961,6 +4014,11 @@ mod win_impl {
                         reader.set_playback_speed(safe_speed);
                         let (fps_num, fps_den) = reader.frame_rate();
                         let now = Instant::now();
+                        let pending_seek_100ns = if initial_seek_ms > 0 {
+                            Some((initial_seek_ms as i64).saturating_mul(10_000).max(0))
+                        } else {
+                            None
+                        };
                         self.hw_sources.insert(
                             source_key.to_string(),
                             HwSourceEntry {
@@ -3969,8 +4027,12 @@ mod win_impl {
                                 wall_origin: now,
                                 pacer: HwPtsPacer::new(fps_num, fps_den),
                                 next_frame_at: now,
-                                pending_seek_100ns: None,
-                                last_seek_target_ms: None,
+                                pending_seek_100ns,
+                                last_seek_target_ms: if initial_seek_ms > 0 {
+                                    Some(initial_seek_ms)
+                                } else {
+                                    None
+                                },
                                 was_playing: playing,
                                 eof_reached: false,
                                 stuck_watchdog: HwStuckWatchdog::new(
@@ -4643,11 +4705,18 @@ mod win_impl {
 
     impl NativeD3d11Presenter {
         pub fn spawn() -> Self {
-            Self::spawn_with_close_callback(None)
+            Self::spawn_with_callbacks(None, None)
         }
 
         pub fn spawn_with_close_callback(
             on_close_requested: Option<CloseRequestedCallback>,
+        ) -> Self {
+            Self::spawn_with_callbacks(on_close_requested, None)
+        }
+
+        pub fn spawn_with_callbacks(
+            on_close_requested: Option<CloseRequestedCallback>,
+            on_hw_fallback: Option<HwFallbackCallback>,
         ) -> Self {
             let (tx, rx) = mpsc::sync_channel::<PresenterCommand>(128);
             let status = Arc::new(Mutex::new(NativeRendererStatus {
@@ -4660,7 +4729,13 @@ mod win_impl {
             let join = thread::Builder::new()
                 .name("vjexa-d3d11-presenter".to_string())
                 .spawn(move || {
-                    Self::render_loop(rx, status_worker, preview_worker, on_close_requested)
+                    Self::render_loop(
+                        rx,
+                        status_worker,
+                        preview_worker,
+                        on_close_requested,
+                        on_hw_fallback,
+                    )
                 })
                 .ok();
             Self {
@@ -4749,6 +4824,7 @@ mod win_impl {
             status: Arc<Mutex<NativeRendererStatus>>,
             latest_preview: Arc<Mutex<Option<PreviewMirrorFrame>>>,
             on_close_requested: Option<CloseRequestedCallback>,
+            on_hw_fallback: Option<HwFallbackCallback>,
         ) {
             let mut pipeline: Option<D3d11Pipeline> = None;
             let mut hwnd: Option<HWND> = None;
@@ -4759,6 +4835,8 @@ mod win_impl {
             let mut visualizer_layers: Vec<NativeVisualizerLayerState> = Vec::new();
             let mut text_layers: Vec<NativeTextOverlayLayer> = Vec::new();
             let mut layer_clocks: HashMap<String, PresentationClock> = HashMap::new();
+            let mut layer_seek_seqs: HashMap<String, u64> = HashMap::new();
+            let mut notified_hw_fallback_keys: HashSet<String> = HashSet::new();
             let mut use_multi_layer = false;
             let mut blackout = false;
             let mut flash_active = false;
@@ -5073,12 +5151,34 @@ mod win_impl {
                                 .map(|b| b.source_key.clone())
                                 .collect();
                             Self::rebuild_layer_clocks(&bindings, &mut layer_clocks);
+                            layer_seek_seqs.retain(|k, _| active_keys.contains(k));
+                            notified_hw_fallback_keys.retain(|k| active_keys.contains(k));
+                            for b in &bindings {
+                                if b.frame_queue.is_some() {
+                                    notified_hw_fallback_keys.remove(&b.source_key);
+                                }
+                            }
                             if let Some(p) = pipeline.as_mut() {
                                 p.retain_source_textures(&active_keys);
                                 if was_multi_layer && bindings.is_empty() && p.frame_tex.is_none() {
                                     p.has_frame = false;
                                 }
                                 for b in &bindings {
+                                    if b.seek_seq > 0 {
+                                        let prev_seq = layer_seek_seqs
+                                            .get(&b.source_key)
+                                            .copied()
+                                            .unwrap_or(0);
+                                        if b.seek_seq > prev_seq {
+                                            layer_seek_seqs.insert(b.source_key.clone(), b.seek_seq);
+                                            #[cfg(feature = "d3d11va-mf")]
+                                            p.queue_hw_seek_100ns_for_source(
+                                                &b.source_key,
+                                                b.seek_position_ms,
+                                                true,
+                                            );
+                                        }
+                                    }
                                     if let Some(static_frame) = b.static_frame.as_ref() {
                                         match p.upload_static_frame_for_source(
                                             &b.source_key,
@@ -5107,8 +5207,15 @@ mod win_impl {
                                         || a.source_key != b.source_key
                                         || a.path != b.path
                                         || a.playing != b.playing
+                                        || a.hw_mf_requested != b.hw_mf_requested
+                                        || a.frame_queue.is_some() != b.frame_queue.is_some()
                                 });
                             use_multi_layer = !bindings.is_empty();
+                            if use_multi_layer {
+                                // Drop any stale legacy single-layer FFmpeg queue when entering
+                                // or updating the unified multi-layer compositor path.
+                                frame_source = None;
+                            }
                             layer_bindings = bindings;
                             dirty = true;
                             if topology_changed {
@@ -5707,6 +5814,7 @@ mod win_impl {
                                         binding.playing,
                                         binding.loop_enabled,
                                         binding.speed,
+                                        binding.seek_position_ms,
                                     ) {
                                         HwPollResult::FrameReady {
                                             format: px_fmt,
@@ -5715,6 +5823,7 @@ mod win_impl {
                                             surface_w,
                                             surface_h,
                                         } => {
+                                            notified_hw_fallback_keys.remove(&binding.source_key);
                                             dirty = true;
                                             let due_wait =
                                                 p.compute_hw_wait_ms(&binding.source_key, Instant::now());
@@ -5745,6 +5854,7 @@ mod win_impl {
                                             continue;
                                         }
                                         HwPollResult::DeviceLost(err) => {
+                                            notified_hw_fallback_keys.clear();
                                             if let Ok(mut s) = status.lock() {
                                                 let active = p.hw_active_sources();
                                                 s.hw_active_sources = active;
@@ -5765,6 +5875,20 @@ mod win_impl {
                                                 }
                                                 s.hw_failed_paths = p.hw_failed_paths_snapshot();
                                                 s.hw_fallback_reason = p.hw_fallback_reason_snapshot();
+                                            }
+                                            // Self-heal immediately outside locks if this binding has
+                                            // no FFmpeg fallback queue yet.
+                                            if should_notify_hw_fallback(
+                                                binding.hw_mf_requested,
+                                                binding.frame_queue.is_some(),
+                                                &binding.source_key,
+                                                &notified_hw_fallback_keys,
+                                            ) {
+                                                notified_hw_fallback_keys
+                                                    .insert(binding.source_key.clone());
+                                                if let Some(cb) = on_hw_fallback.as_ref() {
+                                                    cb();
+                                                }
                                             }
                                         }
                                     }
@@ -6408,11 +6532,18 @@ pub struct NativeD3d11Presenter {
 #[cfg(not(windows))]
 impl NativeD3d11Presenter {
     pub fn spawn() -> Self {
-        Self::spawn_with_close_callback(None)
+        Self::spawn_with_callbacks(None, None)
     }
 
     pub fn spawn_with_close_callback(
         _on_close_requested: Option<CloseRequestedCallback>,
+    ) -> Self {
+        Self::spawn_with_callbacks(_on_close_requested, None)
+    }
+
+    pub fn spawn_with_callbacks(
+        _on_close_requested: Option<CloseRequestedCallback>,
+        _on_hw_fallback: Option<HwFallbackCallback>,
     ) -> Self {
         Self {
             status: Arc::new(Mutex::new(NativeRendererStatus {
@@ -6756,5 +6887,18 @@ mod tests {
         assert_eq!(compute_frame_deadline_wait_ms(10_000, 12_100, 16), 3);
         assert_eq!(compute_frame_deadline_wait_ms(10_000, 26_667, 16), 16);
         assert_eq!(compute_frame_deadline_wait_ms(10_000, 100_000, 16), 16);
+    }
+
+    #[test]
+    fn should_notify_hw_fallback_fires_once_per_stuck_hw_binding() {
+        let mut notified = std::collections::HashSet::new();
+        // Stuck HW binding (hw_mf_requested = true, no FFmpeg queue) triggers once.
+        assert!(should_notify_hw_fallback(true, false, "c:\\clips\\a.mp4", &notified));
+        notified.insert("c:\\clips\\a.mp4".to_string());
+        assert!(!should_notify_hw_fallback(true, false, "c:\\clips\\a.mp4", &notified));
+        // Binding that already has an FFmpeg fallback queue never triggers.
+        assert!(!should_notify_hw_fallback(true, true, "c:\\clips\\b.mp4", &notified));
+        // Non-HW binding never triggers.
+        assert!(!should_notify_hw_fallback(false, false, "c:\\clips\\c.mp4", &notified));
     }
 }

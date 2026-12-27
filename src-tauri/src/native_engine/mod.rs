@@ -40,7 +40,7 @@ use runtime::{discover_runtime_tools_with_dir, RuntimeToolPaths};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Environment variable selecting the internal backend preference.
 pub const MEDIA_ENGINE_ENV: &str = "VJEXA_MEDIA_ENGINE";
@@ -332,11 +332,12 @@ struct ManagerInner {
     last_output_mapping: output_mapping::OutputMappingConfig,
     last_preview_mirror: PreviewMirrorConfig,
     last_engine_snapshot: Option<crate::playback::EngineSnapshot>,
+    fallback_reconcile_tx: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 /// Tauri-managed owner of the isolated native media engine state.
 pub struct NativeEngineManager {
-    inner: Mutex<ManagerInner>,
+    inner: Arc<Mutex<ManagerInner>>,
 }
 
 impl NativeEngineManager {
@@ -350,7 +351,7 @@ impl NativeEngineManager {
             512 * 1024 * 1024
         };
         Self {
-            inner: Mutex::new(ManagerInner {
+            inner: Arc::new(Mutex::new(ManagerInner {
                 config,
                 app_managed_dir: None,
                 ffmpeg_probe: FfmpegHwProbe::default(),
@@ -378,7 +379,8 @@ impl NativeEngineManager {
                 last_output_mapping: output_mapping::OutputMappingConfig::default(),
                 last_preview_mirror: PreviewMirrorConfig::default(),
                 last_engine_snapshot: None,
-            }),
+                fallback_reconcile_tx: None,
+            })),
         }
     }
 
@@ -583,7 +585,8 @@ impl NativeEngineManager {
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         if guard.presenter.is_none() {
             let cb = guard.on_output_closed.clone();
-            guard.presenter = Some(NativeD3d11Presenter::spawn_with_close_callback(cb));
+            let hw_cb = Self::build_hw_fallback_callback(Arc::downgrade(&self.inner), &mut guard);
+            guard.presenter = Some(NativeD3d11Presenter::spawn_with_callbacks(cb, Some(hw_cb)));
         }
         let frame_src = guard.decoder.as_ref().map(DecoderWorker::frame_queue);
         let compute_mode = guard.config.compute_mode;
@@ -749,6 +752,12 @@ impl NativeEngineManager {
             if st.last_frame_format.is_none() {
                 st.last_frame_format = ds.active_pixel_format;
             }
+            if st.last_error.is_none() {
+                st.last_error = ds.last_error;
+            }
+        }
+        if st.last_error.is_none() {
+            st.last_error = guard.layer_pool.status().last_error;
         }
         Ok(st)
     }
@@ -835,22 +844,72 @@ impl NativeEngineManager {
         }
     }
 
+    fn build_hw_fallback_callback(
+        weak_inner: Weak<Mutex<ManagerInner>>,
+        guard: &mut ManagerInner,
+    ) -> d3d11_backend::HwFallbackCallback {
+        let tx = if let Some(existing) = guard.fallback_reconcile_tx.as_ref() {
+            existing.clone()
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let _ = std::thread::Builder::new()
+                .name("vjexa-hw-reconcile".to_string())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        let Some(arc) = weak_inner.upgrade() else {
+                            break;
+                        };
+                        if let Ok(mut g) = arc.lock() {
+                            if let Some(rs) = g.presenter.as_ref().map(NativeD3d11Presenter::status)
+                            {
+                                Self::reconcile_hw_fallback_if_needed(&mut g, &rs);
+                            }
+                        }
+                    }
+                });
+            guard.fallback_reconcile_tx = Some(tx.clone());
+            tx
+        };
+        Arc::new(move || {
+            let _ = tx.try_send(());
+        })
+    }
+
+    fn compute_hw_mf_eligible(
+        guard: &ManagerInner,
+        presenter_status: Option<&NativeRendererStatus>,
+    ) -> bool {
+        let loop_mode_hw_supported = !matches!(
+            guard.last_loop_mode,
+            d3d11va_decoder::LoopMode::Reverse | d3d11va_decoder::LoopMode::Bounce
+        );
+        cfg!(all(windows, feature = "d3d11va-mf"))
+            && guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11
+            && guard.config.prefer_hw_decode
+            && loop_mode_hw_supported
+            && presenter_status
+                .map(|rs| rs.is_hardware_adapter && rs.nv12_srv_supported && rs.swapchain_active)
+                .unwrap_or(false)
+    }
+
     fn reconcile_hw_fallback_if_needed(guard: &mut ManagerInner, rs: &NativeRendererStatus) {
-        if rs.hw_failed_paths.is_empty() {
-            return;
-        }
         let mut newly_failed = false;
         for failed_path in &rs.hw_failed_paths {
             if guard.layer_pool.mark_hw_failed(failed_path) {
                 newly_failed = true;
             }
         }
-        if !newly_failed || guard.config.preferred_backend != EngineBackend::NativeFfmpegD3d11 {
+        let hw_mf_eligible = Self::compute_hw_mf_eligible(guard, Some(rs));
+        let eligibility_dropped = guard.layer_pool.hw_mf_enabled() && !hw_mf_eligible;
+        if (!newly_failed && !eligibility_dropped)
+            || guard.config.preferred_backend != EngineBackend::NativeFfmpegD3d11
+        {
             return;
         }
         let Some(snap) = guard.last_engine_snapshot.clone() else {
             return;
         };
+        guard.layer_pool.set_hw_mf_enabled(hw_mf_eligible);
         let max_frames = guard.config.max_queued_frames;
         let max_bytes = guard.config.max_queue_bytes;
         let managed_dir = guard.app_managed_dir.clone();
@@ -1204,18 +1263,7 @@ impl NativeEngineManager {
         // Bug B fix: skip duplicate FFmpeg worker spawns only when d3d11va-mf is compiled,
         // actively eligible on a hardware GPU with NV12 SRV support, and in a forward-compatible
         // loop mode (Reverse/Bounce explicitly use the FFmpeg fallback path).
-        let loop_mode_hw_supported = !matches!(
-            guard.last_loop_mode,
-            d3d11va_decoder::LoopMode::Reverse | d3d11va_decoder::LoopMode::Bounce
-        );
-        let hw_mf_eligible = cfg!(all(windows, feature = "d3d11va-mf"))
-            && guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11
-            && prefer_hw
-            && loop_mode_hw_supported
-            && presenter_status
-                .as_ref()
-                .map(|rs| rs.is_hardware_adapter && rs.nv12_srv_supported && rs.swapchain_active)
-                .unwrap_or(false);
+        let hw_mf_eligible = Self::compute_hw_mf_eligible(&guard, presenter_status.as_ref());
         guard.layer_pool.set_hw_mf_enabled(hw_mf_eligible);
         if let Some(rs) = presenter_status.as_ref() {
             for failed_path in &rs.hw_failed_paths {
@@ -1811,5 +1859,51 @@ mod tests {
             assert_eq!(guard.layer_pool.max_decoders(), 2);
             assert_eq!(guard.texture_pool.max_vram_bytes(), 192 * 1024 * 1024);
         }
+    }
+
+    #[test]
+    fn reconcile_hw_fallback_handles_failed_paths_and_ineligibility() {
+        let mgr = NativeEngineManager::from_env();
+        let snap = crate::playback::EngineSnapshot {
+            layers: vec![crate::playback::NativeLayerState {
+                id: "solo".into(),
+                name: "Solo Video".into(),
+                media_type: "video".into(),
+                path: "/nonexistent/solo.mp4".into(),
+                z_index: 1,
+                enabled: true,
+                playing: true,
+                opacity: 100.0,
+                fade_factor: 1.0,
+                blend_mode: "normal".into(),
+                volume: 100.0,
+                mute: false,
+                loop_enabled: true,
+                ..crate::playback::NativeLayerState::default()
+            }],
+            blackout: false,
+            master_opacity: 100.0,
+            master_volume: 100.0,
+            master_mute: false,
+            output_width: 1920,
+            output_height: 1080,
+            fit_mode: "contain".into(),
+        };
+        let mut guard = mgr.inner.lock().expect("lock");
+        guard.config.preferred_backend = EngineBackend::NativeFfmpegD3d11;
+        guard.last_engine_snapshot = Some(snap);
+        guard.layer_pool.set_hw_mf_enabled(true);
+        assert_eq!(guard.layer_pool.active_decoder_count(), 0);
+
+        let rs = NativeRendererStatus {
+            is_hardware_adapter: false,
+            nv12_srv_supported: false,
+            swapchain_active: true,
+            hw_failed_paths: vec!["/nonexistent/solo.mp4".into()],
+            ..NativeRendererStatus::default()
+        };
+        NativeEngineManager::reconcile_hw_fallback_if_needed(&mut guard, &rs);
+        assert!(!guard.layer_pool.hw_mf_enabled());
+        assert_eq!(guard.layer_pool.active_decoder_count(), 1);
     }
 }

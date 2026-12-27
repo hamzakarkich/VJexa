@@ -185,6 +185,44 @@ pub fn resolve_binary_with(
     }
 }
 
+#[cfg(windows)]
+fn find_common_windows_binary(base: &str) -> Option<PathBuf> {
+    let filename = executable_filename(base);
+    let mut candidates = vec![
+        PathBuf::from(r"C:\ffmpeg\bin").join(&filename),
+        PathBuf::from(r"C:\Program Files\ffmpeg\bin").join(&filename),
+        PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&filename),
+    ];
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                PathBuf::from(trimmed)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join(&filename),
+            );
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn finalize_discovered_binary(base: &str, resolved: ResolvedBinary) -> ResolvedBinary {
+    #[cfg(windows)]
+    if resolved.path.is_none() {
+        if let Some(found) = find_common_windows_binary(base) {
+            return ResolvedBinary {
+                path: Some(found.to_string_lossy().to_string()),
+                source: BinarySource::SystemPath,
+            };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = base;
+    resolved
+}
+
 /// Resolves `ffmpeg` and `ffprobe` for the current host process with optional app-managed dir.
 pub fn discover_runtime_tools_with_dir(app_managed_dir: Option<&Path>) -> RuntimeToolPaths {
     let exe_dir = std::env::current_exe()
@@ -195,19 +233,25 @@ pub fn discover_runtime_tools_with_dir(app_managed_dir: Option<&Path>) -> Runtim
     let ffprobe_env = std::env::var(FFPROBE_ENV_OVERRIDE).ok();
 
     RuntimeToolPaths {
-        ffmpeg: resolve_binary_with(
+        ffmpeg: finalize_discovered_binary(
             "ffmpeg",
-            ffmpeg_env.as_deref(),
-            exe_dir.as_deref(),
-            app_managed_dir,
-            path_var.as_deref(),
+            resolve_binary_with(
+                "ffmpeg",
+                ffmpeg_env.as_deref(),
+                exe_dir.as_deref(),
+                app_managed_dir,
+                path_var.as_deref(),
+            ),
         ),
-        ffprobe: resolve_binary_with(
+        ffprobe: finalize_discovered_binary(
             "ffprobe",
-            ffprobe_env.as_deref(),
-            exe_dir.as_deref(),
-            app_managed_dir,
-            path_var.as_deref(),
+            resolve_binary_with(
+                "ffprobe",
+                ffprobe_env.as_deref(),
+                exe_dir.as_deref(),
+                app_managed_dir,
+                path_var.as_deref(),
+            ),
         ),
         app_managed_dir: app_managed_dir.map(|p| p.to_string_lossy().to_string()),
     }

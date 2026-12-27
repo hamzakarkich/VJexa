@@ -52,6 +52,8 @@ pub struct NativeLayerState {
     pub position_ms: u64,
     #[serde(default = "default_unit_scale")]
     pub speed: f32,
+    #[serde(default)]
+    pub seek_seq: u64,
 }
 
 impl Default for NativeLayerState {
@@ -87,6 +89,7 @@ impl Default for NativeLayerState {
             wipe_x: 1.0,
             position_ms: 0,
             speed: 1.0,
+            seek_seq: 0,
         }
     }
 }
@@ -249,6 +252,7 @@ mod tests {
                 wipe_x: 1.0,
                 position_ms: 0,
                 speed: 1.0,
+                seek_seq: 0,
             }],
             blackout: false,
             master_opacity: -20.0,

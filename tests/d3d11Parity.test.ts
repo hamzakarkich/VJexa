@@ -116,26 +116,31 @@ describe('Preview vs Native D3D11 transition and pulse math parity', () => {
       fadeFactor: 0.75,
       blendMode: 'normal',
     });
-    const dip = buildNativeMultiLayerState(layer, null, 1.0, 'dip-to-black');
+    const dip = buildNativeMultiLayerState(layer, null, 1.0, 'dip-to-black', 5);
     expect(dip.fade_factor).toBeCloseTo(0.5, 5);
     expect(dip.blend_mode).toBe('normal');
     expect(dip.position_ms).toBe(12346);
     expect(dip.speed).toBe(1.5);
+    expect(dip.seek_seq).toBe(5);
     expect(dip.scale_x).toBeCloseTo(1.045, 5);
     expect(dip.brightness).toBeCloseTo(135, 4);
 
     const add = buildNativeMultiLayerState(layer, null, 0, 'additive');
     expect(add.fade_factor).toBeCloseTo(0.75, 5);
     expect(add.blend_mode).toBe('add');
+    expect(add.seek_seq).toBe(0);
 
     const clamped = buildNativeMultiLayerState(
       makeLayer({ positionMs: -100, speed: 99 }),
       null,
       0,
-      'crossfade'
+      'crossfade',
+      -3
     );
     expect(clamped.position_ms).toBe(0);
     expect(clamped.speed).toBe(4);
+    expect(clamped.seek_seq).toBe(0);
+    expect(buildNativeMultiLayerState(layer, null, 0, 'crossfade', 3.9).seek_seq).toBe(3);
   });
 
   it('applies audioMod opacity and transitionType to visualizer and text overlay payloads', () => {

@@ -528,33 +528,19 @@ export function buildNativeVisualizerPayloads(
 }
 
 /**
- * Returns true when the native D3D11 compositor must use its 3-cursor multi-layer
- * path (rather than the single-video fast path) to keep videos, images, audio
- * visualizers, and text overlays in exact `zIndex` order.
+ * Returns true when the native D3D11 compositor should use its unified multi-layer
+ * path (`SourceDecoderPool` + `d3d11va-mf` zero-copy + D3D11 compositor).
+ * Routing 1+ active local video layers through this path guarantees `d3d11va-mf`
+ * runs even for a bare single-video clip (and preserves exact z-order with overlays).
  */
 export function shouldUseNativeMultiLayer(
   activeVideoLayers: ReadonlyArray<Pick<LayerState, 'zIndex'>>,
   activeNativeImageLayers: ReadonlyArray<unknown>,
-  allLayers: ReadonlyArray<
+  _allLayers: ReadonlyArray<
     Pick<LayerState, 'enabled' | 'mediaType' | 'opacity' | 'fadeFactor' | 'zIndex' | 'textConfig'>
   >
 ): boolean {
-  if (activeVideoLayers.length >= 2 || activeNativeImageLayers.length > 0) {
-    return true;
-  }
-  if (activeVideoLayers.length === 1) {
-    const videoZ = activeVideoLayers[0].zIndex;
-    return allLayers.some(
-      (l) =>
-        l.enabled &&
-        l.opacity > 0.001 &&
-        l.fadeFactor > 0.001 &&
-        l.zIndex <= videoZ &&
-        (l.mediaType === 'audio' ||
-          (l.mediaType === 'text' && Boolean(normalizeTextConfig(l.textConfig).text.trim())))
-    );
-  }
-  return false;
+  return activeVideoLayers.length >= 1 || activeNativeImageLayers.length > 0;
 }
 
 /**
@@ -630,7 +616,8 @@ export function buildNativeMultiLayerState(
   layer: LayerState,
   audioFrame?: AudioModSignalFrame | null,
   audioPulse?: number,
-  transitionType?: TransitionType
+  transitionType?: TransitionType,
+  seekSeq?: number
 ): NativeMultiLayerState {
   const fx = normalizeLayerEffects(layer.effects);
   const modulated =
@@ -668,6 +655,10 @@ export function buildNativeMultiLayerState(
   const rawSpeed = layer.speed ?? 1;
   const safeSpeed = Number.isFinite(rawSpeed) ? Math.max(0.25, Math.min(4, rawSpeed)) : 1;
   const safePosMs = Number.isFinite(layer.positionMs) ? Math.max(0, Math.round(layer.positionMs)) : 0;
+  const safeSeekSeq =
+    typeof seekSeq === 'number' && Number.isFinite(seekSeq) && seekSeq > 0
+      ? Math.floor(seekSeq)
+      : 0;
   return {
     id: layer.id,
     name: layer.name,
@@ -699,6 +690,7 @@ export function buildNativeMultiLayerState(
     wipe_x: wipeX,
     position_ms: safePosMs,
     speed: safeSpeed,
+    seek_seq: safeSeekSeq,
   };
 }
 

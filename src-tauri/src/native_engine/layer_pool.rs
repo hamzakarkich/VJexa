@@ -54,10 +54,9 @@ fn percent_decode_source_uri(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Normalizes a media path into a deduplication key.
-/// Windows paths are compared case-insensitively with normalized backslashes,
-/// stripped `file:///` URI schemes (percent-decoded), and stripped verbatim prefixes.
-pub fn normalize_source_key(path: &str) -> String {
+/// Normalizes a media path using Windows verbatim, URI, slash, and case rules
+/// (exposed for cross-platform unit tests and shared by `d3d11_backend.rs`).
+pub fn normalize_source_key_windows(path: &str) -> String {
     let trimmed = path.trim();
     let without_uri = if let Some(rest) = trimmed
         .strip_prefix("file:///")
@@ -68,13 +67,29 @@ pub fn normalize_source_key(path: &str) -> String {
         trimmed.to_string()
     };
     let cleaned = crate::strip_windows_verbatim_str(&without_uri);
+    cleaned.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Normalizes a media path into a deduplication key.
+/// Windows paths are compared case-insensitively with normalized backslashes,
+/// stripped `file:///` URI schemes (percent-decoded), and stripped verbatim prefixes.
+pub fn normalize_source_key(path: &str) -> String {
     #[cfg(windows)]
     {
-        return cleaned.replace('/', "\\").to_ascii_lowercase();
+        return normalize_source_key_windows(path);
     }
     #[cfg(not(windows))]
     {
-        cleaned
+        let trimmed = path.trim();
+        let without_uri = if let Some(rest) = trimmed
+            .strip_prefix("file:///")
+            .or_else(|| trimmed.strip_prefix("FILE:///"))
+        {
+            percent_decode_source_uri(rest)
+        } else {
+            trimmed.to_string()
+        };
+        crate::strip_windows_verbatim_str(&without_uri)
     }
 }
 
@@ -85,6 +100,7 @@ struct SourceSlot {
     playing: bool,
     loop_enabled: bool,
     speed: f64,
+    seek_seq: u64,
     ref_layer_ids: HashSet<String>,
 }
 
@@ -115,6 +131,10 @@ pub struct NativeLayerBinding {
     pub static_frame_generation: u64,
     /// True when Media Foundation `d3d11va-mf` is expected to feed this layer without an FFmpeg pipe.
     pub hw_mf_requested: bool,
+    /// Monotonic per-layer user seek counter (0 = no explicit seek yet).
+    pub seek_seq: u64,
+    /// Target seek/start position in milliseconds associated with `seek_seq`.
+    pub seek_position_ms: u64,
 }
 
 /// Serializable summary of a single pooled native video or image layer.
@@ -151,6 +171,8 @@ pub struct MultiLayerPoolStatus {
     pub evicted_decoders: usize,
     pub requires_webview2_overlay: bool,
     pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
     pub layers: Vec<NativeLayerSummary>,
 }
 
@@ -160,6 +182,7 @@ struct DesiredSourceMeta {
     any_loop: bool,
     highest_z: i32,
     start_ms: u64,
+    seek_seq: u64,
     speed: f64,
     layer_ids: HashSet<String>,
 }
@@ -250,7 +273,14 @@ impl SourceDecoderPool {
     }
 
     pub fn status(&self) -> MultiLayerPoolStatus {
-        self.last_status.clone()
+        let mut st = self.last_status.clone();
+        if st.last_error.is_none() {
+            st.last_error = self
+                .slots
+                .values()
+                .find_map(|slot| slot.worker.status().last_error);
+        }
+        st
     }
 
     pub fn frame_queue_for_source(&self, path: &str) -> Option<Arc<DecodedFrameQueue>> {
@@ -446,14 +476,21 @@ impl SourceDecoderPool {
                 any_loop: false,
                 highest_z: layer.z_index,
                 start_ms: layer.position_ms,
+                seek_seq: layer.seek_seq,
                 speed: layer_speed,
                 layer_ids: HashSet::new(),
             });
             meta.any_playing = meta.any_playing || layer.playing;
             meta.any_loop = meta.any_loop || layer.loop_enabled;
+            if layer.seek_seq > meta.seek_seq {
+                meta.seek_seq = layer.seek_seq;
+                meta.start_ms = layer.position_ms;
+            }
             if layer.z_index >= meta.highest_z {
                 meta.highest_z = layer.z_index;
-                meta.start_ms = layer.position_ms;
+                if layer.seek_seq >= meta.seek_seq {
+                    meta.start_ms = layer.position_ms;
+                }
                 meta.speed = layer_speed;
             }
             meta.layer_ids.insert(layer.id.clone());
@@ -521,6 +558,12 @@ impl SourceDecoderPool {
                         DecoderCommand::Pause
                     });
                 }
+                if meta.seek_seq > slot.seek_seq {
+                    slot.seek_seq = meta.seek_seq;
+                    let _ = slot.worker.send(DecoderCommand::Seek {
+                        position_ms: meta.start_ms,
+                    });
+                }
             } else {
                 missing_keys.push((key.clone(), meta.highest_z));
             }
@@ -565,6 +608,7 @@ impl SourceDecoderPool {
                     playing: should_play,
                     loop_enabled: meta.any_loop,
                     speed: meta.speed,
+                    seek_seq: meta.seek_seq,
                     ref_layer_ids: meta.layer_ids.clone(),
                 },
             );
@@ -600,6 +644,8 @@ impl SourceDecoderPool {
                     static_frame: None,
                     static_frame_generation: 0,
                     hw_mf_requested: true,
+                    seek_seq: meta.seek_seq,
+                    seek_position_ms: meta.start_ms,
                 });
                 summaries.push(NativeLayerSummary {
                     layer_id: layer.id.clone(),
@@ -633,6 +679,8 @@ impl SourceDecoderPool {
                 static_frame: None,
                 static_frame_generation: 0,
                 hw_mf_requested: false,
+                seek_seq: slot.seek_seq,
+                seek_position_ms: layer.position_ms,
             });
             summaries.push(NativeLayerSummary {
                 layer_id: layer.id.clone(),
@@ -666,6 +714,8 @@ impl SourceDecoderPool {
                 static_frame: Some(frame),
                 static_frame_generation: generation,
                 hw_mf_requested: false,
+                seek_seq: 0,
+                seek_position_ms: 0,
             });
             summaries.push(NativeLayerSummary {
                 layer_id: layer.id.clone(),
@@ -686,6 +736,10 @@ impl SourceDecoderPool {
         let active_image_layers = bindings.len().saturating_sub(active_video_layers);
         let active_decoders = self.slots.len();
         let deduplicated_layers = active_video_layers.saturating_sub(active_decoders);
+        let last_error = self
+            .slots
+            .values()
+            .find_map(|slot| slot.worker.status().last_error);
 
         let status = MultiLayerPoolStatus {
             max_decoders: self.max_decoders,
@@ -701,6 +755,7 @@ impl SourceDecoderPool {
             evicted_decoders,
             requires_webview2_overlay,
             fallback_reason,
+            last_error,
             layers: summaries,
         };
         self.last_status = status.clone();
@@ -1156,5 +1211,57 @@ mod tests {
         assert_eq!(pool.active_decoder_count(), 0);
         assert_eq!(re_st.evicted_decoders, 1);
         assert!(re_bindings[0].hw_mf_requested);
+    }
+
+    #[test]
+    fn normalize_source_key_windows_matches_verbatim_uri_slashes_and_case() {
+        let canonical = normalize_source_key_windows(r"C:\My Clips\Demo 01.mp4");
+        assert_eq!(canonical, r"c:\my clips\demo 01.mp4");
+        assert_eq!(
+            normalize_source_key_windows(r"\\?\C:\My Clips\Demo 01.mp4"),
+            canonical
+        );
+        assert_eq!(
+            normalize_source_key_windows("file:///C:/My%20Clips/Demo%2001.mp4"),
+            canonical
+        );
+        assert_eq!(
+            normalize_source_key_windows("FILE:///c:/my%20clips/DEMO%2001.MP4"),
+            canonical
+        );
+        assert_eq!(
+            normalize_source_key_windows("  c:/MY CLIPS/demo 01.mp4  "),
+            canonical
+        );
+    }
+
+    #[test]
+    fn seek_seq_propagates_to_hw_and_ffmpeg_bindings() {
+        let mut pool = SourceDecoderPool::for_gpu(GpuClass::DedicatedNvidia);
+        pool.set_hw_mf_enabled(true);
+        let mut layer = make_layer("v1", r"C:\clips\seek.mp4", "video", 1);
+        layer.position_ms = 4200;
+        layer.seek_seq = 3;
+        let snap = make_snapshot(vec![layer.clone()], false);
+        let (hw_bindings, _) = pool.sync_snapshot(&snap, 2, 1024, None, true);
+        assert_eq!(hw_bindings.len(), 1);
+        assert_eq!(hw_bindings[0].seek_seq, 3);
+        assert_eq!(hw_bindings[0].seek_position_ms, 4200);
+
+        // Switching to FFmpeg fallback preserves seek_seq and start position.
+        assert!(pool.mark_hw_failed(r"C:\clips\seek.mp4"));
+        let (ff_bindings, _) = pool.sync_snapshot(&snap, 2, 1024, None, true);
+        assert_eq!(ff_bindings.len(), 1);
+        assert_eq!(ff_bindings[0].seek_seq, 3);
+        assert_eq!(ff_bindings[0].seek_position_ms, 4200);
+        assert!(ff_bindings[0].frame_queue.is_some());
+
+        // Subsequent explicit seek increments seek_seq on the active FFmpeg slot.
+        layer.position_ms = 9800;
+        layer.seek_seq = 4;
+        let snap2 = make_snapshot(vec![layer], false);
+        let (ff_bindings2, _) = pool.sync_snapshot(&snap2, 2, 1024, None, true);
+        assert_eq!(ff_bindings2[0].seek_seq, 4);
+        assert_eq!(ff_bindings2[0].seek_position_ms, 9800);
     }
 }

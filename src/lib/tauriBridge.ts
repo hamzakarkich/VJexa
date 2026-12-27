@@ -709,6 +709,7 @@ export interface NativeMultiLayerState {
   wipe_x?: number;
   position_ms?: number;
   speed?: number;
+  seek_seq?: number;
 }
 
 export interface NativeMultiLayerSnapshot {
@@ -747,6 +748,7 @@ export interface MultiLayerPoolStatus {
   evicted_decoders: number;
   requires_webview2_overlay: boolean;
   fallback_reason: string | null;
+  last_error?: string | null;
   layers: NativeLayerSummary[];
 }
 

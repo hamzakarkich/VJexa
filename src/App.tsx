@@ -566,6 +566,7 @@ function VJexaStudio() {
   const d3d11MultiLayerSigRef = useRef<string>('');
   const d3d11HwFailedSigRef = useRef<string>('');
   const d3d11HwFallbackWarnedRef = useRef<string>('');
+  const d3d11PoolErrorWarnedRef = useRef<string>('');
   const d3d11HwFallbackBaselineFramesRef = useRef<number>(0);
   const d3d11CameraWarnedRef = useRef(false);
   const d3d11SkippedBudgetRef = useRef(0);
@@ -1115,6 +1116,13 @@ function VJexaStudio() {
             ) {
               setD3d11HwFallbackPending(false);
             }
+            const poolErr = rStatus?.lastError?.trim() || '';
+            if (poolErr && poolErr !== d3d11PoolErrorWarnedRef.current) {
+              d3d11PoolErrorWarnedRef.current = poolErr;
+              showStatus(`Native video decoder error: ${poolErr}`, 6500);
+            } else if (!poolErr && d3d11PoolErrorWarnedRef.current !== '') {
+              d3d11PoolErrorWarnedRef.current = '';
+            }
             return;
           }
 
@@ -1133,6 +1141,7 @@ function VJexaStudio() {
             d3d11MultiLayerSigRef.current = '';
             d3d11HwFailedSigRef.current = '';
             d3d11HwFallbackWarnedRef.current = '';
+            d3d11PoolErrorWarnedRef.current = '';
             d3d11HwFallbackBaselineFramesRef.current = 0;
             d3d11OutputActiveRef.current = false;
             d3d11VisualizerReadyRef.current = false;
@@ -1326,10 +1335,9 @@ function VJexaStudio() {
     const liveAudioFrame = engine.getAudioModSignalFrame();
     const liveAudioPulse = engine.getAudioPulse();
 
-    // Multi-layer native path: route 2+ video layers, any scene containing native
-    // static image layers, OR a single video with a visualizer/text overlay at/below
-    // its zIndex through SourceDecoderPool + D3D11 compositor so all layers blend in
-    // exact z-order without forcing overlays on top of the video.
+    // Unified native path: route 1+ local video layers and any native static image
+    // layers through SourceDecoderPool + D3D11 compositor so single-video playback
+    // uses zero-copy `d3d11va-mf` and all layers blend in exact z-order.
     if (shouldUseNativeMultiLayer(activeVideoLayers, activeNativeImageLayers, layers)) {
       const queue = d3d11IpcQueueRef.current;
       const epoch = queue.currentEpoch();
@@ -1354,6 +1362,7 @@ function VJexaStudio() {
             l.playing,
             l.loop,
             Math.round((l.speed ?? 1) * 100),
+            engine.getLayerSeekSeq(l.id),
             Math.round(l.opacity * 100),
             Math.round(l.fadeFactor * 1000),
             l.fadingOut ? 1 : 0,
@@ -1416,7 +1425,13 @@ function VJexaStudio() {
           }
           const poolStatus = await nativeSyncMultiLayers({
             layers: activeNativeLayers.map((l) =>
-              buildNativeMultiLayerState(l, liveAudioFrame, liveAudioPulse, transitionType)
+              buildNativeMultiLayerState(
+                l,
+                liveAudioFrame,
+                liveAudioPulse,
+                transitionType,
+                engine.getLayerSeekSeq(l.id)
+              )
             ),
             blackout,
             master_opacity: masterOpacity,
@@ -1437,6 +1452,11 @@ function VJexaStudio() {
           ) {
             triggerWebViewFallback(poolStatus.fallback_reason || 'one or more active layers');
           } else if (epoch === queue.currentEpoch() && d3d11OutputActiveRef.current) {
+            const poolErr = poolStatus.last_error?.trim() || '';
+            if (poolErr && poolErr !== d3d11PoolErrorWarnedRef.current) {
+              d3d11PoolErrorWarnedRef.current = poolErr;
+              showStatus(`Native video decoder error: ${poolErr}`, 6500);
+            }
             const skipped = poolStatus.skipped_over_budget ?? 0;
             if (skipped > 0 && skipped !== d3d11SkippedBudgetRef.current) {
               d3d11SkippedBudgetRef.current = skipped;
@@ -1785,6 +1805,7 @@ function VJexaStudio() {
               l.playing,
               l.loop,
               Math.round((l.speed ?? 1) * 100),
+              engine.getLayerSeekSeq(l.id),
               Math.round(l.opacity * 100),
               Math.round(l.fadeFactor * 1000),
               l.fadingOut ? 1 : 0,
@@ -1818,7 +1839,13 @@ function VJexaStudio() {
             if (!d3d11OutputActiveRef.current || epoch !== queue.currentEpoch()) return;
             const poolStatus = await nativeSyncMultiLayers({
               layers: activeNativeLayers.map((l) =>
-                buildNativeMultiLayerState(l, liveAudioFrame, liveAudioPulse, currentTransition)
+                buildNativeMultiLayerState(
+                  l,
+                  liveAudioFrame,
+                  liveAudioPulse,
+                  currentTransition,
+                  engine.getLayerSeekSeq(l.id)
+                )
               ),
               blackout,
               master_opacity: masterOpacity,
