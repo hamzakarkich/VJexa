@@ -2124,6 +2124,8 @@ mod win_impl {
             };
             unsafe {
                 self.context.RSSetViewports(Some(&[vp]));
+                self.context
+                    .RSSetState(Some(&self.rasterizer_cull_none));
                 self.context.IASetInputLayout(None);
                 self.context
                     .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -2205,6 +2207,8 @@ mod win_impl {
                 self.context
                     .ClearRenderTargetView(back_rtv, &[0.0, 0.0, 0.0, 1.0]);
                 self.context.RSSetViewports(Some(&[vp]));
+                self.context
+                    .RSSetState(Some(&self.rasterizer_cull_none));
                 self.context.IASetInputLayout(None);
                 self.context
                     .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -3526,7 +3530,7 @@ mod win_impl {
             let mut state_by_key: HashMap<String, (bool, f64)> = HashMap::new();
             for b in bindings {
                 // Static image layers have no frame_queue and must not keep the render loop awake.
-                if b.frame_queue.is_none() {
+                if b.frame_queue.is_none() && !b.hw_mf_requested {
                     continue;
                 }
                 let spd = clamp_playback_speed(b.speed);
@@ -3830,6 +3834,7 @@ mod win_impl {
                         }
                         PresenterCommand::SetFrameSource(src) => {
                             let switch_single = src.is_some();
+                            let cleared = src.is_none();
                             frame_source = src;
                             if switch_single {
                                 use_multi_layer = false;
@@ -3838,6 +3843,11 @@ mod win_impl {
                                 if let Some(p) = pipeline.as_mut() {
                                     p.clear_layer_textures();
                                 }
+                            } else if cleared {
+                                if let Some(p) = pipeline.as_mut() {
+                                    p.has_frame = false;
+                                }
+                                dirty = true;
                             }
                         }
                         PresenterCommand::SetLayerBindings(mut bindings) => {
@@ -3875,7 +3885,7 @@ mod win_impl {
                                     }
                                 }
                             }
-                            use_multi_layer = true;
+                            use_multi_layer = !bindings.is_empty();
                             layer_bindings = bindings;
                             dirty = true;
                         }
@@ -4811,6 +4821,7 @@ mod win_impl {
                 } else {
                     let any_playing = if use_multi_layer {
                         layer_clocks.values().any(PresentationClock::is_playing)
+                            || layer_bindings.iter().any(|b| b.hw_mf_requested && b.playing)
                     } else {
                         clock.is_playing()
                     };

@@ -1067,6 +1067,7 @@ impl NativeEngineManager {
         guard.texture_pool.clear();
         guard.native_text_specs.clear();
         if let Some(presenter) = guard.presenter.as_ref() {
+            let _ = presenter.send(PresenterCommand::SetFrameSource(None));
             let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
             let _ = presenter.send(PresenterCommand::SetVisualizerLayers(Vec::new()));
             let _ = presenter.send(PresenterCommand::SetTextLayers(Vec::new()));

@@ -104,6 +104,45 @@ export function hasNonNativeD3d11ImageLayer(
 }
 
 /**
+ * Returns true when a video layer points to a local disk path readable by the
+ * native Rust FFmpeg / D3D11VA decoder pipeline. Empty paths and browser/virtual
+ * URLs (`blob:`, `data:`, `http(s):`, `asset:`) stay on WebView2 Output.
+ */
+export function isNativeD3d11VideoLayer(layer: {
+  mediaType: string;
+  path?: string;
+}): boolean {
+  if (layer.mediaType !== 'video') return false;
+  const trimmed = (layer.path ?? '').trim();
+  if (!trimmed || REMOTE_OR_VIRTUAL_URI_RE.test(trimmed)) return false;
+  return true;
+}
+
+/**
+ * Returns true when an enabled, visible video layer cannot be decoded natively
+ * by D3D11 (e.g. missing disk path or `blob:`/`http:`/`asset:` URL) and must
+ * fall back to WebView2 Output instead of being silently hidden.
+ */
+export function hasNonNativeD3d11VideoLayer(
+  layers: ReadonlyArray<{
+    enabled: boolean;
+    mediaType: string;
+    opacity: number;
+    fadeFactor: number;
+    path?: string;
+  }>
+): boolean {
+  return layers.some(
+    (l) =>
+      l.enabled &&
+      l.mediaType === 'video' &&
+      l.opacity > 0.001 &&
+      l.fadeFactor > 0.001 &&
+      !isNativeD3d11VideoLayer(l)
+  );
+}
+
+/**
  * Returns true when an enabled audio / visualizer layer is visible so D3D11
  * single-video output cleanly falls back to WebView2 Canvas2D output.
  */

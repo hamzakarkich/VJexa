@@ -275,5 +275,30 @@ describe('Native Windows parity and stability source invariants', () => {
 
     const engineSrc = readFileSync(resolve(process.cwd(), 'src/engine/PlaybackEngine.ts'), 'utf8');
     expect(engineSrc).toMatch(/private sampleAudioViz[\s\S]{0,420}this\.externalVisualizerFrames\.get\(layer\.id\)/);
+
+    expect(d3d11).toContain('use_multi_layer = !bindings.is_empty();');
+    const cullNoneBindings = d3d11.match(/RSSetState\(Some\(&self\.rasterizer_cull_none\)\)/g) ?? [];
+    expect(cullNoneBindings.length).toBeGreaterThanOrEqual(4);
+    expect(d3d11).toContain('b.hw_mf_requested && b.playing');
+    expect(d3d11).toMatch(/PresenterCommand::SetFrameSource\(src\)[\s\S]{0,900}p\.has_frame = false;/);
+
+    const modRs = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/mod.rs'), 'utf8');
+    expect(modRs).toContain('PresenterCommand::SetFrameSource(None)');
+
+    const appTsx = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    expect(appTsx).toContain('if (!poolStatus)');
+    expect(appTsx).toContain('d3d11MultiLayerSigRef.current === sig');
+    expect(appTsx).toContain('d3d11TextSigRef.current === sig');
+    expect(appTsx).toContain('hasNonNativeD3d11VideoLayer');
+    expect(appTsx).toContain('isNativeD3d11VideoLayer');
+
+    const imgOut = readFileSync(resolve(process.cwd(), 'src/lib/imageOutput.ts'), 'utf8');
+    expect(imgOut).toContain('export function isNativeD3d11VideoLayer');
+    expect(imgOut).toContain('export function hasNonNativeD3d11VideoLayer');
+
+    const remoteOut = readFileSync(resolve(process.cwd(), 'src/components/RemoteOutputWindow.tsx'), 'utf8');
+    expect(remoteOut).toContain("useState<'webgl' | 'canvas2d'>('canvas2d')");
+    expect(remoteOut).toContain("style={{ display: visibleBackend === 'canvas2d' ? 'block' : 'none' }}");
+    expect(remoteOut).toContain("style={{ display: visibleBackend === 'webgl' ? 'block' : 'none' }}");
   });
 });

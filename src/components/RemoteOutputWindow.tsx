@@ -102,6 +102,7 @@ export function RemoteOutputWindow() {
   const [dims, setDims] = useState(() =>
     computeOutputCanvasDimensions(1920, 1080, perfProfileRef.current)
   );
+  const [visibleBackend, setVisibleBackend] = useState<'webgl' | 'canvas2d'>('canvas2d');
   const [directMediaId, setDirectMediaId] = useState<string | null>(null);
   const [outputMapping, setOutputMapping] = useState<OutputMappingConfig | undefined>(undefined);
 
@@ -487,6 +488,7 @@ export function RemoteOutputWindow() {
       const cgl = canvasGlRef.current;
       if (c2d) c2d.style.display = backend === 'canvas2d' ? 'block' : 'none';
       if (cgl) cgl.style.display = backend === 'webgl' ? 'block' : 'none';
+      setVisibleBackend(backend);
     };
 
     const ensureWebGL = (): WebGLCompositor | null => {
@@ -1187,7 +1189,7 @@ export function RemoteOutputWindow() {
         height={dims.height}
         aria-label="VJexa live fullscreen output"
         className={`h-full w-full bg-black object-contain ${directMediaId ? 'opacity-0' : 'opacity-100'}`}
-        style={{ display: 'block' }}
+        style={{ display: visibleBackend === 'canvas2d' ? 'block' : 'none' }}
       />
       <canvas
         ref={canvasGlRef}
@@ -1195,7 +1197,7 @@ export function RemoteOutputWindow() {
         height={dims.height}
         aria-label="VJexa live GPU fullscreen output"
         className={`h-full w-full bg-black object-contain ${directMediaId ? 'opacity-0' : 'opacity-100'}`}
-        style={{ display: 'none' }}
+        style={{ display: visibleBackend === 'webgl' ? 'block' : 'none' }}
       />
       {showTestPattern && (
         <svg

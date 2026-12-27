@@ -228,8 +228,10 @@ import {
 } from './lib/nativeAudioSync';
 import {
   hasNonNativeD3d11ImageLayer,
+  hasNonNativeD3d11VideoLayer,
   hasVisibleAudioLayer,
   isNativeD3d11StaticImageLayer,
+  isNativeD3d11VideoLayer,
 } from './lib/imageOutput';
 import { resolvePerformanceProfile, resolvePreviewConfig } from './lib/performance';
 import { PlaybackEngine } from './engine/PlaybackEngine';
@@ -1208,19 +1210,23 @@ function VJexaStudio() {
     };
 
     const nonNativeImageVisible = hasNonNativeD3d11ImageLayer(layers);
+    const nonNativeVideoVisible = hasNonNativeD3d11VideoLayer(layers);
     const audioVisible = hasVisibleAudioLayer(layers);
     const textVisible = hasVisibleTextLayer(layers);
     if (
       nonNativeImageVisible ||
+      nonNativeVideoVisible ||
       (audioVisible && !d3d11VisualizerReady) ||
       (textVisible && !d3d11TextReady)
     ) {
       triggerWebViewFallback(
         nonNativeImageVisible
           ? 'animated or non-local image layers yet'
-          : audioVisible && !d3d11VisualizerReady
-            ? 'audio visualizer shader initialization on this GPU'
-            : d3d11TextErrorRef.current || 'DirectWrite text rasterization on this system'
+          : nonNativeVideoVisible
+            ? 'non-local or URL-only video layers'
+            : audioVisible && !d3d11VisualizerReady
+              ? 'audio visualizer shader initialization on this GPU'
+              : d3d11TextErrorRef.current || 'DirectWrite text rasterization on this system'
       );
       return;
     }
@@ -1236,7 +1242,7 @@ function VJexaStudio() {
     }
 
     const activeVideoLayers = [...layers]
-      .filter((l) => l.enabled && l.mediaType === 'video' && Boolean(l.path))
+      .filter((l) => l.enabled && isNativeD3d11VideoLayer(l))
       .sort((a, b) => a.zIndex - b.zIndex);
     const activeNativeImageLayers = [...layers]
       .filter((l) => l.enabled && isNativeD3d11StaticImageLayer(l))
@@ -1320,7 +1326,20 @@ function VJexaStudio() {
             if (textSig !== d3d11TextSigRef.current) {
               d3d11TextSigRef.current = textSig;
               d3d11TextHadLayersRef.current = textPayloads.length > 0;
-              await nativeRendererSyncTextLayers(textPayloads);
+              const ok = await nativeRendererSyncTextLayers(textPayloads);
+              if (!ok && textPayloads.length > 0) {
+                if (d3d11TextSigRef.current === textSig) {
+                  d3d11TextSigRef.current = '';
+                }
+                d3d11TextHadLayersRef.current = false;
+                d3d11TextErrorRef.current = 'DirectWrite text sync failed';
+                d3d11TextReadyRef.current = false;
+                setD3d11TextReady(false);
+                if (epoch === queue.currentEpoch() && d3d11OutputActiveRef.current) {
+                  triggerWebViewFallback('DirectWrite text sync failed');
+                }
+                return;
+              }
             }
           }
           const poolStatus = await nativeSyncMultiLayers({
@@ -1335,13 +1354,17 @@ function VJexaStudio() {
             output_height: settings.height,
             fit_mode: settings.fitMode === 'cover' ? 'cover' : 'contain',
           });
-          if (
-            poolStatus?.requires_webview2_overlay &&
+          if (!poolStatus) {
+            if (d3d11MultiLayerSigRef.current === sig) {
+              d3d11MultiLayerSigRef.current = '';
+            }
+          } else if (
+            poolStatus.requires_webview2_overlay &&
             epoch === queue.currentEpoch() &&
             d3d11OutputActiveRef.current
           ) {
             triggerWebViewFallback(poolStatus.fallback_reason || 'one or more active layers');
-          } else if (poolStatus && epoch === queue.currentEpoch() && d3d11OutputActiveRef.current) {
+          } else if (epoch === queue.currentEpoch() && d3d11OutputActiveRef.current) {
             const skipped = poolStatus.skipped_over_budget ?? 0;
             if (skipped > 0 && skipped !== d3d11SkippedBudgetRef.current) {
               d3d11SkippedBudgetRef.current = skipped;
@@ -1789,6 +1812,10 @@ function VJexaStudio() {
       if (!d3d11OutputActiveRef.current || epoch !== queue.currentEpoch()) return;
       const ok = await nativeRendererSyncTextLayers(payloads);
       if (!ok && payloads.length > 0) {
+        if (d3d11TextSigRef.current === sig) {
+          d3d11TextSigRef.current = '';
+        }
+        d3d11TextHadLayersRef.current = false;
         d3d11TextErrorRef.current = 'DirectWrite text sync failed';
         d3d11TextReadyRef.current = false;
         setD3d11TextReady(false);
@@ -3479,10 +3506,13 @@ function VJexaStudio() {
       let d3d11FallbackReason: string | null = null;
       const activeLayers = engine.getLayers();
       const nonNativeImageVisible = hasNonNativeD3d11ImageLayer(activeLayers);
+      const nonNativeVideoVisible = hasNonNativeD3d11VideoLayer(activeLayers);
       const audioLayerVisible = hasVisibleAudioLayer(activeLayers);
       const textLayerVisible = hasVisibleTextLayer(activeLayers);
       if (settings.outputEngine === 'd3d11' && nonNativeImageVisible) {
         d3d11FallbackReason = 'animated or non-local image layers use WebView2 Output';
+      } else if (settings.outputEngine === 'd3d11' && nonNativeVideoVisible) {
+        d3d11FallbackReason = 'non-local or URL-only video layers use WebView2 Output';
       } else if (settings.outputEngine === 'd3d11') {
         try {
           await nativeSetPreferredMediaBackend('native-ffmpeg-d3d11');
