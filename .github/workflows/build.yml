@@ -1105,6 +1105,12 @@ jobs:
             Write-Host "Skipping automatic Microsoft Store submission (one or more MS_* GitHub Secrets are not set yet)."
           }
 
+      - name: Set up Microsoft Store Developer CLI
+        if: |
+          (github.event_name != 'workflow_dispatch' || inputs.publish_to_store != false) &&
+          steps.creds.outputs.ready == 'true'
+        uses: microsoft/microsoft-store-apppublisher@v1
+
       - name: Submit MSIX to Microsoft Store
         if: |
           (github.event_name != 'workflow_dispatch' || inputs.publish_to_store != false) &&
@@ -1119,17 +1125,22 @@ jobs:
           MSIX_FILE: ${{ steps.pack.outputs.msix_file }}
         run: |
           $ErrorActionPreference = "Stop"
-          winget install --id Microsoft.MSStoreCLI --exact --source winget --accept-source-agreements --accept-package-agreements
-          $cliBin = Get-ChildItem -Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter "msstore.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($cliBin) {
-            $env:PATH = "$($cliBin.DirectoryName);$env:PATH"
-          }
+          $msixSrc = (Resolve-Path "$env:MSIX_FILE").Path
+          $uploadDir = Join-Path $env:RUNNER_TEMP "msix-upload"
+          if (Test-Path $uploadDir) { Remove-Item $uploadDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $uploadDir | Out-Null
+          $msixDst = Join-Path $uploadDir (Split-Path -Leaf $msixSrc)
+          Copy-Item $msixSrc -Destination $msixDst -Force
+
           msstore reconfigure `
             --tenantId "$env:MS_TENANT_ID" `
             --sellerId "$env:MS_SELLER_ID" `
             --clientId "$env:MS_CLIENT_ID" `
             --clientSecret "$env:MS_CLIENT_SECRET"
-          msstore publish "$env:MSIX_FILE" --productId "$env:MS_PRODUCT_ID"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          msstore publish "$uploadDir" --inputFile "$msixDst" --appId "$env:MS_PRODUCT_ID"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   verify-extra-features:
     name: Extra Features Check
