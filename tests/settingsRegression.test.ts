@@ -210,12 +210,14 @@ describe('Settings wiring invariants (React & Rust)', () => {
     expect(dialog).toContain('draftSettings.computeMode');
   });
 
-  it('MobileRemoteTab validates TCP port range and surfaces start/stop errors', () => {
+  it('MobileRemoteTab renders minimal QR + PIN UI and surfaces start/stop errors', () => {
     const tab = readProjectFile('src/components/MobileRemoteTab.tsx');
-    expect(tab).toContain('portInput');
+    expect(tab).toContain('QRCode.toCanvas');
+    expect(tab).toContain('REMOTE_DEFAULT_PORT');
     expect(tab).toContain('localError');
-    expect(tab).toContain('1024');
-    expect(tab).toContain('65535');
+    expect(tab).toContain('status.pin');
+    expect(tab).not.toContain('netsh advfirewall');
+    expect(tab).not.toContain('Desktop IP');
   });
 
   it('Rust backend defines and registers set_output_always_on_top -> PresenterCommand::SetAlwaysOnTop', () => {

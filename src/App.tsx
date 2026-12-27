@@ -3292,10 +3292,12 @@ function VJexaStudio() {
 
   const lastRemoteThumbSigRef = useRef<string>('');
   const lastRemoteServerRunningRef = useRef<boolean>(false);
+  const lastRemoteClientCountRef = useRef<number>(0);
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    if (!lastRemoteServerRunningRef.current) return;
+    if (!lastRemoteServerRunningRef.current || lastRemoteClientCountRef.current <= 0) return;
     const timer = window.setTimeout(() => {
+      if (!lastRemoteServerRunningRef.current || lastRemoteClientCountRef.current <= 0) return;
       const thumbSig = computeRemoteDeckThumbSignature(remoteStateSnapshot.decks);
       const shouldSendThumbs = thumbSig !== lastRemoteThumbSigRef.current;
       lastRemoteThumbSigRef.current = thumbSig;
@@ -3332,6 +3334,7 @@ function VJexaStudio() {
       const running = Boolean(st?.running);
       const clientCount = running ? st?.clientCount ?? 0 : 0;
       lastRemoteServerRunningRef.current = running;
+      lastRemoteClientCountRef.current = clientCount;
       hasClients = running && clientCount > 0;
       if (clientCount > prevClientCount && remoteStateRef.current) {
         // Send full snapshot including thumbnails once when a client connects.

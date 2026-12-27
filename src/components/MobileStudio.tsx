@@ -51,7 +51,6 @@ import {
 import {
   REMOTE_DEFAULT_PORT,
   buildRemoteWsUrl,
-  classifyLanHostKind,
   formatRemoteHostPort,
   isValidRemotePreviewDataUrl,
   normalizeRemoteHost,
@@ -139,11 +138,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
     }
   });
   const [remotePin, setRemotePin] = useState('');
-  const [remoteLinkInput, setRemoteLinkInput] = useState('');
-  const [showManualConnect, setShowManualConnect] = useState(false);
   const [qrScanning, setQrScanning] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
-  const [autoReconnect, setAutoReconnect] = useState(true);
+  const autoReconnect = true;
   const [connStatus, setConnStatus] = useState<RemoteConnectionStatus>('disconnected');
   const [connectingLabel, setConnectingLabel] = useState<string | null>(null);
   const [connError, setConnError] = useState<string | null>(null);
@@ -154,15 +151,34 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const reconnectTimerRef = useRef<number | null>(null);
   const connectTimerRef = useRef<number | null>(null);
   const heartbeatTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const lastConnectArgsRef = useRef<{
+    host: string;
+    port: number;
+    pin: string;
+    hosts: string[];
+  } | null>(null);
   const activeAttemptIdRef = useRef(0);
   const manualDisconnectRef = useRef(false);
-  const everConnectedRef = useRef(false);
   const tapTimesRef = useRef<number[]>([]);
   const flashTimerRef = useRef<number | null>(null);
   const clipUrlsRef = useRef<Record<string, string>>({});
   const qrVideoRef = useRef<HTMLVideoElement | null>(null);
   const qrStreamRef = useRef<MediaStream | null>(null);
   const qrRafRef = useRef<number>(0);
+
+  // Optimistic slider values + throttle buffers so remote faders never stutter or snap back.
+  const [optimisticOpacity, setOptimisticOpacity] = useState<number | null>(null);
+  const [optimisticVolume, setOptimisticVolume] = useState<number | null>(null);
+  const [optimisticLayerOpacities, setOptimisticLayerOpacities] = useState<Record<string, number>>(
+    {}
+  );
+  const throttleStateRef = useRef<
+    Map<string, { lastSent: number; timer: number | null; pending: RemoteCommand | null }>
+  >(new Map());
+  const optimisticClearTimersRef = useRef<Map<string, number>>(new Map());
 
   clipUrlsRef.current = clipUrls;
 
@@ -212,7 +228,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   // Brief auto-clearing status toast
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => {
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
       setNotice((curr) => (curr === msg ? null : curr));
     }, 2400);
   }, []);
@@ -238,15 +256,25 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
     };
   }, [audioReact, bpm, engine, mode]);
 
-  // Clean up WebSocket on unmount
+  // Clean up WebSocket & timers on unmount
   useEffect(() => {
+    const throttles = throttleStateRef.current;
+    const clearTimers = optimisticClearTimersRef.current;
     return () => {
       manualDisconnectRef.current = true;
       activeAttemptIdRef.current += 1;
+      probeAbortRef.current?.abort();
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       if (connectTimerRef.current) window.clearTimeout(connectTimerRef.current);
       if (heartbeatTimerRef.current) window.clearInterval(heartbeatTimerRef.current);
       if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+      if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+      throttles.forEach((entry) => {
+        if (entry.timer) window.clearTimeout(entry.timer);
+      });
+      throttles.clear();
+      clearTimers.forEach((id) => window.clearTimeout(id));
+      clearTimers.clear();
       wsRef.current?.close();
     };
   }, []);
@@ -262,9 +290,66 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
     }
   }, []);
 
+  const sendThrottledRemote = useCallback(
+    (key: string, command: RemoteCommand, flush = false) => {
+      const THROTTLE_MS = 40;
+      const map = throttleStateRef.current;
+      let entry = map.get(key);
+      if (!entry) {
+        entry = { lastSent: 0, timer: null, pending: null };
+        map.set(key, entry);
+      }
+      if (flush) {
+        if (entry.timer) {
+          window.clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+        entry.pending = null;
+        entry.lastSent = performance.now();
+        sendRemote(command);
+        return;
+      }
+      const now = performance.now();
+      const elapsed = now - entry.lastSent;
+      if (elapsed >= THROTTLE_MS && !entry.timer) {
+        entry.lastSent = now;
+        sendRemote(command);
+        return;
+      }
+      entry.pending = command;
+      if (!entry.timer) {
+        const waitMs = Math.max(8, THROTTLE_MS - elapsed);
+        entry.timer = window.setTimeout(() => {
+          const current = map.get(key);
+          if (!current) return;
+          current.timer = null;
+          if (current.pending) {
+            const cmd = current.pending;
+            current.pending = null;
+            current.lastSent = performance.now();
+            sendRemote(cmd);
+          }
+        }, waitMs);
+      }
+    },
+    [sendRemote]
+  );
+
+  const scheduleOptimisticClear = useCallback((key: string, clearFn: () => void) => {
+    const existing = optimisticClearTimersRef.current.get(key);
+    if (existing) window.clearTimeout(existing);
+    const id = window.setTimeout(() => {
+      optimisticClearTimersRef.current.delete(key);
+      clearFn();
+    }, 450);
+    optimisticClearTimersRef.current.set(key, id);
+  }, []);
+
   const disconnectRemote = useCallback(() => {
     manualDisconnectRef.current = true;
-    everConnectedRef.current = false;
+    reconnectAttemptRef.current = 0;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
     if (reconnectTimerRef.current) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -282,6 +367,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       wsRef.current.close();
       wsRef.current = null;
     }
+    setOptimisticOpacity(null);
+    setOptimisticVolume(null);
+    setOptimisticLayerOpacities({});
     setConnStatus('disconnected');
     setConnectingLabel(null);
     setConnError(null);
@@ -293,7 +381,8 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       hostOverride?: string,
       portOverride?: number,
       pinOverride?: string,
-      hostsOverride?: readonly string[]
+      hostsOverride?: readonly string[],
+      options?: { isReconnect?: boolean }
     ) => {
       const rawHost = (hostOverride ?? remoteHost).trim();
       const normalizedPrimary = normalizeRemoteHost(rawHost);
@@ -307,7 +396,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       const targetPin = (pinOverride ?? remotePin).replace(/[^0-9]/g, '');
 
       if (candidates.length === 0) {
-        setConnError('Enter the desktop IP address from VJexa Settings.');
+        setConnError('Scan the QR code on VJexa Desktop first.');
         setConnStatus('error');
         setConnectingLabel(null);
         return;
@@ -320,6 +409,18 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       }
 
       manualDisconnectRef.current = false;
+      if (!options?.isReconnect) {
+        reconnectAttemptRef.current = 0;
+      }
+      lastConnectArgsRef.current = {
+        host: candidates[0],
+        port: targetPort,
+        pin: targetPin,
+        hosts: [...candidates],
+      };
+
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
       if (reconnectTimerRef.current) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
@@ -352,7 +453,6 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       setConnStatus('connecting');
       setConnError(null);
 
-      const perHostTimeoutMs = candidates.length > 1 ? 2500 : 6000;
       let diagnosticStarted = false;
       let opened = false;
       let authRejected = false;
@@ -371,6 +471,25 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         }
       };
 
+      const scheduleReconnect = (preferredHost: string, orderedHosts: string[]) => {
+        if (!autoReconnect || manualDisconnectRef.current || authRejected) return;
+        const attempt = reconnectAttemptRef.current;
+        reconnectAttemptRef.current = Math.min(attempt + 1, 6);
+        const baseDelay = Math.min(10_000, 1000 * Math.pow(2, attempt));
+        const jitter = Math.floor(Math.random() * 400);
+        if (reconnectTimerRef.current) {
+          window.clearTimeout(reconnectTimerRef.current);
+        }
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (!manualDisconnectRef.current && activeAttemptIdRef.current === attemptId) {
+            connectRemote(preferredHost, targetPort, targetPin, orderedHosts, {
+              isReconnect: true,
+            });
+          }
+        }, baseDelay + jitter);
+      };
+
       const runReachabilityHint = (timedOut: boolean, probeTarget: string) => {
         if (
           diagnosticStarted ||
@@ -383,7 +502,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         diagnosticStarted = true;
         const probeHost = formatRemoteHostPort(probeTarget, targetPort);
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const abortId = ctrl ? window.setTimeout(() => ctrl.abort(), 2000) : 0;
+        const abortId = ctrl ? window.setTimeout(() => ctrl.abort(), 1800) : 0;
         fetch(`http://${probeHost}/ping`, {
           method: 'GET',
           cache: 'no-store',
@@ -399,8 +518,17 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               return;
             }
             if (res.ok) {
+              // Desktop answered /ping but rejected the WebSocket upgrade (likely 401/429/503).
+              // Stop auto-retrying immediately so we never trigger the 60s auth rate-limit lockout.
+              authRejected = true;
+              manualDisconnectRef.current = true;
+              if (reconnectTimerRef.current) {
+                window.clearTimeout(reconnectTimerRef.current);
+                reconnectTimerRef.current = null;
+              }
+              setConnStatus('auth-error');
               setConnError(
-                `Desktop answered on ${probeTarget}:${targetPort}, but WebSocket was rejected. Re-check the 6-digit PIN, wait briefly if locked out, or scan a fresh QR code.`
+                'Desktop rejected the connection. Check the 6-digit PIN or scan a fresh QR code.'
               );
             }
           })
@@ -415,9 +543,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             }
             if (timedOut) {
               setConnError(
-                candidates.length > 1
-                  ? `Tried ${candidates.length} addresses (${candidates.join(', ')}) on port ${targetPort} and timed out. Use Mobile Hotspot, USB Tethering, or allow Windows Firewall.`
-                  : `Timed out reaching ${probeTarget}:${targetPort}. Confirm Desktop Remote Server is Running, both devices share the same Wi-Fi (no hotspot isolation), and Windows Firewall allows port ${targetPort}.`
+                'Connection timed out. Make sure both devices are on the same network and scan the QR code again.'
               );
             }
           })
@@ -426,244 +552,335 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           });
       };
 
-      const attemptHost = (index: number) => {
-        if (manualDisconnectRef.current || authRejected || activeAttemptIdRef.current !== attemptId) {
+      const startWebSocketSequence = (orderedCandidates: string[]) => {
+        if (
+          manualDisconnectRef.current ||
+          authRejected ||
+          activeAttemptIdRef.current !== attemptId
+        ) {
           return;
         }
-        const candidate = candidates[index];
-        const kind = classifyLanHostKind(candidate);
-        const label =
-          candidates.length > 1
-            ? `Trying ${kind === 'hotspot' ? 'Hotspot ' : ''}${candidate} (${index + 1}/${candidates.length})…`
-            : `Connecting to ${candidate}…`;
-        setConnectingLabel(label);
+        const perHostTimeoutMs = orderedCandidates.length > 1 ? 2000 : 5000;
 
-        let settled = false;
-        let lastMessageAt = Date.now();
-        const url = buildRemoteWsUrl(candidate, targetPort, targetPin);
-        let ws: WebSocket;
-        try {
-          ws = new WebSocket(url);
-        } catch (err) {
-          if (index + 1 < candidates.length) {
-            attemptHost(index + 1);
-            return;
-          }
-          setConnStatus('error');
-          setConnectingLabel(null);
-          setConnError(err instanceof Error ? err.message : 'Unable to connect to Desktop.');
-          runReachabilityHint(false, candidates[0]);
-          return;
-        }
-
-        wsRef.current = ws;
-
-        const handleCandidateFailure = (timedOut: boolean) => {
-          if (settled || opened || authRejected || manualDisconnectRef.current) return;
-          if (activeAttemptIdRef.current !== attemptId) return;
-          settled = true;
-          clearConnectTimer();
-          clearHeartbeatTimer();
-          if (wsRef.current === ws) wsRef.current = null;
-          try {
-            ws.close();
-          } catch {
-            // ignore close error
-          }
-          if (index + 1 < candidates.length) {
-            attemptHost(index + 1);
-            return;
-          }
-          setConnStatus((curr) => (curr === 'auth-error' ? curr : 'error'));
-          setConnectingLabel(null);
-          setConnError(
-            candidates.length > 1
-              ? `Could not reach Desktop across ${candidates.length} addresses (${candidates.join(', ')}) on port ${targetPort}.`
-              : `Could not reach ${candidate}:${targetPort}. Check Wi-Fi, Desktop IP, and Windows Firewall (port ${targetPort}).`
-          );
-          runReachabilityHint(timedOut, candidates[0]);
-        };
-
-        connectTimerRef.current = window.setTimeout(() => {
+        const attemptHost = (index: number) => {
           if (
-            activeAttemptIdRef.current === attemptId &&
-            wsRef.current === ws &&
-            ws.readyState === WebSocket.CONNECTING
+            manualDisconnectRef.current ||
+            authRejected ||
+            activeAttemptIdRef.current !== attemptId
           ) {
-            handleCandidateFailure(true);
-          }
-        }, perHostTimeoutMs);
-
-        ws.onopen = () => {
-          if (activeAttemptIdRef.current !== attemptId || manualDisconnectRef.current) {
-            ws.close();
             return;
           }
-          clearConnectTimer();
-          clearHeartbeatTimer();
-          opened = true;
-          settled = true;
-          lastMessageAt = Date.now();
-          everConnectedRef.current = true;
+          const candidate = orderedCandidates[index];
+          const label =
+            orderedCandidates.length > 1
+              ? `Connecting… (${index + 1}/${orderedCandidates.length})`
+              : `Connecting to ${candidate}…`;
+          setConnectingLabel(label);
 
-          const promoted = [candidate, ...candidates.filter((h) => h !== candidate)];
-          setRemoteHost(candidate);
-          setRemoteHosts(promoted);
+          let settled = false;
+          let lastMessageAt = Date.now();
+          const url = buildRemoteWsUrl(candidate, targetPort, targetPin);
+          let ws: WebSocket;
           try {
-            localStorage.setItem(STORAGE_REMOTE_HOST_KEY, candidate);
-            localStorage.setItem(STORAGE_REMOTE_HOSTS_KEY, JSON.stringify(promoted));
-            localStorage.setItem(STORAGE_REMOTE_PORT_KEY, String(targetPort));
-          } catch {
-            // ignore storage restrictions
+            ws = new WebSocket(url);
+          } catch (err) {
+            if (index + 1 < orderedCandidates.length) {
+              attemptHost(index + 1);
+              return;
+            }
+            setConnStatus('error');
+            setConnectingLabel(null);
+            setConnError(err instanceof Error ? err.message : 'Unable to connect to Desktop.');
+            runReachabilityHint(false, orderedCandidates[0]);
+            return;
           }
 
-          setConnStatus('connected');
-          setConnectingLabel(null);
-          setConnError(null);
-          setMode('remote');
-          sendRemote({ type: 'REQUEST_STATE' });
-          showNotice(`Connected to VJexa Desktop (${candidate})`);
-          heartbeatTimerRef.current = window.setInterval(() => {
-            if (activeAttemptIdRef.current !== attemptId || ws.readyState !== WebSocket.OPEN) {
-              clearHeartbeatTimer();
-              return;
-            }
-            if (Date.now() - lastMessageAt > 40_000) {
-              clearHeartbeatTimer();
-              try {
-                ws.close();
-              } catch {
-                // ignore close error
-              }
-              return;
-            }
-            try {
-              ws.send(JSON.stringify({ type: 'COMMAND', command: { type: 'PING' } }));
-            } catch {
-              clearHeartbeatTimer();
-            }
-          }, 15_000);
-        };
+          wsRef.current = ws;
 
-        ws.onmessage = (event) => {
-          if (activeAttemptIdRef.current !== attemptId) return;
-          lastMessageAt = Date.now();
-          try {
-            const msg = JSON.parse(String(event.data)) as RemoteServerMessage;
-            if (msg.type === 'PONG') {
-              return;
-            }
-            if (msg.type === 'STATE' && msg.payload) {
-              setRemoteState((prev) => {
-                // Preserve previously received clip thumbnails when desktop omits unchanged blobs.
-                if (!prev) return msg.payload;
-                const prevThumbs = new Map<string, string>();
-                for (const d of prev.decks) {
-                  for (const c of d.clips) {
-                    if (c.thumbnail) prevThumbs.set(c.id, c.thumbnail);
-                  }
-                }
-                return {
-                  ...msg.payload,
-                  decks: msg.payload.decks.map((d) => ({
-                    ...d,
-                    clips: d.clips.map((c) =>
-                      c.thumbnail || !prevThumbs.has(c.id)
-                        ? c
-                        : { ...c, thumbnail: prevThumbs.get(c.id) }
-                    ),
-                  })),
-                };
-              });
-              setActiveRemoteDeckId((curr) =>
-                curr && msg.payload.decks.some((d) => d.id === curr)
-                  ? curr
-                  : (msg.payload.activeDeckId ?? msg.payload.decks[0]?.id ?? null)
-              );
-            } else if (msg.type === 'PREVIEW_FRAME' && isValidRemotePreviewDataUrl(msg.dataUrl)) {
-              setRemotePreviewUrl(msg.dataUrl);
-            } else if (msg.type === 'AUTH_ERROR') {
-              authRejected = true;
-              settled = true;
-              clearConnectTimer();
-              clearHeartbeatTimer();
-              setConnStatus('auth-error');
-              setConnectingLabel(null);
-              setConnError(msg.message || 'Invalid PIN.');
-              manualDisconnectRef.current = true;
-              ws.close();
-            }
-          } catch {
-            // ignore malformed payload
-          }
-        };
-
-        ws.onerror = () => {
-          if (activeAttemptIdRef.current !== attemptId) return;
-          if (!opened) {
-            handleCandidateFailure(false);
-          } else {
+          const handleCandidateFailure = (timedOut: boolean) => {
+            if (settled || opened || authRejected || manualDisconnectRef.current) return;
+            if (activeAttemptIdRef.current !== attemptId) return;
+            settled = true;
             clearConnectTimer();
             clearHeartbeatTimer();
-          }
+            if (wsRef.current === ws) wsRef.current = null;
+            try {
+              ws.close();
+            } catch {
+              // ignore close error
+            }
+            if (index + 1 < orderedCandidates.length) {
+              attemptHost(index + 1);
+              return;
+            }
+            setConnStatus((curr) => (curr === 'auth-error' ? curr : 'error'));
+            setConnectingLabel(null);
+            setConnError(
+              orderedCandidates.length > 1
+                ? 'Could not reach VJexa Desktop. Make sure both devices are on the same network and scan the QR code again.'
+                : 'Could not connect. Scan the Desktop QR code again and check your PIN.'
+            );
+            runReachabilityHint(timedOut, orderedCandidates[0]);
+          };
+
+          connectTimerRef.current = window.setTimeout(() => {
+            if (
+              activeAttemptIdRef.current === attemptId &&
+              wsRef.current === ws &&
+              ws.readyState === WebSocket.CONNECTING
+            ) {
+              handleCandidateFailure(true);
+            }
+          }, perHostTimeoutMs);
+
+          ws.onopen = () => {
+            if (activeAttemptIdRef.current !== attemptId || manualDisconnectRef.current) {
+              ws.close();
+              return;
+            }
+            clearConnectTimer();
+            clearHeartbeatTimer();
+            opened = true;
+            settled = true;
+            lastMessageAt = Date.now();
+            reconnectAttemptRef.current = 0;
+
+            const promoted = [candidate, ...orderedCandidates.filter((h) => h !== candidate)];
+            setRemoteHost(candidate);
+            setRemoteHosts(promoted);
+            lastConnectArgsRef.current = {
+              host: candidate,
+              port: targetPort,
+              pin: targetPin,
+              hosts: promoted,
+            };
+            try {
+              localStorage.setItem(STORAGE_REMOTE_HOST_KEY, candidate);
+              localStorage.setItem(STORAGE_REMOTE_HOSTS_KEY, JSON.stringify(promoted));
+              localStorage.setItem(STORAGE_REMOTE_PORT_KEY, String(targetPort));
+            } catch {
+              // ignore storage restrictions
+            }
+
+            setConnStatus('connected');
+            setConnectingLabel(null);
+            setConnError(null);
+            setMode('remote');
+            sendRemote({ type: 'REQUEST_STATE' });
+            showNotice(`Connected to VJexa Desktop (${candidate})`);
+            heartbeatTimerRef.current = window.setInterval(() => {
+              if (activeAttemptIdRef.current !== attemptId || ws.readyState !== WebSocket.OPEN) {
+                clearHeartbeatTimer();
+                return;
+              }
+              if (Date.now() - lastMessageAt > 40_000) {
+                clearHeartbeatTimer();
+                try {
+                  ws.close();
+                } catch {
+                  // ignore close error
+                }
+                return;
+              }
+              try {
+                ws.send(JSON.stringify({ type: 'COMMAND', command: { type: 'PING' } }));
+              } catch {
+                clearHeartbeatTimer();
+              }
+            }, 15_000);
+          };
+
+          ws.onmessage = (event) => {
+            if (activeAttemptIdRef.current !== attemptId) return;
+            lastMessageAt = Date.now();
+            try {
+              const msg = JSON.parse(String(event.data)) as RemoteServerMessage;
+              if (msg.type === 'PONG') {
+                return;
+              }
+              if (msg.type === 'STATE' && msg.payload) {
+                setRemoteState((prev) => {
+                  // Preserve previously received clip thumbnails when desktop omits unchanged blobs.
+                  if (!prev) return msg.payload;
+                  const prevThumbs = new Map<string, string>();
+                  for (const d of prev.decks) {
+                    for (const c of d.clips) {
+                      if (c.thumbnail) prevThumbs.set(c.id, c.thumbnail);
+                    }
+                  }
+                  return {
+                    ...msg.payload,
+                    decks: msg.payload.decks.map((d) => ({
+                      ...d,
+                      clips: d.clips.map((c) =>
+                        c.thumbnail || !prevThumbs.has(c.id)
+                          ? c
+                          : { ...c, thumbnail: prevThumbs.get(c.id) }
+                      ),
+                    })),
+                  };
+                });
+                setActiveRemoteDeckId((curr) =>
+                  curr && msg.payload.decks.some((d) => d.id === curr)
+                    ? curr
+                    : (msg.payload.activeDeckId ?? msg.payload.decks[0]?.id ?? null)
+                );
+              } else if (msg.type === 'PREVIEW_FRAME' && isValidRemotePreviewDataUrl(msg.dataUrl)) {
+                setRemotePreviewUrl(msg.dataUrl);
+              } else if (msg.type === 'AUTH_ERROR') {
+                authRejected = true;
+                settled = true;
+                clearConnectTimer();
+                clearHeartbeatTimer();
+                setConnStatus('auth-error');
+                setConnectingLabel(null);
+                setConnError(msg.message || 'Invalid PIN.');
+                manualDisconnectRef.current = true;
+                ws.close();
+              }
+            } catch {
+              // ignore malformed payload
+            }
+          };
+
+          ws.onerror = () => {
+            if (activeAttemptIdRef.current !== attemptId) return;
+            if (!opened) {
+              handleCandidateFailure(false);
+            } else {
+              clearConnectTimer();
+              clearHeartbeatTimer();
+            }
+          };
+
+          ws.onclose = (ev) => {
+            clearConnectTimer();
+            clearHeartbeatTimer();
+            if (activeAttemptIdRef.current !== attemptId) return;
+            if (wsRef.current === ws) wsRef.current = null;
+            if (ev.code === 4401) {
+              authRejected = true;
+              settled = true;
+              setConnStatus('auth-error');
+              setConnectingLabel(null);
+              setConnError(
+                ev.reason
+                  ? `${ev.reason}. Enter the new PIN or scan the fresh QR code.`
+                  : 'PIN changed on VJexa Desktop. Enter the new PIN or scan the fresh QR code.'
+              );
+              manualDisconnectRef.current = true;
+              return;
+            }
+            if (ev.code === 1001) {
+              setConnectingLabel(null);
+              setConnStatus('disconnected');
+              setConnError('Remote server stopped on VJexa Desktop.');
+              manualDisconnectRef.current = true;
+              return;
+            }
+            if (manualDisconnectRef.current || authRejected) {
+              setConnectingLabel(null);
+              setConnStatus((curr) => (curr === 'auth-error' ? curr : 'disconnected'));
+              return;
+            }
+            if (!opened) {
+              handleCandidateFailure(false);
+              return;
+            }
+            setConnectingLabel(null);
+            setConnStatus('disconnected');
+            const reconnectHosts = [
+              candidate,
+              ...orderedCandidates.filter((h) => h !== candidate),
+            ];
+            scheduleReconnect(candidate, reconnectHosts);
+          };
         };
 
-        ws.onclose = (ev) => {
-          clearConnectTimer();
-          clearHeartbeatTimer();
-          if (activeAttemptIdRef.current !== attemptId) return;
-          if (wsRef.current === ws) wsRef.current = null;
-          if (ev.code === 4401) {
-            authRejected = true;
-            settled = true;
-            everConnectedRef.current = false;
-            setConnStatus('auth-error');
-            setConnectingLabel(null);
-            setConnError('Invalid PIN. Check the code on VJexa Desktop.');
-            manualDisconnectRef.current = true;
-            return;
-          }
-          if (manualDisconnectRef.current || authRejected) {
-            setConnectingLabel(null);
-            setConnStatus((curr) => (curr === 'auth-error' ? curr : 'disconnected'));
-            return;
-          }
-          if (!opened) {
-            handleCandidateFailure(false);
-            return;
-          }
-          setConnectingLabel(null);
-          setConnStatus('disconnected');
-          if (autoReconnect) {
-            const reconnectHosts = [candidate, ...candidates.filter((h) => h !== candidate)];
-            reconnectTimerRef.current = window.setTimeout(() => {
-              if (!manualDisconnectRef.current && activeAttemptIdRef.current === attemptId) {
-                connectRemote(candidate, targetPort, targetPin, reconnectHosts);
-              }
-            }, 2500);
-          }
-        };
+        attemptHost(0);
       };
 
-      attemptHost(0);
+      // Parallel Happy-Eyeballs race when multiple LAN candidates exist:
+      // probe /ping in parallel so the fastest reachable IP wins in <500ms.
+      if (candidates.length > 1 && typeof fetch === 'function' && typeof AbortController === 'function') {
+        const ctrl = new AbortController();
+        probeAbortRef.current = ctrl;
+        const probeTimeoutId = window.setTimeout(() => ctrl.abort(), 1400);
+        setConnectingLabel('Finding VJexa Desktop…');
+
+        let winnerFound = false;
+        let finishedCount = 0;
+
+        candidates.forEach((candidate) => {
+          const probeHost = formatRemoteHostPort(candidate, targetPort);
+          fetch(`http://${probeHost}/ping`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: ctrl.signal,
+          })
+            .then((res) => {
+              if (
+                winnerFound ||
+                manualDisconnectRef.current ||
+                activeAttemptIdRef.current !== attemptId
+              ) {
+                return;
+              }
+              if (res.ok) {
+                winnerFound = true;
+                window.clearTimeout(probeTimeoutId);
+                ctrl.abort();
+                probeAbortRef.current = null;
+                const reordered = [candidate, ...candidates.filter((h) => h !== candidate)];
+                startWebSocketSequence(reordered);
+              }
+            })
+            .catch(() => {
+              // ignore individual probe failure or abort
+            })
+            .finally(() => {
+              finishedCount += 1;
+              if (
+                finishedCount === candidates.length &&
+                !winnerFound &&
+                !manualDisconnectRef.current &&
+                activeAttemptIdRef.current === attemptId
+              ) {
+                window.clearTimeout(probeTimeoutId);
+                probeAbortRef.current = null;
+                startWebSocketSequence(candidates);
+              }
+            });
+        });
+      } else {
+        startWebSocketSequence(candidates);
+      }
     },
     [autoReconnect, remoteHost, remoteHosts, remotePin, remotePort, sendRemote, showNotice]
   );
 
-  const handleApplyLinkString = () => {
-    const parsed = parseRemoteConnectionString(remoteLinkInput, remotePort);
-    if (!parsed) {
-      setConnError('Paste the connection link copied from VJexa Desktop.');
-      setConnStatus('error');
-      return;
-    }
-    setRemoteHost(parsed.host);
-    setRemoteHosts(parsed.hosts);
-    setRemotePort(parsed.port);
-    if (parsed.pin) setRemotePin(parsed.pin);
-    setRemoteLinkInput('');
-    connectRemote(parsed.host, parsed.port, parsed.pin || remotePin, parsed.hosts);
-  };
+  // Fast reconnect when phone returns to foreground or regains network connectivity.
+  useEffect(() => {
+    const triggerFastReconnect = () => {
+      if (mode !== 'remote' || manualDisconnectRef.current) return;
+      if (connStatus === 'connected' || connStatus === 'connecting' || connStatus === 'auth-error') {
+        return;
+      }
+      const last = lastConnectArgsRef.current;
+      if (!last || !last.pin || last.hosts.length === 0) return;
+      reconnectAttemptRef.current = 0;
+      connectRemote(last.host, last.port, last.pin, last.hosts, { isReconnect: true });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') triggerFastReconnect();
+    };
+    window.addEventListener('online', triggerFastReconnect);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', triggerFastReconnect);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [connStatus, connectRemote, mode]);
 
   const stopQrScanner = useCallback(() => {
     if (qrRafRef.current) {
@@ -683,7 +900,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const startQrScanner = useCallback(async () => {
     setQrError(null);
     if (!navigator.mediaDevices?.getUserMedia) {
-      setQrError('Camera is not available on this device. Use the PIN & manual IP option below.');
+      setQrError('Camera is not available on this device.');
       return;
     }
     try {
@@ -713,17 +930,20 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           }
           scanCtx.drawImage(video, 0, 0, w, h);
           const img = scanCtx.getImageData(0, 0, w, h);
-          const code = jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
+          const code = jsQR(img.data, w, h, { inversionAttempts: 'attemptBoth' });
           if (code?.data) {
             const parsed = parseRemoteConnectionString(code.data, remotePort);
             if (parsed) {
               stopQrScanner();
+              if (!parsed.pin) {
+                setQrError('QR code is missing a PIN. Refresh the QR code on VJexa Desktop.');
+                return;
+              }
               setRemoteHost(parsed.host);
               setRemoteHosts(parsed.hosts);
               setRemotePort(parsed.port);
-              const nextPin = parsed.pin || remotePin;
-              if (parsed.pin) setRemotePin(parsed.pin);
-              connectRemote(parsed.host, parsed.port, nextPin, parsed.hosts);
+              setRemotePin(parsed.pin);
+              connectRemote(parsed.host, parsed.port, parsed.pin, parsed.hosts);
               return;
             }
           }
@@ -731,19 +951,12 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         qrRafRef.current = requestAnimationFrame(tick);
       };
 
-      // Attach stream as soon as the video element mounts
-      window.setTimeout(() => {
-        if (qrVideoRef.current && qrStreamRef.current) {
-          qrVideoRef.current.srcObject = qrStreamRef.current;
-          void qrVideoRef.current.play().catch(() => {});
-        }
-      }, 40);
       qrRafRef.current = requestAnimationFrame(tick);
     } catch {
       stopQrScanner();
-      setQrError('Camera permission denied. Allow camera access or enter IP & PIN manually.');
+      setQrError('Camera permission denied. Allow camera access to scan the QR code.');
     }
-  }, [connectRemote, remotePin, remotePort, stopQrScanner]);
+  }, [connectRemote, remotePort, stopQrScanner]);
 
   useEffect(() => {
     if (!qrScanning) return;
@@ -781,8 +994,12 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const effectiveBlackout = isRemote ? (remoteState?.blackout ?? false) : blackout;
   const effectiveFlash = isRemote ? (remoteState?.flashActive ?? false) : flashActive;
   const effectiveMute = isRemote ? (remoteState?.masterMute ?? false) : masterMute;
-  const effectiveOpacity = isRemote ? (remoteState?.masterOpacity ?? 100) : masterOpacity;
-  const effectiveVolume = isRemote ? (remoteState?.masterVolume ?? 100) : masterVolume;
+  const effectiveOpacity = isRemote
+    ? (optimisticOpacity ?? remoteState?.masterOpacity ?? 100)
+    : masterOpacity;
+  const effectiveVolume = isRemote
+    ? (optimisticVolume ?? remoteState?.masterVolume ?? 100)
+    : masterVolume;
   const effectiveParallel = isRemote ? (remoteState?.parallel ?? false) : parallel;
   const effectiveTransitionType = isRemote
     ? (remoteState?.transitionType ?? 'crossfade')
@@ -825,19 +1042,57 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
     }
   };
 
-  const handleMasterOpacity = (value: number) => {
+  const cancelOptimisticClear = (key: string) => {
+    const existing = optimisticClearTimersRef.current.get(key);
+    if (existing) {
+      window.clearTimeout(existing);
+      optimisticClearTimersRef.current.delete(key);
+    }
+  };
+
+  const handleMasterOpacity = (value: number, flush = false) => {
     if (isRemote) {
-      sendRemote({ type: 'SET_MASTER_OPACITY', value });
+      cancelOptimisticClear('master-opacity');
+      setOptimisticOpacity(value);
+      sendThrottledRemote('master-opacity', { type: 'SET_MASTER_OPACITY', value }, flush);
+      if (flush) {
+        scheduleOptimisticClear('master-opacity', () => setOptimisticOpacity(null));
+      }
     } else {
       engine.setMasterOpacity(value);
     }
   };
 
-  const handleMasterVolume = (value: number) => {
+  const handleMasterVolume = (value: number, flush = false) => {
     if (isRemote) {
-      sendRemote({ type: 'SET_MASTER_VOLUME', value });
+      cancelOptimisticClear('master-volume');
+      setOptimisticVolume(value);
+      sendThrottledRemote('master-volume', { type: 'SET_MASTER_VOLUME', value }, flush);
+      if (flush) {
+        scheduleOptimisticClear('master-volume', () => setOptimisticVolume(null));
+      }
     } else {
       engine.setMasterVolume(value);
+    }
+  };
+
+  const handleLayerOpacity = (layerId: string, opacity: number, flush = false) => {
+    if (isRemote) {
+      const key = `layer-opacity:${layerId}`;
+      cancelOptimisticClear(key);
+      setOptimisticLayerOpacities((prev) => ({ ...prev, [layerId]: opacity }));
+      sendThrottledRemote(key, { type: 'SET_LAYER_OPACITY', layerId, opacity }, flush);
+      if (flush) {
+        scheduleOptimisticClear(key, () =>
+          setOptimisticLayerOpacities((prev) => {
+            if (!(layerId in prev)) return prev;
+            const { [layerId]: _omit, ...rest } = prev;
+            return rest;
+          })
+        );
+      }
+    } else {
+      engine.updateLayer(layerId, { opacity });
     }
   };
 
@@ -1367,7 +1622,13 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 min={0}
                 max={100}
                 value={effectiveOpacity}
-                onChange={(e) => handleMasterOpacity(Number(e.target.value))}
+                onChange={(e) => handleMasterOpacity(Number(e.target.value), false)}
+                onPointerUp={(e) =>
+                  handleMasterOpacity(Number((e.target as HTMLInputElement).value), true)
+                }
+                onTouchEnd={(e) =>
+                  handleMasterOpacity(Number((e.target as HTMLInputElement).value), true)
+                }
                 className="vj-slider h-1.5"
               />
             </div>
@@ -1386,7 +1647,13 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 min={0}
                 max={100}
                 value={effectiveVolume}
-                onChange={(e) => handleMasterVolume(Number(e.target.value))}
+                onChange={(e) => handleMasterVolume(Number(e.target.value), false)}
+                onPointerUp={(e) =>
+                  handleMasterVolume(Number((e.target as HTMLInputElement).value), true)
+                }
+                onTouchEnd={(e) =>
+                  handleMasterVolume(Number((e.target as HTMLInputElement).value), true)
+                }
                 className="vj-slider h-1.5"
               />
             </div>
@@ -1510,7 +1777,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                       <div className="mb-1 flex items-center justify-between text-[11px] text-vj-text-muted">
                         <span>Opacity</span>
                         <span className="font-mono tabular-nums text-vj-text">
-                          {layer.opacity}%
+                          {isRemote
+                            ? (optimisticLayerOpacities[layer.id] ?? layer.opacity)
+                            : layer.opacity}
+                          %
                         </span>
                       </div>
                       <input
@@ -1518,19 +1788,28 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                         aria-label={`Opacity for ${layer.name}`}
                         min={0}
                         max={100}
-                        value={layer.opacity}
-                        onChange={(e) => {
-                          const opacity = Number(e.target.value);
-                          if (isRemote) {
-                            sendRemote({
-                              type: 'SET_LAYER_OPACITY',
-                              layerId: layer.id,
-                              opacity,
-                            });
-                          } else {
-                            engine.updateLayer(layer.id, { opacity });
-                          }
-                        }}
+                        value={
+                          isRemote
+                            ? (optimisticLayerOpacities[layer.id] ?? layer.opacity)
+                            : layer.opacity
+                        }
+                        onChange={(e) =>
+                          handleLayerOpacity(layer.id, Number(e.target.value), false)
+                        }
+                        onPointerUp={(e) =>
+                          handleLayerOpacity(
+                            layer.id,
+                            Number((e.target as HTMLInputElement).value),
+                            true
+                          )
+                        }
+                        onTouchEnd={(e) =>
+                          handleLayerOpacity(
+                            layer.id,
+                            Number((e.target as HTMLInputElement).value),
+                            true
+                          )
+                        }
                         className="vj-slider h-1.5"
                       />
                     </div>
@@ -1747,223 +2026,106 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           </div>
         )}
 
-        {/* CONNECT TAB (QR Code + PIN primary, Manual IP collapsible) */}
+        {/* CONNECT TAB (QR Code + PIN only) */}
         {tab === 'connect' && (
-          <div className="space-y-3">
-            <div className="rounded-lg border border-vj-border bg-vj-surface p-3.5 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  {connStatus === 'connected' ? (
-                    <Wifi className="h-4 w-4 text-vj-success-text" />
-                  ) : (
-                    <WifiOff className="h-4 w-4 text-vj-text-muted" />
-                  )}
-                  <h2 className="text-[14px] font-semibold text-vj-text">Connect to Desktop</h2>
-                </div>
-                <span
-                  className={`font-mono text-[11px] uppercase ${
-                    connStatus === 'connected'
-                      ? 'text-vj-success-text'
-                      : connStatus === 'connecting'
-                        ? 'text-vj-secondary-text'
-                        : connStatus === 'auth-error' || connStatus === 'error'
-                          ? 'text-vj-danger-text'
-                          : 'text-vj-text-faint'
-                  }`}
-                >
-                  {connStatusLabel}
-                </span>
+          <div className="rounded-lg border border-vj-border bg-vj-surface p-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                {connStatus === 'connected' ? (
+                  <Wifi className="h-4 w-4 text-vj-success-text" />
+                ) : (
+                  <WifiOff className="h-4 w-4 text-vj-text-muted" />
+                )}
+                <h2 className="text-[14px] font-semibold text-vj-text">Mobile Remote</h2>
               </div>
-
-              {connStatus !== 'connected' && (
-                <button
-                  type="button"
-                  onClick={qrScanning ? stopQrScanner : startQrScanner}
-                  className="flex h-12 w-full items-center justify-center gap-2 rounded-lg border border-vj-primary-border bg-vj-primary-soft text-[13px] font-semibold text-vj-primary-text cursor-pointer active:opacity-90"
-                >
-                  <QrCode className="h-4.5 w-4.5" />
-                  <span>{qrScanning ? 'Scanning QR Code…' : 'Scan Desktop QR Code'}</span>
-                </button>
-              )}
-
-              {qrError && (
-                <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
-                  {qrError}
-                </div>
-              )}
-
-              <div>
-                <label className="mb-1 block text-[11px] text-vj-text-secondary">
-                  6-Digit PIN
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={8}
-                  value={remotePin}
-                  onChange={(e) => setRemotePin(e.target.value.replace(/[^0-9]/g, ''))}
-                  placeholder="482913"
-                  className="vj-input h-11 font-mono text-[16px] tracking-[0.25em] text-center"
-                />
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowManualConnect((v) => !v)}
-                className="text-[11px] font-medium text-vj-text-muted underline-offset-2 hover:text-vj-text cursor-pointer"
+              <span
+                className={`font-mono text-[11px] uppercase ${
+                  connStatus === 'connected'
+                    ? 'text-vj-success-text'
+                    : connStatus === 'connecting'
+                      ? 'text-vj-secondary-text'
+                      : connStatus === 'auth-error' || connStatus === 'error'
+                        ? 'text-vj-danger-text'
+                        : 'text-vj-text-faint'
+                }`}
               >
-                {showManualConnect ? 'Hide manual IP / link' : 'Use manual IP / link instead'}
-              </button>
-
-              {showManualConnect && (
-                <div className="space-y-2.5 rounded-lg border border-vj-border bg-vj-canvas p-3">
-                  <div>
-                    <label className="mb-1 block text-[11px] text-vj-text-secondary">
-                      Quick Link (copy from Desktop)
-                    </label>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={remoteLinkInput}
-                        onChange={(e) => setRemoteLinkInput(e.target.value)}
-                        placeholder="Paste link from VJexa Desktop"
-                        className="vj-input h-9 flex-1 font-mono text-[11px]"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleApplyLinkString}
-                        className="vj-btn vj-btn-secondary h-9 px-3"
-                      >
-                        Use
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2">
-                    <div className="col-span-2">
-                      <label className="mb-1 block text-[11px] text-vj-text-secondary">
-                        Desktop IP
-                      </label>
-                      <input
-                        type="text"
-                        value={remoteHost}
-                        onChange={(e) => setRemoteHost(e.target.value)}
-                        placeholder="192.168.1.15"
-                        className="vj-input h-9 font-mono text-[12px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] text-vj-text-secondary">Port</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={65535}
-                        value={remotePort}
-                        onChange={(e) => setRemotePort(Number(e.target.value) || REMOTE_DEFAULT_PORT)}
-                        className="vj-input h-9 font-mono text-[12px]"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              <label className="flex items-center gap-2 text-[12px] text-vj-text-secondary cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoReconnect}
-                  onChange={(e) => setAutoReconnect(e.target.checked)}
-                  className="vj-check"
-                />
-                <span>Auto-reconnect if Wi-Fi drops</span>
-              </label>
-
-              {connStatus === 'connecting' && connectingLabel && (
-                <div className="flex items-center gap-2 rounded-lg border border-vj-secondary-border bg-vj-secondary-soft px-3 py-2 font-mono text-[11px] text-vj-secondary-pale">
-                  <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-vj-secondary-text" />
-                  <span className="truncate">{connectingLabel}</span>
-                </div>
-              )}
-
-              {connError && (
-                <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
-                  {connError}
-                </div>
-              )}
-
-              {connStatus === 'connected' ? (
-                <button
-                  type="button"
-                  onClick={disconnectRemote}
-                  className="vj-btn vj-btn-secondary h-11 w-full text-vj-danger-text"
-                >
-                  <WifiOff className="h-4 w-4" />
-                  <span>Disconnect</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => connectRemote()}
-                  disabled={connStatus === 'connecting'}
-                  className="vj-btn vj-btn-primary h-11 w-full"
-                >
-                  {connStatus === 'connecting' ? (
-                    <RefreshCw className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Wifi className="h-4 w-4" />
-                  )}
-                  <span>
-                    {connStatus === 'connecting'
-                      ? (connectingLabel ?? 'Connecting…')
-                      : 'Connect to Desktop'}
-                  </span>
-                </button>
-              )}
+                {connStatusLabel}
+              </span>
             </div>
 
-            {connStatus === 'error' && (
-              <div className="rounded-lg border border-vj-secondary-border bg-vj-surface p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-[13px] font-semibold text-vj-text">Connection Fallback</div>
-                  {remoteHosts.length > 1 && (
-                    <span className="font-mono text-[10px] text-vj-text-muted">
-                      {remoteHosts.length} saved IPs
-                    </span>
-                  )}
-                </div>
-                <div className="space-y-2 text-[11px] leading-relaxed text-vj-text-muted">
-                  <div className="rounded-md border border-vj-border bg-vj-canvas px-2.5 py-2">
-                    <div className="font-semibold text-vj-text-secondary">1. Mobile Hotspot</div>
-                    <p>Turn on your phone or PC hotspot to bypass venue Wi-Fi router isolation, then tap Refresh IPs on Desktop and re-scan the QR.</p>
-                  </div>
-                  <div className="rounded-md border border-vj-border bg-vj-canvas px-2.5 py-2">
-                    <div className="font-semibold text-vj-text-secondary">2. USB Tethering</div>
-                    <p>Plug your phone into the PC with USB, enable USB Tethering in Android Settings for a zero-lag link, tap Refresh IPs, and scan again.</p>
-                  </div>
-                  <div className="rounded-md border border-vj-border bg-vj-canvas px-2.5 py-2">
-                    <div className="font-semibold text-vj-text-secondary">3. Windows Firewall</div>
-                    <p>Allow VJexa on Private Networks, or copy and run the Firewall Cmd from Desktop → Settings → Mobile Remote.</p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  disabled={remoteHosts.length === 0 && !remoteHost.trim()}
-                  onClick={() => connectRemote(undefined, undefined, undefined, remoteHosts)}
-                  className="vj-btn vj-btn-secondary h-11 w-full"
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  <span>Retry All Addresses</span>
-                </button>
+            {connStatus !== 'connected' && (
+              <button
+                type="button"
+                onClick={qrScanning ? stopQrScanner : startQrScanner}
+                className="flex h-14 w-full items-center justify-center gap-2 rounded-lg border border-vj-primary-border bg-vj-primary-soft text-[14px] font-semibold text-vj-primary-text cursor-pointer active:opacity-90"
+              >
+                <QrCode className="h-5 w-5" />
+                <span>{qrScanning ? 'Scanning QR Code…' : 'Scan QR Code'}</span>
+              </button>
+            )}
+
+            {qrError && (
+              <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
+                {qrError}
               </div>
             )}
 
-            <div className="rounded-lg border border-vj-border bg-vj-surface p-3.5 text-[11px] leading-relaxed text-vj-text-muted space-y-1.5">
-              <div className="text-[12px] font-semibold text-vj-text-secondary">
-                How to connect
-              </div>
-              <p>1. Open VJexa Desktop → Settings → Mobile Remote → Start Server.</p>
-              <p>2. Tap Scan Desktop QR Code (auto-tries Wi-Fi, Hotspot, and USB IPs).</p>
-              <p>3. If venue Wi-Fi blocks connections, switch to Mobile Hotspot or USB Tethering.</p>
+            <div>
+              <label className="mb-1.5 block text-center text-[11px] uppercase tracking-wider text-vj-text-secondary">
+                PIN
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={8}
+                value={remotePin}
+                onChange={(e) => setRemotePin(e.target.value.replace(/[^0-9]/g, ''))}
+                placeholder="000000"
+                className="vj-input h-12 font-mono text-[20px] tracking-[0.3em] text-center"
+              />
             </div>
+
+            {connStatus === 'connecting' && connectingLabel && (
+              <div className="flex items-center gap-2 rounded-lg border border-vj-secondary-border bg-vj-secondary-soft px-3 py-2 font-mono text-[11px] text-vj-secondary-pale">
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-vj-secondary-text" />
+                <span className="truncate">{connectingLabel}</span>
+              </div>
+            )}
+
+            {connError && (
+              <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
+                {connError}
+              </div>
+            )}
+
+            {connStatus === 'connected' ? (
+              <button
+                type="button"
+                onClick={disconnectRemote}
+                className="vj-btn vj-btn-secondary h-12 w-full text-vj-danger-text"
+              >
+                <WifiOff className="h-4 w-4" />
+                <span>Disconnect</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => connectRemote()}
+                disabled={connStatus === 'connecting'}
+                className="vj-btn vj-btn-primary h-12 w-full"
+              >
+                {connStatus === 'connecting' ? (
+                  <RefreshCw className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Wifi className="h-4 w-4" />
+                )}
+                <span>
+                  {connStatus === 'connecting'
+                    ? (connectingLabel ?? 'Connecting…')
+                    : 'Connect'}
+                </span>
+              </button>
+            )}
           </div>
         )}
       </main>

@@ -123,6 +123,18 @@ function clampRange(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+export const REMOTE_MAX_COMMAND_ID_LEN = 256;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function isValidCommandId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= REMOTE_MAX_COMMAND_ID_LEN &&
+    !CONTROL_CHAR_RE.test(value)
+  );
+}
+
 export function sanitizeRemoteCommand(raw: unknown): RemoteCommand | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -168,22 +180,15 @@ export function sanitizeRemoteCommand(raw: unknown): RemoteCommand | null {
         ? { type: 'SET_FIT_MODE', value: obj.value }
         : null;
     case 'TRIGGER_CLIP':
-      return typeof obj.deckId === 'string' &&
-        typeof obj.clipId === 'string' &&
-        obj.deckId.length > 0 &&
-        obj.clipId.length > 0
+      return isValidCommandId(obj.deckId) && isValidCommandId(obj.clipId)
         ? { type: 'TRIGGER_CLIP', deckId: obj.deckId, clipId: obj.clipId }
         : null;
     case 'TOGGLE_LAYER':
-      return typeof obj.layerId === 'string' &&
-        obj.layerId.length > 0 &&
-        typeof obj.enabled === 'boolean'
+      return isValidCommandId(obj.layerId) && typeof obj.enabled === 'boolean'
         ? { type: 'TOGGLE_LAYER', layerId: obj.layerId, enabled: obj.enabled }
         : null;
     case 'SET_LAYER_OPACITY':
-      return typeof obj.layerId === 'string' &&
-        obj.layerId.length > 0 &&
-        isFiniteNumber(obj.opacity)
+      return isValidCommandId(obj.layerId) && isFiniteNumber(obj.opacity)
         ? {
             type: 'SET_LAYER_OPACITY',
             layerId: obj.layerId,
@@ -191,8 +196,7 @@ export function sanitizeRemoteCommand(raw: unknown): RemoteCommand | null {
           }
         : null;
     case 'SET_LAYER_BLEND':
-      return typeof obj.layerId === 'string' &&
-        obj.layerId.length > 0 &&
+      return isValidCommandId(obj.layerId) &&
         typeof obj.blendMode === 'string' &&
         VALID_BLENDS.has(obj.blendMode)
         ? {
@@ -202,7 +206,7 @@ export function sanitizeRemoteCommand(raw: unknown): RemoteCommand | null {
           }
         : null;
     case 'REMOVE_LAYER':
-      return typeof obj.layerId === 'string' && obj.layerId.length > 0
+      return isValidCommandId(obj.layerId)
         ? { type: 'REMOVE_LAYER', layerId: obj.layerId }
         : null;
     default:

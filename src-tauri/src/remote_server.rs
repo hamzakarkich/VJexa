@@ -16,12 +16,12 @@
 
 use base64::Engine as _;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
@@ -29,6 +29,9 @@ pub const DEFAULT_REMOTE_PORT: u16 = 8787;
 const MAX_CLIENTS: usize = 8;
 const MAX_IN_FLIGHT_HANDSHAKES: usize = 16;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CLIENT_CONTROL_QUEUE: usize = 16;
+const HOST_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_LINES: usize = 64;
 const MAX_HTTP_LINE_BYTES: usize = 4096;
@@ -39,6 +42,8 @@ const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 const MAX_AUTH_TRACKED_IPS: usize = 256;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const REMOTE_COMMAND_EVENT: &str = "vjexa-remote-command";
+const WS_CLOSE_GOING_AWAY: u16 = 1001;
+const WS_CLOSE_PIN_CHANGED: u16 = 4401;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,10 +58,193 @@ pub struct RemoteServerStatus {
     pub error: Option<String>,
 }
 
+enum OutboundAction {
+    Frame(Vec<u8>),
+    Close(Vec<u8>),
+    Exit,
+}
+
+struct OutboundQueue {
+    /// Small FIFO queue for control replies (RFC 6455 Pong / JSON PONG).
+    control: VecDeque<Vec<u8>>,
+    /// Latest-wins coalesced state snapshot so slow clients never fall behind.
+    pending_state: Option<Vec<u8>>,
+    /// Drop-oldest preview frame slot to keep preview latency minimal.
+    pending_preview: Option<Vec<u8>>,
+    /// Terminal close frame to transmit before shutting down the socket.
+    pending_close: Option<Vec<u8>>,
+    closed: bool,
+}
+
+impl OutboundQueue {
+    fn new() -> Self {
+        Self {
+            control: VecDeque::new(),
+            pending_state: None,
+            pending_preview: None,
+            pending_close: None,
+            closed: false,
+        }
+    }
+
+    fn enqueue_state(&mut self, frame: Vec<u8>) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.pending_state = Some(frame);
+        true
+    }
+
+    fn enqueue_preview(&mut self, frame: Vec<u8>) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.pending_preview = Some(frame);
+        true
+    }
+
+    fn enqueue_control(&mut self, frame: Vec<u8>) -> bool {
+        if self.closed {
+            return false;
+        }
+        if self.control.len() >= MAX_CLIENT_CONTROL_QUEUE {
+            // Stalled client cannot keep up with basic pings; close it cleanly.
+            self.closed = true;
+            return false;
+        }
+        self.control.push_back(frame);
+        true
+    }
+
+    fn request_close(&mut self, close_frame: Option<Vec<u8>>) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.pending_preview = None;
+        self.pending_state = None;
+        self.control.clear();
+        self.pending_close = close_frame;
+    }
+
+    fn next_action(&mut self) -> Option<OutboundAction> {
+        if let Some(close_frame) = self.pending_close.take() {
+            return Some(OutboundAction::Close(close_frame));
+        }
+        if self.closed {
+            return Some(OutboundAction::Exit);
+        }
+        if let Some(frame) = self.control.pop_front() {
+            return Some(OutboundAction::Frame(frame));
+        }
+        if let Some(frame) = self.pending_state.take() {
+            return Some(OutboundAction::Frame(frame));
+        }
+        if let Some(frame) = self.pending_preview.take() {
+            return Some(OutboundAction::Frame(frame));
+        }
+        None
+    }
+}
+
+struct ClientMailbox {
+    queue: Mutex<OutboundQueue>,
+    cv: Condvar,
+}
+
+impl ClientMailbox {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(OutboundQueue::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enqueue_state(&self, frame: Vec<u8>) -> bool {
+        let Ok(mut q) = self.queue.lock() else { return false };
+        let ok = q.enqueue_state(frame);
+        if ok {
+            self.cv.notify_one();
+        }
+        ok
+    }
+
+    fn enqueue_preview(&self, frame: Vec<u8>) -> bool {
+        let Ok(mut q) = self.queue.lock() else { return false };
+        let ok = q.enqueue_preview(frame);
+        if ok {
+            self.cv.notify_one();
+        }
+        ok
+    }
+
+    fn enqueue_control(&self, frame: Vec<u8>) -> bool {
+        let Ok(mut q) = self.queue.lock() else { return false };
+        let ok = q.enqueue_control(frame);
+        self.cv.notify_one();
+        ok
+    }
+
+    fn close_with(&self, code: u16, reason: &str) {
+        let Ok(mut q) = self.queue.lock() else { return };
+        q.request_close(Some(encode_ws_close_frame(code, reason)));
+        self.cv.notify_one();
+    }
+
+    fn close_quiet(&self) {
+        let Ok(mut q) = self.queue.lock() else { return };
+        q.request_close(None);
+        self.cv.notify_one();
+    }
+
+    fn mark_closed(&self) {
+        let Ok(mut q) = self.queue.lock() else { return };
+        q.closed = true;
+        q.pending_preview = None;
+        q.pending_state = None;
+        q.control.clear();
+        q.pending_close = None;
+        self.cv.notify_one();
+    }
+
+    fn pop_blocking(&self) -> OutboundAction {
+        let Ok(mut q) = self.queue.lock() else {
+            return OutboundAction::Exit;
+        };
+        loop {
+            if let Some(action) = q.next_action() {
+                return action;
+            }
+            match self.cv.wait(q) {
+                Ok(guard) => q = guard,
+                Err(_) => return OutboundAction::Exit,
+            }
+        }
+    }
+}
+
 struct ClientHandle {
     id: u64,
-    writer: Arc<Mutex<TcpStream>>,
+    mailbox: Arc<ClientMailbox>,
     removed: Arc<AtomicBool>,
+}
+
+fn disconnect_clients(
+    clients: &Arc<Mutex<Vec<ClientHandle>>>,
+    client_count: &Arc<AtomicUsize>,
+    code: u16,
+    reason: &str,
+) {
+    let drained = match clients.lock() {
+        Ok(mut list) => std::mem::take(&mut *list),
+        Err(_) => return,
+    };
+    for client in drained {
+        if !client.removed.swap(true, Ordering::AcqRel) {
+            atomic_saturating_dec(client_count, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        client.mailbox.close_with(code, reason);
+    }
 }
 
 #[inline]
@@ -175,10 +363,10 @@ impl AuthRateLimiter {
 
 struct RunningServer {
     port: u16,
-    pin: String,
-    host_ips: Vec<String>,
-    primary_ip: Option<String>,
+    pin: Arc<Mutex<String>>,
+    host_ips: Arc<Mutex<(Vec<String>, Instant)>>,
     shutdown: Arc<AtomicBool>,
+    accept_handle: Option<JoinHandle<()>>,
     clients: Arc<Mutex<Vec<ClientHandle>>>,
     client_count: Arc<AtomicUsize>,
     last_state_json: Arc<Mutex<Option<String>>>,
@@ -195,7 +383,54 @@ impl RemoteServerState {
         }
     }
 
+    fn snapshot_status_from_server(srv: &RunningServer) -> RemoteServerStatus {
+        let host_ips = srv
+            .host_ips
+            .lock()
+            .ok()
+            .map(|(ips, _)| ips.clone())
+            .unwrap_or_default();
+        let primary_ip = host_ips.first().cloned();
+        let pin = srv.pin.lock().ok().map(|p| p.clone()).unwrap_or_default();
+        let ws_url = primary_ip
+            .as_ref()
+            .map(|ip| format!("ws://{}:{}/ws?token={}", ip, srv.port, pin));
+        RemoteServerStatus {
+            running: true,
+            port: srv.port,
+            host_ips,
+            primary_ip,
+            pin,
+            ws_url,
+            client_count: srv.client_count.load(Ordering::Relaxed),
+            error: None,
+        }
+    }
+
+    fn maybe_refresh_host_ips(&self) {
+        let host_ips_arc = {
+            let Ok(guard) = self.inner.lock() else { return };
+            let Some(srv) = guard.as_ref() else { return };
+            let stale = srv
+                .host_ips
+                .lock()
+                .ok()
+                .map(|(_, updated_at)| updated_at.elapsed() >= HOST_IP_REFRESH_INTERVAL)
+                .unwrap_or(false);
+            if !stale {
+                return;
+            }
+            Arc::clone(&srv.host_ips)
+        };
+        // Detect interfaces outside the server mutex so ipconfig never stalls broadcasts.
+        let fresh = detect_lan_ips();
+        if let Ok(mut slot) = host_ips_arc.lock() {
+            *slot = (fresh, Instant::now());
+        }
+    }
+
     pub fn status(&self) -> RemoteServerStatus {
+        self.maybe_refresh_host_ips();
         let guard = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -223,20 +458,7 @@ impl RemoteServerState {
                 error: None,
             };
         };
-        let ws_url = srv
-            .primary_ip
-            .as_ref()
-            .map(|ip| format!("ws://{}:{}/ws?token={}", ip, srv.port, srv.pin));
-        RemoteServerStatus {
-            running: true,
-            port: srv.port,
-            host_ips: srv.host_ips.clone(),
-            primary_ip: srv.primary_ip.clone(),
-            pin: srv.pin.clone(),
-            ws_url,
-            client_count: srv.client_count.load(Ordering::Relaxed),
-            error: None,
-        }
+        Self::snapshot_status_from_server(srv)
     }
 
     pub fn start(&self, app: AppHandle, requested_port: Option<u16>) -> Result<RemoteServerStatus, String> {
@@ -245,7 +467,38 @@ impl RemoteServerState {
             return Err("Remote port must be between 1024 and 65535.".to_string());
         }
 
-        // Stop any existing server cleanly before re-binding.
+        // Fast path: if already running on the same port, rotate the PIN in-place
+        // without tearing down or rebinding the TcpListener (zero EADDRINUSE race).
+        let rotate_targets = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| "Remote server lock poisoned".to_string())?;
+            guard.as_ref().filter(|srv| srv.port == port).map(|srv| {
+                (
+                    Arc::clone(&srv.pin),
+                    Arc::clone(&srv.host_ips),
+                    Arc::clone(&srv.clients),
+                    Arc::clone(&srv.client_count),
+                )
+            })
+        };
+        if let Some((pin_arc, host_ips_arc, clients_arc, count_arc)) = rotate_targets {
+            let new_pin = generate_session_pin()?;
+            let fresh_ips = detect_lan_ips();
+            if let Ok(mut p) = pin_arc.lock() {
+                *p = new_pin;
+            }
+            if let Ok(mut ips) = host_ips_arc.lock() {
+                *ips = (fresh_ips, Instant::now());
+            }
+            // Send RFC 6455 close code 4401 so connected phones immediately know
+            // the PIN changed and do not auto-reconnect into rate-limit lockout.
+            disconnect_clients(&clients_arc, &count_arc, WS_CLOSE_PIN_CHANGED, "PIN changed");
+            return Ok(self.status());
+        }
+
+        // Otherwise stop any existing server and wait for its accept thread to release the socket.
         let _ = self.stop();
 
         let listener = TcpListener::bind(("0.0.0.0", port))
@@ -254,9 +507,8 @@ impl RemoteServerState {
             .set_nonblocking(true)
             .map_err(|e| format!("Failed to configure listener: {}", e))?;
 
-        let pin = generate_session_pin()?;
-        let host_ips = detect_lan_ips();
-        let primary_ip = host_ips.first().cloned();
+        let pin = Arc::new(Mutex::new(generate_session_pin()?));
+        let host_ips = Arc::new(Mutex::new((detect_lan_ips(), Instant::now())));
         let shutdown = Arc::new(AtomicBool::new(false));
         let clients: Arc<Mutex<Vec<ClientHandle>>> = Arc::new(Mutex::new(Vec::new()));
         let client_count = Arc::new(AtomicUsize::new(0));
@@ -272,10 +524,10 @@ impl RemoteServerState {
         let accept_next_id = AtomicUsize::new(1);
         let accept_state = Arc::clone(&last_state_json);
         let accept_limiter = auth_limiter;
-        let accept_host_ips = host_ips.clone();
-        let accept_pin = pin.clone();
+        let accept_host_ips = Arc::clone(&host_ips);
+        let accept_pin = Arc::clone(&pin);
 
-        thread::spawn(move || {
+        let accept_handle = thread::spawn(move || {
             while !accept_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, addr)) => {
@@ -301,21 +553,21 @@ impl RemoteServerState {
                         }
                         let handshake_guard = HandshakeGuard(Arc::clone(&accept_in_flight));
                         let client_id = accept_next_id.fetch_add(1, Ordering::Relaxed) as u64;
-                        let pin_copy = accept_pin.clone();
+                        let pin_copy = Arc::clone(&accept_pin);
                         let clients_copy = Arc::clone(&accept_clients);
                         let count_copy = Arc::clone(&accept_count);
                         let shutdown_copy = Arc::clone(&accept_shutdown);
                         let state_copy = Arc::clone(&accept_state);
                         let limiter_copy = Arc::clone(&accept_limiter);
-                        let host_ips_copy = accept_host_ips.clone();
+                        let host_ips_copy = Arc::clone(&accept_host_ips);
                         let app_copy = app.clone();
                         thread::spawn(move || {
                             handle_connection(
                                 client_id,
                                 stream,
                                 addr.ip(),
-                                &pin_copy,
-                                &host_ips_copy,
+                                pin_copy,
+                                host_ips_copy,
                                 clients_copy,
                                 count_copy,
                                 handshake_guard,
@@ -327,10 +579,10 @@ impl RemoteServerState {
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(40));
+                        thread::sleep(Duration::from_millis(25));
                     }
                     Err(_) => {
-                        thread::sleep(Duration::from_millis(80));
+                        thread::sleep(Duration::from_millis(60));
                     }
                 }
             }
@@ -344,29 +596,36 @@ impl RemoteServerState {
             port,
             pin,
             host_ips,
-            primary_ip,
             shutdown,
+            accept_handle: Some(accept_handle),
             clients,
             client_count,
             last_state_json,
         });
-        drop(guard);
-        Ok(self.status())
+        let status = guard
+            .as_ref()
+            .map(Self::snapshot_status_from_server)
+            .unwrap_or_else(|| RemoteServerStatus {
+                running: false,
+                port: DEFAULT_REMOTE_PORT,
+                host_ips: Vec::new(),
+                primary_ip: None,
+                pin: String::new(),
+                ws_url: None,
+                client_count: 0,
+                error: None,
+            });
+        Ok(status)
     }
 
     pub fn stop(&self) -> RemoteServerStatus {
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(srv) = guard.take() {
-                srv.shutdown.store(true, Ordering::Relaxed);
-                if let Ok(mut clients) = srv.clients.lock() {
-                    for client in clients.drain(..) {
-                        client.removed.store(true, Ordering::Relaxed);
-                        if let Ok(s) = client.writer.lock() {
-                            let _ = s.shutdown(Shutdown::Both);
-                        }
-                    }
-                }
-                srv.client_count.store(0, Ordering::Relaxed);
+        let taken = self.inner.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut srv) = taken {
+            srv.shutdown.store(true, Ordering::Relaxed);
+            disconnect_clients(&srv.clients, &srv.client_count, WS_CLOSE_GOING_AWAY, "Server stopped");
+            if let Some(handle) = srv.accept_handle.take() {
+                // Join outside `self.inner` lock so the listener socket is fully dropped before return.
+                let _ = handle.join();
             }
         }
         self.status()
@@ -389,23 +648,38 @@ impl RemoteServerState {
             }
         }
 
+        // Snapshot mailboxes while holding `clients` briefly; never do socket I/O under the lock.
+        let targets: Vec<(u64, Arc<ClientMailbox>, Arc<AtomicBool>)> = {
+            let Ok(list) = clients_arc.lock() else { return };
+            if list.is_empty() {
+                return;
+            }
+            list.iter()
+                .map(|c| (c.id, Arc::clone(&c.mailbox), Arc::clone(&c.removed)))
+                .collect()
+        };
+
         let frame = encode_ws_text_frame(payload_json);
-        let Ok(mut list) = clients_arc.lock() else { return };
-        list.retain(|client| {
-            let ok = match client.writer.lock() {
-                Ok(mut s) => s.write_all(&frame).is_ok(),
-                Err(_) => false,
+        let mut dead_ids = Vec::new();
+        for (id, mailbox, removed) in targets {
+            let ok = if cache_as_state {
+                mailbox.enqueue_state(frame.clone())
+            } else {
+                mailbox.enqueue_preview(frame.clone())
             };
             if !ok {
-                if !client.removed.swap(true, Ordering::Relaxed) {
-                    atomic_saturating_dec(&count_arc, Ordering::Relaxed, Ordering::Relaxed);
-                }
-                if let Ok(s) = client.writer.lock() {
-                    let _ = s.shutdown(Shutdown::Both);
+                dead_ids.push(id);
+                if !removed.swap(true, Ordering::AcqRel) {
+                    atomic_saturating_dec(&count_arc, Ordering::AcqRel, Ordering::Relaxed);
                 }
             }
-            ok
-        });
+        }
+
+        if !dead_ids.is_empty() {
+            if let Ok(mut list) = clients_arc.lock() {
+                list.retain(|c| !dead_ids.contains(&c.id));
+            }
+        }
     }
 }
 
@@ -1144,6 +1418,22 @@ pub fn encode_ws_text_frame(text: &str) -> Vec<u8> {
     frame
 }
 
+fn encode_ws_close_frame(code: u16, reason: &str) -> Vec<u8> {
+    let max_reason_bytes = 123usize;
+    let mut reason_end = reason.len().min(max_reason_bytes);
+    while reason_end > 0 && !reason.is_char_boundary(reason_end) {
+        reason_end -= 1;
+    }
+    let reason_bytes = &reason.as_bytes()[..reason_end];
+    let payload_len = 2 + reason_bytes.len();
+    let mut frame = Vec::with_capacity(payload_len + 2);
+    frame.push(0x88); // FIN + close opcode
+    frame.push(payload_len as u8);
+    frame.extend_from_slice(&code.to_be_bytes());
+    frame.extend_from_slice(reason_bytes);
+    frame
+}
+
 enum ReadFrameOutcome {
     Frame(u8, Vec<u8>),
     Timeout,
@@ -1253,8 +1543,8 @@ fn handle_connection(
     client_id: u64,
     mut stream: TcpStream,
     peer_ip: IpAddr,
-    expected_pin: &str,
-    server_ips: &[String],
+    pin_ref: Arc<Mutex<String>>,
+    host_ips_ref: Arc<Mutex<(Vec<String>, Instant)>>,
     clients: Arc<Mutex<Vec<ClientHandle>>>,
     client_count: Arc<AtomicUsize>,
     handshake_guard: HandshakeGuard,
@@ -1347,7 +1637,12 @@ fn handle_connection(
         .split('?')
         .next()
         .unwrap_or("/");
-    let cors_line = cors_header_line(origin_hdr.as_deref(), server_ips);
+    let server_ips = host_ips_ref
+        .lock()
+        .ok()
+        .map(|(ips, _)| ips.clone())
+        .unwrap_or_default();
+    let cors_line = cors_header_line(origin_hdr.as_deref(), &server_ips);
 
     if req_method.eq_ignore_ascii_case("OPTIONS") {
         if req_path != "/ping" && req_path != "/health" {
@@ -1395,7 +1690,7 @@ fn handle_connection(
         return;
     }
 
-    if !is_allowed_origin(origin_hdr.as_deref(), server_ips) {
+    if !is_allowed_origin(origin_hdr.as_deref(), &server_ips) {
         write_http_response(
             &mut stream,
             "403 Forbidden",
@@ -1422,7 +1717,8 @@ fn handle_connection(
     }
 
     let token = extract_query_token(&request_line).unwrap_or_default();
-    if !constant_time_eq(&token, expected_pin) {
+    let expected_pin = pin_ref.lock().ok().map(|p| p.clone()).unwrap_or_default();
+    if expected_pin.is_empty() || !constant_time_eq(&token, &expected_pin) {
         let locked_retry = auth_limiter
             .lock()
             .ok()
@@ -1496,27 +1792,64 @@ fn handle_connection(
     // Handshake completed; release pre-auth handshake slot immediately.
     drop(handshake_guard);
 
-    // Send cached state snapshot immediately upon connect.
-    if let Ok(last) = last_state_json.lock() {
-        if let Some(state_json) = last.as_ref() {
-            let _ = stream.write_all(&encode_ws_text_frame(state_json));
-        }
-    }
-
-    let writer = Arc::new(Mutex::new(stream));
+    // Move write side into a dedicated non-blocking mailbox writer thread so a
+    // slow phone never blocks broadcasts to other clients or ping/pong handling.
+    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
+    let mailbox = Arc::new(ClientMailbox::new());
     let removed = Arc::new(AtomicBool::new(false));
     if let Ok(mut list) = clients.lock() {
         list.push(ClientHandle {
             id: client_id,
-            writer: Arc::clone(&writer),
+            mailbox: Arc::clone(&mailbox),
             removed: Arc::clone(&removed),
         });
     }
+
+    // Queue cached state snapshot immediately upon connect.
+    if let Ok(last) = last_state_json.lock() {
+        if let Some(state_json) = last.as_ref() {
+            mailbox.enqueue_state(encode_ws_text_frame(state_json));
+        }
+    }
+
+    let writer_mailbox = Arc::clone(&mailbox);
+    let writer_clients = Arc::clone(&clients);
+    let writer_count = Arc::clone(&client_count);
+    let writer_removed = Arc::clone(&removed);
+    let writer_handle = thread::spawn(move || {
+        let mut write_stream = stream;
+        loop {
+            match writer_mailbox.pop_blocking() {
+                OutboundAction::Frame(frame) => {
+                    if write_stream.write_all(&frame).is_err() {
+                        writer_mailbox.mark_closed();
+                        break;
+                    }
+                }
+                OutboundAction::Close(close_frame) => {
+                    let _ = write_stream.write_all(&close_frame);
+                    let _ = write_stream.flush();
+                    break;
+                }
+                OutboundAction::Exit => break,
+            }
+        }
+        let _ = write_stream.shutdown(Shutdown::Both);
+        if let Ok(mut list) = writer_clients.lock() {
+            list.retain(|c| c.id != client_id);
+        }
+        if !writer_removed.swap(true, Ordering::AcqRel) {
+            atomic_saturating_dec(&writer_count, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    });
 
     let _ = reader.get_ref().set_read_timeout(Some(Duration::from_millis(500)));
     let mut last_rx = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
+        if removed.load(Ordering::Acquire) {
+            break;
+        }
         match read_ws_frame(&mut reader) {
             ReadFrameOutcome::Timeout => {
                 if last_rx.elapsed() >= CLIENT_IDLE_TIMEOUT {
@@ -1525,18 +1858,18 @@ fn handle_connection(
                 continue;
             }
             ReadFrameOutcome::Closed => break,
-            ReadFrameOutcome::Frame(0x8, _) => break, // Close frame
+            ReadFrameOutcome::Frame(0x8, _) => {
+                mailbox.close_quiet();
+                break;
+            }
             ReadFrameOutcome::Frame(0x9, payload) => {
                 last_rx = Instant::now();
-                // Ping -> Pong (serialized via writer mutex)
-                let mut pong = Vec::with_capacity(payload.len() + 2);
+                let mut pong = Vec::with_capacity(payload.len().min(125) + 2);
                 pong.push(0x8A);
                 pong.push(payload.len().min(125) as u8);
                 pong.extend_from_slice(&payload[..payload.len().min(125)]);
-                if let Ok(mut s) = writer.lock() {
-                    if s.write_all(&pong).is_err() {
-                        break;
-                    }
+                if !mailbox.enqueue_control(pong) {
+                    break;
                 }
             }
             ReadFrameOutcome::Frame(0x1, payload) => {
@@ -1545,10 +1878,8 @@ fn handle_connection(
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
                         let cmd = val.get("command").unwrap_or(&val);
                         if cmd.get("type").and_then(|v| v.as_str()) == Some("PING") {
-                            if let Ok(mut s) = writer.lock() {
-                                if s.write_all(&encode_ws_text_frame(r#"{"type":"PONG"}"#)).is_err() {
-                                    break;
-                                }
+                            if !mailbox.enqueue_control(encode_ws_text_frame(r#"{"type":"PONG"}"#)) {
+                                break;
                             }
                         } else if let Some(valid_cmd) = validate_remote_command(cmd) {
                             if let Ok(cmd_str) = serde_json::to_string(&valid_cmd) {
@@ -1564,13 +1895,16 @@ fn handle_connection(
         }
     }
 
+    // Preserve any server-queued close frame (4401 / 1001) so the writer thread flushes it first.
+    mailbox.close_quiet();
     if let Ok(mut list) = clients.lock() {
         list.retain(|c| c.id != client_id);
     }
-    if !removed.swap(true, Ordering::Relaxed) {
-        atomic_saturating_dec(&client_count, Ordering::Relaxed, Ordering::Relaxed);
+    if !removed.swap(true, Ordering::AcqRel) {
+        atomic_saturating_dec(&client_count, Ordering::AcqRel, Ordering::Relaxed);
     }
-    let _ = writer.lock().map(|s| s.shutdown(Shutdown::Both));
+    let _ = writer_handle.join();
+    let _ = reader.get_ref().shutdown(Shutdown::Both);
 }
 
 #[cfg(test)]
@@ -1755,6 +2089,44 @@ Wireless LAN adapter Wi-Fi:
         assert_eq!(medium[1], 126);
         assert_eq!(u16::from_be_bytes([medium[2], medium[3]]), 200);
         assert_eq!(medium.len(), 204);
+    }
+
+    #[test]
+    fn encode_ws_close_frame_encodes_code_and_bounds_reason() {
+        let frame = encode_ws_close_frame(WS_CLOSE_PIN_CHANGED, "PIN changed");
+        assert_eq!(frame[0], 0x88);
+        assert_eq!(frame[1] as usize, 2 + "PIN changed".len());
+        assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 4401);
+        assert_eq!(&frame[4..], b"PIN changed");
+
+        let long_reason = "é".repeat(100); // 200 UTF-8 bytes
+        let bounded = encode_ws_close_frame(WS_CLOSE_GOING_AWAY, &long_reason);
+        assert_eq!(bounded[0], 0x88);
+        assert!(bounded[1] <= 125);
+        assert!(std::str::from_utf8(&bounded[4..]).is_ok());
+    }
+
+    #[test]
+    fn outbound_queue_coalesces_state_drops_old_preview_and_prioritizes_close() {
+        let mut q = OutboundQueue::new();
+        assert!(q.enqueue_preview(vec![1]));
+        assert!(q.enqueue_preview(vec![2]));
+        assert!(q.enqueue_state(vec![10]));
+        assert!(q.enqueue_state(vec![20]));
+        assert!(q.enqueue_control(vec![99]));
+
+        // Control goes first, then latest state, then latest preview.
+        assert!(matches!(q.next_action(), Some(OutboundAction::Frame(v)) if v == vec![99]));
+        assert!(matches!(q.next_action(), Some(OutboundAction::Frame(v)) if v == vec![20]));
+        assert!(matches!(q.next_action(), Some(OutboundAction::Frame(v)) if v == vec![2]));
+        assert!(q.next_action().is_none());
+
+        // Close preempts queued data frames and blocks further writes.
+        assert!(q.enqueue_preview(vec![3]));
+        q.request_close(Some(encode_ws_close_frame(WS_CLOSE_PIN_CHANGED, "PIN changed")));
+        assert!(!q.enqueue_state(vec![30]));
+        assert!(matches!(q.next_action(), Some(OutboundAction::Close(v)) if v[0] == 0x88));
+        assert!(matches!(q.next_action(), Some(OutboundAction::Exit)));
     }
 
     #[test]

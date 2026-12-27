@@ -8,6 +8,7 @@ import {
   normalizeRemoteHost,
   omitRemoteThumbnails,
   parseRemoteConnectionString,
+  REMOTE_MAX_COMMAND_ID_LEN,
   REMOTE_MAX_HOST_CANDIDATES,
   sanitizeRemoteCommand,
   type RemoteStateSnapshot,
@@ -28,6 +29,17 @@ describe('remoteProtocol', () => {
     expect(sanitizeRemoteCommand({ type: 'SET_TRANSITION_TYPE', value: 'glitch' })).toBeNull();
     expect(sanitizeRemoteCommand({ type: 'UNKNOWN_CMD' })).toBeNull();
     expect(sanitizeRemoteCommand(null)).toBeNull();
+
+    // Command ID length and control-char parity with Rust MAX_COMMAND_ID_LEN (256)
+    const maxId = 'a'.repeat(REMOTE_MAX_COMMAND_ID_LEN);
+    const overMaxId = 'a'.repeat(REMOTE_MAX_COMMAND_ID_LEN + 1);
+    expect(sanitizeRemoteCommand({ type: 'REMOVE_LAYER', layerId: maxId })).toEqual({
+      type: 'REMOVE_LAYER',
+      layerId: maxId,
+    });
+    expect(sanitizeRemoteCommand({ type: 'REMOVE_LAYER', layerId: overMaxId })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'TRIGGER_CLIP', deckId: 'd1', clipId: 'c1\n' })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'TOGGLE_LAYER', layerId: 'l\x001', enabled: true })).toBeNull();
   });
 
   it('builds and parses remote WebSocket connection strings cleanly', () => {
