@@ -6,32 +6,34 @@
 
 **Current version:** `0.2.2` (Pre-1.0 development release)
 
-VJexa is a multi-layer live visual performance (VJ) application built with **React 19**, **TypeScript**, **Vite 6**, **Tailwind CSS v4**, and **Tauri v2**.
+VJexa is a free, open-source multi-layer live visual performance (VJ) application for Windows built with **React 19**, **TypeScript**, **Vite 6**, **Tailwind CSS v4**, **Tauri v2**, and a **native Rust + Direct3D 11 engine**.
 
-> **Media Engine Status (Important):** VJexa `0.2.2` composites video and image layers using the **HTML5 / WebView2 2D Canvas engine** (with optional native `ffprobe` / `ffmpeg` helpers on desktop for metadata probing and fast thumbnails). It is **not** yet a native `libmpv` / FFmpeg GPU shader engine, and Windows hardware acceleration has **not** been formally verified. See [Known Limitations](#known-limitations) below.
+> **Media Engine Status:** VJexa `0.2.2` defaults to the **always-on Native Direct3D 11 engine** on Windows (`d3d11va-mf` zero-copy GPU video decoding with per-file FFmpeg fallback, pure-Rust `hap`/`image` decoding, WASAPI native audio via `cpal` + `symphonia`, DirectWrite text, instanced GPU visualizers, and multi-slice mapping). Output Screen 2 parks cleanly for instant Show/Hide reuse, and Screen 1 supports a native DXGI child HWND preview surface with automatic JPEG Preview Mirror fallback. Unsupported layers (camera, animated `.gif`, URL-only streams) or non-Windows/browser builds transparently fall back to **WebView2 WebGL / Canvas2D**. See [Known Limitations](#known-limitations).
 
 ---
 
 ## Features
 
-- **Multi-layer playback engine**: Simultaneous video and image layers with z-order controls, per-layer visibility, opacity, blend modes (`Normal`, `Screen`, `Add`, `Multiply`), loop, mute, and volume.
-- **Smooth crossfades**: Configurable transitions (`Cut`, `0.25 s`, `0.5 s`, `1.0 s`, `2.0 s`, `3.0 s`) with smoothstep fade-in and outgoing fade-out synced to the secondary output window.
-- **Audio controls**: Per-layer volume & mute plus global **Master Volume** and **Master Mute**.
-- **Multiple decks & customizable grids**: Unlimited decks, drag-and-drop clip reordering, library-to-deck drag-and-drop, and `Compact` / `Normal` / `Large` grid sizing.
-- **Independent output & secondary monitor support**: Edge-to-edge fullscreen output canvas, target display picker, `Fit` / `Fill` scaling, output resolution presets (720p, 1080p, 1440p, 4K, square, portrait), blackout hold/restore, and emergency **Stop & Blackout**.
-- **Project workflow**: Built-in project templates, recent projects list, JSON v2 save/load (with legacy v1 import compatibility), atomic desktop saving, autosave & crash recovery banner, and missing-media relinking.
-- **Keyboard shortcuts**: Remappable bindings with conflict detection and reserved `1–9` instant clip triggers.
-- **Engine diagnostics**: Settings → **Media Engine** tab displays real runtime mode, `ffmpeg`/`ffprobe` availability, active layer counts, draw timing, and media error counts.
-- **Auto-updates & remote announcements**: Settings → **Updates** tab provides an Update Center with version info, automatic check toggle, last checked timestamp, release notes, progress bar, and remotely configurable announcements (powered by Tauri v2 updater + HTTPS JSON policy; requires GitHub signing secrets for live in-app installs).
+- **Always-on native D3D11 engine**: Single offscreen Direct3D 11 compositor stays warm while Output Screen 2 is closed for instant open/close switching, zero-lag audio/video continuity, and 1:1 FX parity between Preview Monitor and Output Screen 2.
+- **Native preview surface**: DXGI child HWND preview inside Screen 1 (hiding cleanly behind modals/dialogs) with automatic fallback to Preview Mirror.
+- **Multi-layer compositing & effects**: Simultaneous video, still image, DirectWrite text, live audio visualizer, and camera layers with z-order, opacity, blend modes (`Normal`, `Screen`, `Add`, `Multiply`), loop, speed, mute, volume, transforms (position/scale/rotation/mirror), and GPU effects (`Brightness`, `Contrast`, `Saturation`, `Hue Shift`, `Vignette`, `RGB Split`, `Blur`, `Invert`).
+- **Audio React & visualizers**: Live music-clip and mic/line-in/stereo-mix FFT analysis (`waveform`, `bars`, `circle`, `mirror-bars`) plus per-layer **Audio Mod** matrix (`bass`, `mid`, `high`, `energy`, `beat` driving opacity, scale, rotation, hue shift, and RGB split).
+- **Native WASAPI audio & A/V lip-sync**: `cpal` + `symphonia` playback with low-latency (~180 ms) ring-buffer prefill, speed-aware resampling, accurate played-out position tracking across seek/loop wrap, and hysteresis-guarded A/V drift correction.
+- **Pro output & mapping**: Secondary display picker, borderless fullscreen, Always on Top toggle, `Fit`/`Fill` scaling, resolution presets (720p–4K, square, portrait), up to **8 projection-mapping slices** with 4-corner warp, soft-edge gamma, flip, bypass, and built-in **Test Grid**, plus **Blackout**, **Flash**, and **Stop & Blackout**.
+- **Smooth transitions & performance controls**: `Cut`, `0.25 s`–`3.0 s` transitions (`crossfade`, `dip-to-black`, `wipe`, `additive`), `Auto` / `GPU` / `CPU (WARP)` compute modes, `Auto` / `Low-End PC` / `High Quality` profiles, and **Eco Preview while Output is open**.
+- **Decks, projects & control**: Unlimited decks, drag-and-drop reordering, project templates, recent projects, JSON v2 save/load (with legacy v1 import), atomic disk saves, autosave & crash recovery, missing-media relinking, remappable shortcuts (reserved `1–9` triggers), MIDI learn, custom dark permission dialogs (Camera/Mic/MIDI), and optional **Mobile Remote** control.
+- **External video I/O (off by default)**: Optional **Spout2** DXGI sender and **NDI** sender (dynamic load of user-installed NDI runtime DLL; no proprietary NDI binaries bundled).
+- **Auto-updates & remote policy**: Settings → **Updates** Update Center powered by Tauri v2 updater (`tauri-plugin-updater` + `tauri-plugin-process`) and strictly validated HTTPS config (`remote-config/vjexa-config.json`).
 
 ---
 
 ## Technology Stack
 
-- **Frontend:** React 19, TypeScript 5.7, Vite 6, Tailwind CSS 4, Lucide icons
-- **Desktop shell:** Tauri v2 (Rust), `tauri-plugin-dialog`, `tauri-plugin-fs`, `walkdir`
-- **Optional desktop tools:** `ffmpeg` and `ffprobe` on `PATH` (for fast thumbnail extraction and codec/duration probing; falls back to WebView2 metadata probing when absent)
-- **Testing:** Vitest + jsdom (frontend), `cargo test` (Rust backend)
+- **Frontend:** React 19, TypeScript 5.7, Vite 6, Tailwind CSS 4, Lucide icons, WebGL/Canvas2D fallback
+- **Desktop & Native Engine:** Tauri v2 (Rust), Direct3D 11 / DXGI / Direct2D / DirectWrite (`windows` crate), `d3d11va-mf` Media Foundation HW decode, `cpal` + `symphonia` (WASAPI audio), `image` (still images), pure-Rust `hap` decoder, `webview2-com`, `reqwest` (`rustls-tls`), `sha2`, `zip`, `walkdir`
+- **Bundled Media Tools (Windows installers):** Static LGPL v2.1+ `ffmpeg.exe` and `ffprobe.exe` from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) (Portable builds can download SHA-256 verified binaries via Settings)
+- **Mobile Remote:** Capacitor Android wrapper + local WebSocket/HTTP server (`src-tauri/src/remote_server.rs`)
+- **Testing:** Vitest + jsdom (`28` frontend suites), `cargo test` (Rust backend on Windows CI)
 
 ---
 
@@ -41,7 +43,6 @@ VJexa is a multi-layer live visual performance (VJ) application built with **Rea
 
 - **Node.js 22+** and **npm**
 - For desktop builds: **Rust stable**, **Visual Studio Build Tools (C++ workload)**, and **WebView2 Runtime** (preinstalled on Windows 11 and modern Windows 10)
-- Optional on Windows: `ffmpeg` and `ffprobe` on `PATH`
 
 ### Run web preview
 
@@ -52,7 +53,7 @@ npm run dev
 
 The app runs at `http://localhost:3000`.
 
-### Verify version, types, tests, and build
+### Verify version, remote config, types, tests, and build
 
 ```bash
 npm run verify
@@ -61,10 +62,11 @@ npm run verify
 Individual commands:
 
 ```bash
-npm run check:version   # Ensures package.json, Cargo.toml, tauri.conf.json & APP_VERSION match
-npm run lint            # TypeScript check (tsc --noEmit)
-npm test                # Automated Vitest unit test suite
-npm run build           # Production Vite bundle in dist/
+npm run check:version         # Ensures package.json, Cargo.toml, tauri.conf.json & APP_VERSION match
+npm run check:remote-config   # Validates remote-config/vjexa-config.json schema & URL allowlist
+npm run lint                  # TypeScript check (tsc --noEmit)
+npm test                      # Automated Vitest suite (28 files)
+npm run build                 # Production Vite bundle in dist/
 ```
 
 ---
@@ -93,27 +95,30 @@ cargo test
 
 ---
 
-## Releases & CI/CD
+## Documentation
 
-See [RELEASE.md](./RELEASE.md) for semantic versioning and tagged release steps (`v0.2.0`, etc.), [UPDATE_GUIDE.md](./UPDATE_GUIDE.md) for signing secrets, auto-updates, and remote announcements, and [TESTING.md](./TESTING.md) for automated vs. manual Windows QA checklists.
+- [CHANGELOG.md](./CHANGELOG.md) — Release notes and version history
+- [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md) — SignPath Foundation signing policy and verification steps
 
 ---
 
 ## Troubleshooting
 
-- **Black screen or codec failure for `.mov` / `.mkv` / `.avi`:** HTML5/WebView2 supports H.264/AAC MP4 and VP8/VP9/AV1 WebM most reliably. Transcode unsupported clips (e.g. ProRes, HAP, WMV) to H.264 MP4 for reliable playback.
-- **No video thumbnail on import:** Install `ffmpeg` and `ffprobe` and add them to `PATH` on Windows, or verify the codec decodes in WebView2.
+- **Video stutters on older/integrated GPU:** Switch **Settings → Media Engine → Compute Mode** to `CPU` (WARP) or **Performance Mode** to `Low-End PC`, and enable **Eco Preview while Output is open**.
+- **Unsupported codec or audio track error:** Hardware `d3d11va-mf` and Symphonia WASAPI automatically fall back per-file to FFmpeg / WebView2 when an unsupported format is detected (e.g., exotic audio codecs). H.264/AAC `.mp4` and HAP `.mov` offer the smoothest playback.
 - **Missing media after moving a project file:** Use the **Relink** badge on any missing clip card or right-click → **Relink missing file**.
 - **Output window opens on the wrong monitor:** Select the desired display in **Output Controls**, close output, and click **Open Output** again.
+- **NDI sender unavailable:** Install the official NDI Runtime (`Processing.NDI.Lib.x64.dll`); VJexa loads it dynamically and bundles no proprietary NDI binaries.
 
 ---
 
 ## Known Limitations
 
-- Video playback and compositing currently use HTML5/WebView2 Canvas2D rather than a native `libmpv` or FFmpeg GPU shader pipeline.
-- Hardware-accelerated video decoding is not guaranteed or verified across GPUs/drivers.
-- In browser preview mode, `blob:` object URLs cannot persist across page reloads, so reopening a saved project in the browser requires relinking local media files (native Tauri desktop mode persists absolute paths).
-- Rust compilation, Windows installer generation, multi-monitor fullscreen placement, and sustained multi-video stress testing require a Windows environment / GitHub Actions runner.
+- Rust compilation, Windows installer packaging, multi-monitor hardware placement, and physical 4× 1080p60 GPU soak testing require Windows hardware or the GitHub Actions `windows-latest` runner.
+- `src-tauri/Cargo.lock` is not yet committed in the repository (CI currently uploads an updated `Cargo-lock-updated` artifact when needed).
+- Live camera layers, animated `.gif` images, and non-local/URL-only streams render via the WebView2 fallback path rather than native D3D11.
+- In browser preview mode, `blob:` object URLs do not persist across reloads (native desktop mode persists absolute disk paths).
+- SignPath Foundation Authenticode signing is currently pending approval.
 
 ---
 
@@ -128,4 +133,3 @@ See [RELEASE.md](./RELEASE.md) for semantic versioning and tagged release steps 
 ## Support VJexa
 
 VJexa is free and open source. If it helps your live shows, you can support ongoing development on [Ko-fi](https://ko-fi.com/hamzakarkich).
-

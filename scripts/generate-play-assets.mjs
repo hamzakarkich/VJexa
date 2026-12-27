@@ -8,82 +8,149 @@ const FONT_MONO_BOLD = '/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-B
 const LOGO_PATH = path.resolve('public/assets/logo.png');
 
 const OUT_WEB = path.resolve('public/store-screenshots');
+const args = process.argv.slice(2);
+const RAW_DIR_FLAG_IDX = args.indexOf('--raw-dir');
+const RAW_DIR = RAW_DIR_FLAG_IDX >= 0 && args[RAW_DIR_FLAG_IDX + 1]
+  ? path.resolve(args[RAW_DIR_FLAG_IDX + 1])
+  : null;
+const EXPORT_PLAY = args.includes('--play-dir');
+const EXPORT_WEBP = args.includes('--webp');
 const OUT_PLAY = path.resolve('play-store-assets');
 const TMP_DIR = path.resolve('/tmp/vjexa-play-gen');
 
 fs.mkdirSync(OUT_WEB, { recursive: true });
-fs.mkdirSync(OUT_PLAY, { recursive: true });
+if (EXPORT_PLAY) fs.mkdirSync(OUT_PLAY, { recursive: true });
 fs.mkdirSync(TMP_DIR, { recursive: true });
+
+// Desktop-matched palette (sampled directly from 01-studio-workspace.png .. 04-midi-controller-setup.png)
+const BG_COLOR = '#000000';
+const KICKER_COLOR = '#2fc4d9';
+const HEADLINE_COLOR = '#f2f5f8';
+const SUBTITLE_COLOR = '#9eadbf';
+const PILL_BG = '#0a0d12';
+const PILL_BORDER = '#2b3d52';
+const PILL_TEXT = '#dce3ec';
+const FRAME_SIDE_COLOR = '#2b3d52';
+const FRAME_TOP_LEFT = '#2fc4d9';
+const FRAME_TOP_MID = '#57d6c9';
+const FRAME_TOP_RIGHT = '#f0a43a';
 
 const SLIDES = [
   {
     num: '01',
     slug: 'output',
-    src: path.resolve('public/assets/aistudio/Screenshot_20261226_205350_VJexa_336adcbf.jpg'),
-    badge: 'VJEXA MOBILE',
-    headline: 'LIVE OUTPUT CONTROL',
-    subtitle: 'Transitions, BPM, audio react & master sliders',
-    glowX: 280,
-    glowY: 360,
-    amberX: 900,
-    amberY: 1620,
+    pillLabel: '01 / 05 · OUTPUT',
+    aistudioSrc: path.resolve('public/assets/aistudio/Screenshot_20261226_205350_VJexa_336adcbf.jpg'),
+    headline: 'Live Output Control',
+    subtitle: 'Transitions, BPM, Audio React & Master Sliders',
   },
   {
     num: '02',
     slug: 'layers',
-    src: path.resolve('public/assets/aistudio/Screenshot_20261226_205355_VJexa_07cb0c51.jpg'),
-    badge: 'VJEXA MOBILE',
-    headline: 'STACK & BLEND LAYERS',
-    subtitle: 'Real-time visibility, opacity & blend modes',
-    glowX: 780,
-    glowY: 320,
-    amberX: 190,
-    amberY: 1560,
+    pillLabel: '02 / 05 · LAYERS',
+    aistudioSrc: path.resolve('public/assets/aistudio/Screenshot_20261226_205355_VJexa_07cb0c51.jpg'),
+    headline: 'Stack & Blend Layers',
+    subtitle: 'Real-Time Visibility, Opacity & Blend Modes',
   },
   {
     num: '03',
     slug: 'decks',
-    src: path.resolve('public/assets/aistudio/Screenshot_20261226_205359_VJexa_c11ab8d6.jpg'),
-    badge: 'VJEXA MOBILE',
-    headline: 'TRIGGER LIVE DECKS',
-    subtitle: 'Import video loops and fire cues instantly',
-    glowX: 540,
-    glowY: 300,
-    amberX: 880,
-    amberY: 1480,
+    pillLabel: '03 / 05 · DECKS',
+    aistudioSrc: path.resolve('public/assets/aistudio/Screenshot_20261226_205359_VJexa_c11ab8d6.jpg'),
+    headline: 'Trigger Live Decks',
+    subtitle: 'Import Video Loops & Fire Cues Instantly',
   },
   {
     num: '04',
     slug: 'media',
-    src: path.resolve('public/assets/aistudio/Screenshot_20261226_205403_VJexa_5900efd6.jpg'),
-    badge: 'VJEXA MOBILE',
-    headline: 'CAMERA, AUDIO & TEXT',
-    subtitle: 'Add live feeds, visualizers & overlays fast',
-    glowX: 240,
-    glowY: 390,
-    amberX: 860,
-    amberY: 1580,
+    pillLabel: '04 / 05 · MEDIA',
+    aistudioSrc: path.resolve('public/assets/aistudio/Screenshot_20261226_205403_VJexa_5900efd6.jpg'),
+    headline: 'Camera, Audio & Text',
+    subtitle: 'Add Live Feeds, Visualizers & Text Overlays',
   },
   {
     num: '05',
     slug: 'remote',
-    src: path.resolve('public/assets/aistudio/Screenshot_20261226_205408_VJexa_099ce17e.jpg'),
-    badge: 'VJEXA MOBILE',
-    headline: 'WIRELESS QR REMOTE',
-    subtitle: 'Pair with VJexa Desktop over local Wi-Fi',
-    glowX: 740,
-    glowY: 360,
-    amberX: 210,
-    amberY: 1620,
+    pillLabel: '05 / 05 · REMOTE',
+    aistudioSrc: path.resolve('public/assets/aistudio/Screenshot_20261226_205408_VJexa_099ce17e.jpg'),
+    headline: 'Wireless QR Remote',
+    subtitle: 'Pair with VJexa Desktop over Local Wi-Fi',
   },
 ];
 
-function run(cmd, args) {
-  execFileSync(cmd, args, { stdio: 'inherit' });
+function run(cmd, cmdArgs) {
+  execFileSync(cmd, cmdArgs, { stdio: 'inherit' });
 }
 
-function buildFramedScreenshot(srcPath, targetWidth, radius, outPath) {
-  // Resize screenshot preserving exact aspect ratio (1080x2084)
+function resolveSlideSource(slide) {
+  if (RAW_DIR) {
+    const candidatePng = path.join(RAW_DIR, `play_${slide.num}_${slide.slug}.png`);
+    if (fs.existsSync(candidatePng)) return candidatePng;
+    const candidateJpg = path.join(RAW_DIR, `play_${slide.num}_${slide.slug}.jpg`);
+    if (fs.existsSync(candidateJpg)) return candidateJpg;
+  }
+  if (fs.existsSync(slide.aistudioSrc)) return slide.aistudioSrc;
+  throw new Error(
+    `Missing source screenshot for slide ${slide.num} (${slide.slug}). Provide --raw-dir or place files in public/assets/aistudio/.`,
+  );
+}
+
+/**
+ * Generates a rounded rectangle border PNG matching the VJexa Desktop showcase frame:
+ * crisp `#2b3d52` hairline around sides & bottom, smoothly transitioning to the
+ * signature cyan -> teal -> amber gradient hairline across the top edge.
+ */
+function buildGradientFrameBorder(w, h, radius, strokeWidth, fadeHeight, outPath) {
+  const strokeMaskTmp = path.join(TMP_DIR, `border_mask_${w}x${h}_${strokeWidth}.png`);
+  const half = strokeWidth / 2;
+  run('convert', [
+    '-size', `${w}x${h}`,
+    'xc:black',
+    '-fill', 'none',
+    '-stroke', 'white',
+    '-strokewidth', String(strokeWidth),
+    '-draw', `roundrectangle ${half},${half} ${w - 1 - half},${h - 1 - half} ${radius},${radius}`,
+    strokeMaskTmp,
+  ]);
+
+  // Horizontal cyan -> teal -> amber gradient across top edge
+  const topGradTmp = path.join(TMP_DIR, `top_grad_${w}x${h}.png`);
+  const leftW = Math.round(w * 0.52);
+  const rightW = w - leftW;
+  run('convert', [
+    '(', '-size', `${h}x${leftW}`, `gradient:${FRAME_TOP_LEFT}-${FRAME_TOP_MID}`, '-rotate', '-90', ')',
+    '(', '-size', `${h}x${rightW}`, `gradient:${FRAME_TOP_MID}-${FRAME_TOP_RIGHT}`, '-rotate', '-90', ')',
+    '+append',
+    '-resize', `${w}x${h}!`,
+    topGradTmp,
+  ]);
+
+  // Vertical alpha mask: opaque at top edge, fading quickly down into steel-slate side border
+  const fadeMaskTmp = path.join(TMP_DIR, `fade_mask_${w}x${h}.png`);
+  const solidTop = Math.max(4, Math.round(radius * 0.6));
+  const restH = Math.max(1, h - solidTop - fadeHeight);
+  run('convert', [
+    '-size', `${w}x${solidTop}`, 'xc:white',
+    '-size', `${w}x${fadeHeight}`, 'gradient:white-black',
+    '-size', `${w}x${restH}`, 'xc:black',
+    '-append',
+    fadeMaskTmp,
+  ]);
+
+  // Composite steel-slate base + faded top cyan->amber gradient, then clip to rounded border stroke
+  run('convert', [
+    '-size', `${w}x${h}`, `xc:${FRAME_SIDE_COLOR}`,
+    topGradTmp,
+    fadeMaskTmp,
+    '-compose', 'Over', '-composite',
+    strokeMaskTmp,
+    '-alpha', 'off',
+    '-compose', 'CopyOpacity', '-composite',
+    outPath,
+  ]);
+}
+
+function buildFramedScreenshot(srcPath, targetWidth, radius, strokeWidth, fadeHeight, outPath, shadowBlur = 0) {
   const scaledTmp = path.join(TMP_DIR, `scaled_${path.basename(outPath)}`);
   run('convert', [
     srcPath,
@@ -93,13 +160,12 @@ function buildFramedScreenshot(srcPath, targetWidth, radius, outPath) {
     scaledTmp,
   ]);
 
-  const dims = execFileSync('identify', ['-format', '%w %h', scaledTmp], { encoding: 'utf8' })
+  const [w, h] = execFileSync('identify', ['-format', '%w %h', scaledTmp], { encoding: 'utf8' })
     .trim()
     .split(/\s+/)
     .map(Number);
-  const [w, h] = dims;
 
-  // Create smooth rounded-corner mask
+  // Smooth rounded-corner mask slightly inside edge so any legacy corner bevel is cleanly clipped
   const maskTmp = path.join(TMP_DIR, `mask_${path.basename(outPath)}`);
   run('convert', [
     '-size', `${w}x${h}`,
@@ -109,111 +175,66 @@ function buildFramedScreenshot(srcPath, targetWidth, radius, outPath) {
     maskTmp,
   ]);
 
-  // Apply mask -> transparent rounded screenshot
   const maskedTmp = path.join(TMP_DIR, `masked_${path.basename(outPath)}`);
   run('convert', [
     scaledTmp,
     maskTmp,
     '-alpha', 'off',
-    '-compose', 'CopyOpacity',
-    '-composite',
+    '-compose', 'CopyOpacity', '-composite',
     maskedTmp,
   ]);
 
-  // Build thin sleek frame border + subtle outer cyan glow
-  const pad = 64;
+  const borderTmp = path.join(TMP_DIR, `border_${path.basename(outPath)}`);
+  buildGradientFrameBorder(w, h, radius, strokeWidth, fadeHeight, borderTmp);
+
+  const pad = shadowBlur > 0 ? Math.ceil(shadowBlur * 2.2) : 6;
   const fw = w + pad * 2;
   const fh = h + pad * 2;
-  const stroke = 3;
 
-  run('convert', [
+  const layers = [
     '-size', `${fw}x${fh}`,
     'xc:none',
-    // Subtle dark drop shadow
-    '(',
-      '-size', `${w}x${h}`, 'xc:none',
-      '-fill', 'rgba(0,0,0,0.75)',
-      '-draw', `roundrectangle 0,0 ${w - 1},${h - 1} ${radius},${radius}`,
-      '-blur', '0x18',
-    ')',
-    '-geometry', `+${pad}+${pad + 10}`,
-    '-compose', 'Over', '-composite',
-    // Subtle cyan ambient frame glow
-    '(',
-      '-size', `${w + 6}x${h + 6}`, 'xc:none',
-      '-fill', 'none',
-      '-stroke', 'rgba(47,196,217,0.42)',
-      '-strokewidth', '6',
-      '-draw', `roundrectangle 3,3 ${w + 2},${h + 2} ${radius + 3},${radius + 3}`,
-      '-blur', '0x11',
-    ')',
-    '-geometry', `+${pad - 3}+${pad - 3}`,
-    '-compose', 'Over', '-composite',
-    // Exact rounded screenshot
+  ];
+
+  if (shadowBlur > 0) {
+    layers.push(
+      '(',
+        '-size', `${w}x${h}`, 'xc:none',
+        '-fill', 'rgba(0,0,0,0.82)',
+        '-draw', `roundrectangle 0,0 ${w - 1},${h - 1} ${radius},${radius}`,
+        '-blur', `0x${shadowBlur}`,
+      ')',
+      '-geometry', `+${pad}+${pad + 6}`,
+      '-compose', 'Over', '-composite',
+    );
+  }
+
+  layers.push(
     maskedTmp,
     '-geometry', `+${pad}+${pad}`,
     '-compose', 'Over', '-composite',
-    // Crisp thin outer bezel line
-    '-fill', 'none',
-    '-stroke', 'rgba(47,196,217,0.52)',
-    '-strokewidth', String(stroke),
-    '-draw', `roundrectangle ${pad},${pad} ${pad + w - 1},${pad + h - 1} ${radius},${radius}`,
-    // Ultra-thin inner dark hairline for separation
-    '-stroke', 'rgba(13,15,18,0.85)',
-    '-strokewidth', '1.5',
-    '-draw', `roundrectangle ${pad + 2},${pad + 2} ${pad + w - 3},${pad + h - 3} ${radius - 2},${radius - 2}`,
+    borderTmp,
+    '-geometry', `+${pad}+${pad}`,
+    '-compose', 'Over', '-composite',
     outPath,
-  ]);
+  );
 
+  run('convert', layers);
   return { w, h, fw, fh, pad };
 }
 
-function buildBackground(width, height, cyanX, cyanY, amberX, amberY, seed, outPath) {
-  // Deterministic subtle spark positions (clean, sparse, ambient)
-  const sparks = [];
-  let s = seed;
-  const rand = () => {
-    s = (s * 1664525 + 1013904223) >>> 0;
-    return s / 0xffffffff;
-  };
-  for (let i = 0; i < 24; i++) {
-    const x = Math.round(rand() * width);
-    const y = Math.round(rand() * height);
-    const r = (rand() * 2.2 + 0.8).toFixed(1);
-    const isAmber = i % 4 === 0;
-    const alpha = (rand() * 0.35 + 0.12).toFixed(2);
-    const col = isAmber ? `rgba(240,164,58,${alpha})` : `rgba(47,196,217,${alpha})`;
-    sparks.push('-fill', col, '-draw', `circle ${x},${y} ${x + Number(r)},${y}`);
-  }
-
+function buildLogoTile(size, radius, outPath) {
   run('convert', [
-    '-size', `${width}x${height}`,
-    'gradient:#090b0f-#101820',
-    // Soft cyan-teal ambient glow
+    LOGO_PATH,
+    '-filter', 'Lanczos',
+    '-resize', `${size}x${size}`,
     '(',
-      '-size', `${width}x${height}`, 'xc:none',
-      '-fill', 'rgba(47,196,217,0.20)',
-      '-draw', `circle ${cyanX},${cyanY} ${cyanX + Math.round(width * 0.42)},${cyanY}`,
-      '-blur', `0x${Math.round(width * 0.16)}`,
+      '-size', `${size}x${size}`, 'xc:black',
+      '-fill', 'white',
+      '-draw', `roundrectangle 0,0 ${size - 1},${size - 1} ${radius},${radius}`,
     ')',
-    '-compose', 'Screen', '-composite',
-    // Soft amber-gold ambient glow
-    '(',
-      '-size', `${width}x${height}`, 'xc:none',
-      '-fill', 'rgba(240,164,58,0.14)',
-      '-draw', `circle ${amberX},${amberY} ${amberX + Math.round(width * 0.36)},${amberY}`,
-      '-blur', `0x${Math.round(width * 0.16)}`,
-    ')',
-    '-compose', 'Screen', '-composite',
-    // Subtle dark radial vignette at very bottom/edges for high contrast
-    '-compose', 'Over',
-    ...sparks,
-    // Subtle brand accent hairline at top edge
-    '-fill', 'rgba(47,196,217,0.65)',
-    '-draw', `rectangle 0,0 ${Math.round(width * 0.72)},5`,
-    '-fill', 'rgba(240,164,58,0.65)',
-    '-draw', `rectangle ${Math.round(width * 0.72)},0 ${width},5`,
     '-alpha', 'off',
+    '-compose', 'CopyOpacity', '-composite',
     outPath,
   ]);
 }
@@ -232,100 +253,113 @@ function encodeWebp(pngPath, webpPath, width, height, quality) {
   ]);
 }
 
-// 1. Generate 5 vertical 9:16 promo screenshots (1080x1920 PNG + 720x1280 WebP)
+// Pre-build reusable rounded logo tiles
+const smallLogoTmp = path.join(TMP_DIR, 'logo_40.png');
+buildLogoTile(40, 9, smallLogoTmp);
+
+const featureLogoTmp = path.join(TMP_DIR, 'logo_84.png');
+buildLogoTile(84, 18, featureLogoTmp);
+
+// 1. Generate 5 vertical 9:16 promo screenshots (1080x1920 PNG) — desktop-matched pure black style
 for (let idx = 0; idx < SLIDES.length; idx++) {
   const slide = SLIDES[idx];
+  const srcPath = resolveSlideSource(slide);
   const baseName = `play_${slide.num}_${slide.slug}`;
-  const bgPath = path.join(TMP_DIR, `bg_${baseName}.png`);
   const framePath = path.join(TMP_DIR, `frame_${baseName}.png`);
-  const pngOut = path.join(OUT_PLAY, `${baseName}.png`);
-  const webpOut = path.join(OUT_WEB, `${baseName}.webp`);
+  const pngOut = path.join(OUT_WEB, `${baseName}.png`);
 
-  buildBackground(1080, 1920, slide.glowX, slide.glowY, slide.amberX, slide.amberY, 1001 + idx * 77, bgPath);
-  const frame = buildFramedScreenshot(slide.src, 704, 38, framePath);
-
-  // Measure badge width dynamically using fixed generous centered pill (296x50)
-  const badgeW = 296;
-  const badgeH = 50;
-  const badgeX1 = Math.round((1080 - badgeW) / 2);
-  const badgeY1 = 88;
-  const badgeX2 = badgeX1 + badgeW;
-  const badgeY2 = badgeY1 + badgeH;
-
-  // Position phone frame centered cleanly inside bottom ~76% zone with generous bottom margin
+  // Target 770px wide frame (matches clean centered margins with desktop cyan->amber top hairline)
+  const frame = buildFramedScreenshot(srcPath, 770, 42, 3, 190, framePath, 0);
   const frameX = Math.round((1080 - frame.fw) / 2);
-  const frameY = 392;
+  const frameY = 326 - frame.pad;
+
+  // Desktop-matched top-right status pill (subtle dark slate with thin vertical cyan accent bar)
+  const pillX1 = 744;
+  const pillY1 = 68;
+  const pillX2 = 1000;
+  const pillY2 = 120;
 
   run('convert', [
-    bgPath,
-    // Small centered app-name badge with cyan border
-    '-fill', 'rgba(17,40,45,0.88)',
-    '-stroke', '#2fc4d9',
-    '-strokewidth', '2.5',
-    '-draw', `roundrectangle ${badgeX1},${badgeY1} ${badgeX2},${badgeY2} 25,25`,
-    '-stroke', 'none',
-    // Badge text
-    '-font', FONT_MONO_BOLD,
-    '-pointsize', '22',
-    '-fill', '#62d7e7',
-    '-gravity', 'North',
-    '-annotate', `+0+${badgeY1 + 11}`,
-    slide.badge,
-    // Bold punchy uppercase headline
-    '-font', FONT_BOLD,
-    '-pointsize', '68',
-    '-fill', '#edf0f3',
-    '-gravity', 'North',
-    '-annotate', '+0+168',
-    slide.headline,
-    // Crisp subtitle
-    '-font', FONT_REG,
-    '-pointsize', '30',
-    '-fill', '#c0c7d3',
-    '-gravity', 'North',
-    '-annotate', '+0+264',
-    slide.subtitle,
-    // Subtle cyan-amber divider bar beneath subtitle
+    '-size', '1080x1920',
+    `xc:${BG_COLOR}`,
+    // Small rounded VJexa logo tile
+    smallLogoTmp,
     '-gravity', 'NorthWest',
-    '-fill', '#2fc4d9',
-    '-draw', 'roundrectangle 470,334 574,339 2,2',
-    '-fill', '#f0a43a',
-    '-draw', 'roundrectangle 574,334 610,339 2,2',
-    // Framed real app screenshot
+    '-geometry', '+80+74',
+    '-compose', 'Over', '-composite',
+    // Brand mono kicker matching desktop "VJEXA · WINDOWS DESKTOP"
+    '-font', FONT_MONO_BOLD,
+    '-pointsize', '20',
+    '-kerning', '1.8',
+    '-fill', KICKER_COLOR,
+    '-gravity', 'NorthWest',
+    '-annotate', '+136+82',
+    'VJEXA · ANDROID MOBILE',
+    // Right-aligned subtle status pill matching desktop "01 / 04 · WORKSPACE"
+    '-fill', PILL_BG,
+    '-stroke', PILL_BORDER,
+    '-strokewidth', '1.5',
+    '-draw', `roundrectangle ${pillX1},${pillY1} ${pillX2},${pillY2} 10,10`,
+    '-stroke', 'none',
+    // Small vertical cyan accent indicator inside pill
+    '-fill', KICKER_COLOR,
+    '-draw', `roundrectangle ${pillX1 + 20},${pillY1 + 14} ${pillX1 + 25},${pillY2 - 14} 2,2`,
+    '-font', FONT_MONO_BOLD,
+    '-pointsize', '16',
+    '-kerning', '1.4',
+    '-fill', PILL_TEXT,
+    '-gravity', 'NorthWest',
+    '-annotate', `+${pillX1 + 40}+${pillY1 + 16}`,
+    slide.pillLabel,
+    // Crisp bold Title Case headline (matches desktop visual hierarchy)
+    '-font', FONT_BOLD,
+    '-pointsize', '62',
+    '-kerning', '-0.5',
+    '-fill', HEADLINE_COLOR,
+    '-gravity', 'NorthWest',
+    '-annotate', '+80+152',
+    slide.headline,
+    // Muted slate subtitle
+    '-font', FONT_REG,
+    '-pointsize', '27',
+    '-kerning', '0',
+    '-fill', SUBTITLE_COLOR,
+    '-gravity', 'NorthWest',
+    '-annotate', '+80+236',
+    slide.subtitle,
+    // Framed real Android app screenshot with desktop-matched hairline border
     framePath,
+    '-gravity', 'NorthWest',
     '-geometry', `+${frameX}+${frameY}`,
     '-compose', 'Over', '-composite',
     '-alpha', 'off',
     '-depth', '8',
     '-strip',
+    '-colorspace', 'sRGB',
     pngOut,
   ]);
 
-  // Encode web-optimized 720x1280 WebP (quality 76 yields ~30-55 KB crisp UI)
-  encodeWebp(pngOut, webpOut, 720, 1280, 76);
+  if (EXPORT_PLAY) fs.copyFileSync(pngOut, path.join(OUT_PLAY, `${baseName}.png`));
+  if (EXPORT_WEBP) encodeWebp(pngOut, path.join(OUT_WEB, `${baseName}.webp`), 720, 1280, 76);
 
-  console.log(`Generated ${baseName}.png (1080x1920) & ${baseName}.webp (720x1280)`);
+  console.log(`Generated ${baseName}.png (1080x1920)`);
 }
 
-// 2. Generate Google Play Feature Graphic (1024x500 PNG opaque + WebP preview)
+// 2. Generate Google Play Feature Graphic (1024x500 PNG) — desktop-matched pure black style
 {
-  const bgPath = path.join(TMP_DIR, 'bg_feature.png');
-  buildBackground(1024, 500, 260, 240, 820, 380, 9999, bgPath);
-
-  // Two real screenshots angled slightly inside safe zone on the right half
   const shotBackRaw = path.join(TMP_DIR, 'feat_shot_back.png');
   const shotFrontRaw = path.join(TMP_DIR, 'feat_shot_front.png');
   const shotBackRot = path.join(TMP_DIR, 'feat_shot_back_rot.png');
   const shotFrontRot = path.join(TMP_DIR, 'feat_shot_front_rot.png');
 
-  buildFramedScreenshot(SLIDES[4].src, 174, 15, shotBackRaw);
-  buildFramedScreenshot(SLIDES[0].src, 194, 17, shotFrontRaw);
+  buildFramedScreenshot(resolveSlideSource(SLIDES[4]), 186, 16, 2, 58, shotBackRaw, 10);
+  buildFramedScreenshot(resolveSlideSource(SLIDES[0]), 206, 18, 2, 64, shotFrontRaw, 14);
 
   run('convert', [
     shotBackRaw,
     '-background', 'none',
     '-virtual-pixel', 'transparent',
-    '-distort', 'SRT', '9',
+    '-distort', 'SRT', '8',
     '+repage',
     shotBackRot,
   ]);
@@ -338,87 +372,70 @@ for (let idx = 0; idx < SLIDES.length; idx++) {
     shotFrontRot,
   ]);
 
-  // Prepare rounded logo tile with subtle cyan glow
-  const logoTile = path.join(TMP_DIR, 'feat_logo.png');
-  run('convert', [
-    LOGO_PATH,
-    '-resize', '92x92',
-    '(',
-      '-size', '92x92', 'xc:black',
-      '-fill', 'white',
-      '-draw', 'roundrectangle 0,0 91,91 20,20',
-    ')',
-    '-alpha', 'off',
-    '-compose', 'CopyOpacity', '-composite',
-    logoTile,
-  ]);
-
   const featureWebPng = path.join(OUT_WEB, 'feature_graphic.png');
-  const featurePlayPng = path.join(OUT_PLAY, 'feature_graphic.png');
-  const featureWebp = path.join(OUT_WEB, 'feature_graphic.webp');
 
   run('convert', [
-    bgPath,
-    // Back angled phone (Remote) — kept cleanly inside vertical safe zone
+    '-size', '1024x500',
+    `xc:${BG_COLOR}`,
+    // Back angled phone (Remote)
     shotBackRot,
     '-gravity', 'NorthWest',
-    '-geometry', '+706+2',
+    '-geometry', '+738+36',
     '-compose', 'Over', '-composite',
     // Front angled phone (Output Controls)
     shotFrontRot,
     '-gravity', 'NorthWest',
-    '-geometry', '+548+18',
+    '-geometry', '+564+30',
     '-compose', 'Over', '-composite',
-    // Logo tile glow
-    '(',
-      '-size', '128x128', 'xc:none',
-      '-fill', 'rgba(47,196,217,0.38)',
-      '-draw', 'roundrectangle 18,18 110,110 24,24',
-      '-blur', '0x14',
-    ')',
+    // Rounded logo tile
+    featureLogoTmp,
     '-gravity', 'NorthWest',
-    '-geometry', '+62+110',
+    '-geometry', '+76+116',
     '-compose', 'Over', '-composite',
-    // Logo tile
-    logoTile,
-    '-gravity', 'NorthWest',
-    '-geometry', '+80+128',
-    '-compose', 'Over', '-composite',
-    // Wordmark beside logo
+    // Bold wordmark beside logo
     '-font', FONT_BOLD,
-    '-pointsize', '74',
-    '-fill', '#edf0f3',
+    '-pointsize', '70',
+    '-kerning', '-1',
+    '-fill', HEADLINE_COLOR,
     '-gravity', 'NorthWest',
-    '-annotate', '+194+134',
+    '-annotate', '+180+122',
     'VJexa',
-    // Clean mobile badge safely inside central zone with centered text
-    '-fill', 'rgba(17,40,45,0.9)',
-    '-stroke', '#2fc4d9',
-    '-strokewidth', '2',
-    '-draw', 'roundrectangle 82,250 282,288 19,19',
+    // Desktop-matched dark pill with tiny vertical cyan accent bar
+    '-fill', PILL_BG,
+    '-stroke', PILL_BORDER,
+    '-strokewidth', '1.5',
+    '-draw', 'roundrectangle 76,228 292,268 9,9',
     '-stroke', 'none',
+    '-fill', KICKER_COLOR,
+    '-draw', 'roundrectangle 92,239 96,257 2,2',
     '-font', FONT_MONO_BOLD,
-    '-pointsize', '17',
-    '-fill', '#62d7e7',
-    '-annotate', '+110+260',
+    '-pointsize', '15',
+    '-kerning', '1.4',
+    '-fill', PILL_TEXT,
+    '-gravity', 'NorthWest',
+    '-annotate', '+110+239',
     'ANDROID MOBILE',
-    // Short 4-word tagline
+    // Clean Title Case headline
     '-font', FONT_BOLD,
-    '-pointsize', '30',
-    '-fill', '#edf0f3',
-    '-annotate', '+82+314',
+    '-pointsize', '34',
+    '-kerning', '-0.4',
+    '-fill', HEADLINE_COLOR,
+    '-gravity', 'NorthWest',
+    '-annotate', '+76+298',
     'Live Visuals & Remote',
-    // Sub-line
+    // Muted slate subtitle
     '-font', FONT_REG,
     '-pointsize', '20',
-    '-fill', '#c0c7d3',
-    '-annotate', '+82+360',
-    'Decks, layers & wireless QR control',
-    // Brand accent bar
-    '-fill', '#2fc4d9',
-    '-draw', 'roundrectangle 82,402 182,407 2,2',
-    '-fill', '#f0a43a',
-    '-draw', 'roundrectangle 182,402 222,407 2,2',
+    '-kerning', '0',
+    '-fill', SUBTITLE_COLOR,
+    '-gravity', 'NorthWest',
+    '-annotate', '+76+348',
+    'Decks, Layers & Wireless QR Control',
+    // Subtle hairline cyan->amber accent matching desktop frame top
+    '-fill', FRAME_TOP_LEFT,
+    '-draw', 'roundrectangle 76,392 164,395 1.5,1.5',
+    '-fill', FRAME_TOP_RIGHT,
+    '-draw', 'roundrectangle 164,392 204,395 1.5,1.5',
     '-alpha', 'off',
     '-depth', '8',
     '-strip',
@@ -426,9 +443,10 @@ for (let idx = 0; idx < SLIDES.length; idx++) {
     featureWebPng,
   ]);
 
-  fs.copyFileSync(featureWebPng, featurePlayPng);
-  encodeWebp(featureWebPng, featureWebp, 1024, 500, 82);
-  console.log('Generated feature_graphic.png (1024x500) & feature_graphic.webp (1024x500)');
+  if (EXPORT_PLAY) fs.copyFileSync(featureWebPng, path.join(OUT_PLAY, 'feature_graphic.png'));
+  if (EXPORT_WEBP) encodeWebp(featureWebPng, path.join(OUT_WEB, 'feature_graphic.webp'), 1024, 500, 82);
+
+  console.log('Generated feature_graphic.png (1024x500)');
 }
 
 // Cleanup temp directory

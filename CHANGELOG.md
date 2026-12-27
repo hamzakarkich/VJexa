@@ -3,6 +3,27 @@
 All notable changes to VJexa are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-27 (Pre-1.0 Development Release)
+
+### New Features
+- **Default Native Direct3D 11 Engine (`outputEngine: 'd3d11'`)**: Enabled full native default feature stack in `src-tauri/Cargo.toml` (`hap`, `native-audio`, `native-directwrite`, `d3d11va-mf`, `spout`, `ndi`), with transparent fallback to WebView2 for unsupported layers/GPUs or non-Windows builds.
+- **Always-On Offscreen D3D11 & Instant Output Toggle (Phase 1)**: Parks Output Screen 2 without destroying compiled shader passes, textures, or decoders so opening and closing Output is near-instant with zero WebView2 ↔ Native ping-pong.
+- **Native DXGI Child HWND Preview Surface (Phase 2)**: Renders Screen 1 preview directly from the shared offscreen D3D11 scene texture with automatic modal/dialog z-order hiding and seamless Preview Mirror fallback.
+- **Native WASAPI Audio & Live Visualizers**: Added `cpal` + `symphonia` native audio output, pure-Rust FFT/beat analysis, instanced D3D11 audio visualizers (`waveform`, `bars`, `circle`, `mirror-bars`), Audio React modulation matrix (`audioMod`), and DirectWrite text overlays.
+- **Pro Output Mapping & External I/O**: Added up to 8-slice 4-corner homography mapping with soft-edge blending and Test Grid, plus opt-in (off-by-default) Spout2 DXGI and dynamic-load NDI senders.
+- **Bundled LGPL FFmpeg/ffprobe**: Windows installers bundle SHA-256 verified static builds from BtbN/FFmpeg-Builds (Portable builds support verified on-demand download from Settings).
+- **Native Permission Interception**: Intercepts WebView2 Camera, Microphone, and MIDI permission requests inside Rust (`src-tauri/src/permissions.rs`) so all prompts route through VJexa's dark `PermissionDialog`.
+
+### Improvements & Bug Fixes
+- **Rock-solid A/V Lip-Sync**: Bounded native audio ring-buffer prefill to ~180 ms, added `effective_read_frames()` so post-seek `clear()` immediately reflects zero buffered frames, computed played-out `position_ms` across speed and loop wrap, aligned video-backed initial audio start, and added hysteresis/cooldown-guarded drift correction.
+- **Playback Stability**: Prevented unexpected WebView2 `<video>` pause/ended resets during mirrored suspend, improved `d3d11va-mf` loop EOF auto-reseek, and hardened per-file fallback to FFmpeg.
+- **Settings & FX Parity**: Fixed live `ComputeMode` (`Auto`/`GPU`/`CPU`) switching to re-sync all D3D11 bindings/mapping and preserve playback position, queued `outputMapping` IPC updates cleanly, refreshed Preview Mirror on paused FX/fit/blend edits (`layer_params_visually_differ`), and aligned `RGB Split` / `RGB Split Amt` parity across Preview and Output (with WebGL upload error diagnostics).
+- **CI & Distribution**: Switched rolling `main` pre-release channel to `stable` with automatic `remote-config/vjexa-config.json` version sync and Windows feature-matrix verification.
+
+### Known Limitations
+- `src-tauri/Cargo.lock` is not yet committed; Windows CI uploads an updated artifact when needed.
+- Physical 4× 1080p60 GPU soak testing and SignPath Foundation Authenticode signing remain pending.
+
 ## [0.2.1] - 2026-12-23 (Pre-1.0 Development Release)
 
 ### Improvements
