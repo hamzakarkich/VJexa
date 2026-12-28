@@ -388,7 +388,7 @@ impl RemoteServerState {
             .host_ips
             .lock()
             .ok()
-            .map(|(ips, _)| ips.clone())
+            .map(|guard| guard.0.clone())
             .unwrap_or_default();
         let primary_ip = host_ips.first().cloned();
         let pin = srv.pin.lock().ok().map(|p| p.clone()).unwrap_or_default();
@@ -415,7 +415,7 @@ impl RemoteServerState {
                 .host_ips
                 .lock()
                 .ok()
-                .map(|(_, updated_at)| updated_at.elapsed() >= HOST_IP_REFRESH_INTERVAL)
+                .map(|guard| guard.1.elapsed() >= HOST_IP_REFRESH_INTERVAL)
                 .unwrap_or(false);
             if !stale {
                 return;
@@ -1640,7 +1640,7 @@ fn handle_connection(
     let server_ips = host_ips_ref
         .lock()
         .ok()
-        .map(|(ips, _)| ips.clone())
+        .map(|guard| guard.0.clone())
         .unwrap_or_default();
     let cors_line = cors_header_line(origin_hdr.as_deref(), &server_ips);
 
