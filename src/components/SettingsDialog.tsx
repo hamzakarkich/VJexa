@@ -107,6 +107,60 @@ export function formatNativeVideoPipelineLabel(nr: NativeRendererDiagnostics): s
   return details;
 }
 
+export function formatHardwareDecodeSummary(
+  capabilities: EngineCapabilities | null,
+  compositorBackend: CompositorBackend
+): { value: string; badge: string | null } {
+  const nr = capabilities?.nativeRenderer;
+  const isNativeD3d11 =
+    Boolean(nr?.d3d11Compiled) &&
+    (compositorBackend === 'd3d11' || Boolean(nr?.swapchainActive));
+
+  if (isNativeD3d11 && nr) {
+    const activeSources = nr.hwActiveSources ?? 0;
+    if (nr.hwDecodeVerified && activeSources > 0) {
+      return {
+        value: `Verified (D3D11VA / Media Foundation, ${activeSources} active)`,
+        badge: 'GPU',
+      };
+    }
+    if (nr.activeVideoBackend === 'hap') {
+      return {
+        value: 'Verified (HAP GPU)',
+        badge: 'GPU',
+      };
+    }
+    if (nr.activeVideoBackend === 'ffmpeg') {
+      const reason = nr.hwFallbackReason?.trim();
+      return {
+        value: reason ? `Software (FFmpeg CPU — ${reason})` : 'Software (FFmpeg CPU)',
+        badge: null,
+      };
+    }
+    if (nr.deviceCreated && nr.isHardwareAdapter) {
+      return {
+        value: 'Ready (D3D11VA — idle)',
+        badge: 'GPU',
+      };
+    }
+    if (nr.deviceCreated && !nr.isHardwareAdapter) {
+      return {
+        value: 'Software (WARP / FFmpeg CPU)',
+        badge: null,
+      };
+    }
+  }
+
+  if (capabilities?.nativeHardwareAccelVerified) {
+    return { value: 'Verified', badge: 'GPU' };
+  }
+
+  return {
+    value: 'Not verified (HTML5 / subprocess)',
+    badge: null,
+  };
+}
+
 function formatCompositorBackend(backend: CompositorBackend): string {
   switch (backend) {
     case 'webgl':
@@ -1306,10 +1360,7 @@ export function SettingsDialog({
               },
               {
                 label: 'Hardware decode accel',
-                value: capabilities?.nativeHardwareAccelVerified
-                  ? 'Verified'
-                  : 'Not verified (HTML5 / subprocess)',
-                badge: null as string | null,
+                ...formatHardwareDecodeSummary(capabilities, liveMetrics.compositorBackend),
               },
             ].map((row) => (
               <div

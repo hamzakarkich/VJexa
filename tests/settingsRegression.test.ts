@@ -10,11 +10,12 @@ import {
 } from '../src/lib/media';
 import { resolvePreviewConfig } from '../src/lib/performance';
 import {
+  formatHardwareDecodeSummary,
   formatNativeHwDecodeLabel,
   formatNativeVideoPipelineLabel,
 } from '../src/components/SettingsDialog';
 import { nativeSavePreferences, nativeSetOutputAlwaysOnTop } from '../src/lib/tauriBridge';
-import type { NativeRendererDiagnostics, OutputSettings } from '../src/types';
+import type { EngineCapabilities, NativeRendererDiagnostics, OutputSettings } from '../src/types';
 
 function readProjectFile(relPath: string): string {
   return readFileSync(resolve(process.cwd(), relPath), 'utf8');
@@ -376,6 +377,125 @@ describe('Settings wiring invariants (React & Rust)', () => {
     expect(backendRs).toContain('pub composite_draw_ms: f64');
     const modRs = readProjectFile('src-tauri/src/native_engine/mod.rs');
     expect(modRs).toContain('if st.decoder_fps <= 0.0 && ds.decoder_fps > 0.0');
+  });
+
+  it('keeps top Hardware decode accel card consistent with Native D3D11 diagnostics across all states', () => {
+    const baseNr: NativeRendererDiagnostics = {
+      d3d11Compiled: true,
+      deviceCreated: true,
+      adapterName: 'NVIDIA GeForce RTX 3050 Ti',
+      gpuClass: 'dedicated-nvidia',
+      isHardwareAdapter: true,
+      nv12SrvSupported: true,
+      swapchainActive: true,
+      outputHwndActive: false,
+      width: 1920,
+      height: 1080,
+      presentedFrames: 1200,
+      presentedFps: 60,
+      decoderFps: 30,
+      compositeDrawMs: 0.28,
+      clockDriftMs: 0,
+      droppedLateFrames: 0,
+      deviceLostRecoveries: 0,
+      lastFrameFormat: 'Nv12',
+      hwDecodeVerified: true,
+      hwActiveSources: 1,
+      activeVideoBackend: 'd3d11va-mf',
+      decodedWidth: 1920,
+      decodedHeight: 1080,
+      surfaceWidth: 1920,
+      surfaceHeight: 1088,
+      lastError: null,
+    };
+
+    const makeCaps = (nr: NativeRendererDiagnostics | undefined, legacyVerified = false): EngineCapabilities => ({
+      runtime: 'tauri',
+      platform: 'windows',
+      ffmpegAvailable: true,
+      ffmpegVersion: 'n8.1',
+      ffmpegSource: 'bundled',
+      ffprobeAvailable: true,
+      ffprobeVersion: 'n8.1',
+      ffprobeSource: 'bundled',
+      canAutoInstall: false,
+      nativeHardwareAccelVerified: legacyVerified,
+      notes: [],
+      nativeRenderer: nr,
+    });
+
+    // Active D3D11VA / Media Foundation HW decode (never contradicts bottom card even when legacy flag is false)
+    expect(formatHardwareDecodeSummary(makeCaps(baseNr, false), 'd3d11')).toEqual({
+      value: 'Verified (D3D11VA / Media Foundation, 1 active)',
+      badge: 'GPU',
+    });
+
+    // Idle HW adapter with no active video
+    expect(
+      formatHardwareDecodeSummary(
+        makeCaps({ ...baseNr, hwDecodeVerified: false, hwActiveSources: 0 }),
+        'd3d11'
+      )
+    ).toEqual({
+      value: 'Ready (D3D11VA — idle)',
+      badge: 'GPU',
+    });
+
+    // HAP GPU backend
+    expect(
+      formatHardwareDecodeSummary(
+        makeCaps({ ...baseNr, hwDecodeVerified: false, hwActiveSources: 0, activeVideoBackend: 'hap' }),
+        'd3d11'
+      )
+    ).toEqual({
+      value: 'Verified (HAP GPU)',
+      badge: 'GPU',
+    });
+
+    // FFmpeg CPU fallback (with and without reason)
+    expect(
+      formatHardwareDecodeSummary(
+        makeCaps({
+          ...baseNr,
+          hwDecodeVerified: false,
+          hwActiveSources: 0,
+          activeVideoBackend: 'ffmpeg',
+          hwFallbackReason: 'codec unsupported',
+        }),
+        'd3d11'
+      )
+    ).toEqual({
+      value: 'Software (FFmpeg CPU — codec unsupported)',
+      badge: null,
+    });
+
+    // WARP software adapter
+    expect(
+      formatHardwareDecodeSummary(
+        makeCaps({
+          ...baseNr,
+          isHardwareAdapter: false,
+          hwDecodeVerified: false,
+          hwActiveSources: 0,
+          activeVideoBackend: null,
+        }),
+        'd3d11'
+      )
+    ).toEqual({
+      value: 'Software (WARP / FFmpeg CPU)',
+      badge: null,
+    });
+
+    // WebView2 engine active
+    expect(
+      formatHardwareDecodeSummary(
+        makeCaps({ ...baseNr, swapchainActive: false, hwDecodeVerified: false, hwActiveSources: 0 }, false),
+        'webgl'
+      )
+    ).toEqual({
+      value: 'Not verified (HTML5 / subprocess)',
+      badge: null,
+    });
   });
 });
 

@@ -2,22 +2,23 @@ name: Microsoft Store
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    branches: ["main"]
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       publish_to_store:
         description: "Submit MSIX package to Microsoft Store"
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: store-msix-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   build-msix:
@@ -421,13 +422,13 @@ jobs:
 
       - name: Setup Store Developer CLI
         if: |
-          ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_to_store == true)) &&
+          (github.event_name != 'workflow_dispatch' || inputs.publish_to_store != false) &&
           steps.creds.outputs.ready == 'true'
         uses: microsoft/microsoft-store-apppublisher@v1
 
       - name: Submit to Microsoft Store
         if: |
-          ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_to_store == true)) &&
+          (github.event_name != 'workflow_dispatch' || inputs.publish_to_store != false) &&
           steps.creds.outputs.ready == 'true'
         shell: pwsh
         env:
@@ -450,3 +451,44 @@ jobs:
 
           msstore publish "$msixPath" --appId "$env:MS_PRODUCT_ID" --uploadTimeout 300 --verbose
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  cleanup-store-runs:
+    name: Cleanup Old Store Runs
+    needs: build-msix
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prune Old Workflow Runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          KEEP: "1"
+        run: |
+          set -euo pipefail
+          echo "Checking old runs for store-msix.yml (keeping current run #$CURRENT_RUN_ID + $KEEP most recent completed run)..."
+          IDS=$(gh run list \
+            --repo "$REPO" \
+            --workflow "store-msix.yml" \
+            --limit 100 \
+            --json databaseId,status \
+            | jq -r --arg current "$CURRENT_RUN_ID" --argjson keep "$KEEP" '
+                map(select((.databaseId | tostring) != $current and .status == "completed"))
+                | sort_by(.databaseId) | reverse
+                | .[$keep:][]
+                | .databaseId
+              ')
+          if [ -z "$IDS" ]; then
+            echo "No old completed runs to delete."
+            exit 0
+          fi
+          COUNT=0
+          for id in $IDS; do
+            echo "Deleting old workflow run #$id..."
+            if gh run delete "$id" --repo "$REPO"; then
+              COUNT=$((COUNT + 1))
+            else
+              echo "WARN: Failed to delete workflow run #$id."
+            fi
+          done
+          echo "GitHub Actions cleanup complete: deleted $COUNT old run(s)."

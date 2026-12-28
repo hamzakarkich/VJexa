@@ -17,10 +17,10 @@ pub const DEFAULT_BIN_COUNT: usize = 64;
 pub const DEFAULT_WAVE_COUNT: usize = 64;
 
 /// Decibel floor mapped to bin value `0` (calibrated for real music below Web Audio's -100 dB hiss floor).
-pub const VISUALIZER_MIN_DB: f32 = -85.0;
+pub const VISUALIZER_MIN_DB: f32 = -78.0;
 
-/// Decibel ceiling mapped to bin value `255` (gives punchy kicks while keeping mids/highs dynamic).
-pub const VISUALIZER_MAX_DB: f32 = -18.0;
+/// Decibel ceiling mapped to bin value `255` (preserves headroom on loud mastered tracks).
+pub const VISUALIZER_MAX_DB: f32 = -6.0;
 
 /// Lowest musical band center frequency (Hz), skipping DC bin `k == 0`.
 pub const LOG_BAND_MIN_HZ: f32 = 30.0;
@@ -30,7 +30,7 @@ pub const LOG_BAND_MAX_HZ: f32 = 18_000.0;
 
 /// Gentle psychoacoustic high-frequency tilt compensation (dB) at the top band.
 /// Applied only above the noise floor so silence never produces phantom bars.
-pub const HIGH_FREQ_TILT_MAX_DB: f32 = 6.0;
+pub const HIGH_FREQ_TILT_MAX_DB: f32 = 3.0;
 
 /// Linear magnitude threshold below which a bin is treated as exact silence.
 const SILENCE_MAG_EPS: f32 = 1e-6;
@@ -408,11 +408,11 @@ impl RealtimeFftAnalyzer {
         );
         let mid_raw = mag_to_db_norm(
             if mid_cnt > 0 { mid_sum / mid_cnt as f32 } else { 0.0 },
-            3.0,
+            1.5,
         );
         let high_raw = mag_to_db_norm(
             if high_cnt > 0 { high_sum / high_cnt as f32 } else { 0.0 },
-            5.0,
+            2.5,
         );
 
         // Attack quickly and decay smoothly so visual reactivity feels tight.
@@ -725,5 +725,43 @@ mod tests {
             assert!(fft.band_k_float[i] >= fft.band_k_float[i - 1]);
         }
         assert!(fft.band_k_float[DEFAULT_BIN_COUNT - 1] > fft.half_n as f32 * 0.5);
+    }
+
+    #[test]
+    fn loud_mastered_signal_stays_dynamic_without_flat_clipping() {
+        let sr = 48_000u32;
+        let n = 1024usize;
+        // Loud mastered pop-like spectrum: strong kick (-10 dB), warm low-mid (-15 dB),
+        // vocal mid (-20 dB), bright presence (-26 dB), air (-32 dB).
+        let db = |v: f32| 10.0f32.powf(v / 20.0);
+        let signal: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                db(-10.0) * (TAU * 80.0 * t).sin()
+                    + db(-15.0) * (TAU * 400.0 * t).sin()
+                    + db(-20.0) * (TAU * 1_200.0 * t).sin()
+                    + db(-26.0) * (TAU * 5_000.0 * t).sin()
+                    + db(-32.0) * (TAU * 11_000.0 * t).sin()
+            })
+            .collect();
+
+        let mut fft = RealtimeFftAnalyzer::new(sr, n);
+        fft.set_smoothing(0.0);
+        let (frame, _) = fft.process(&signal);
+
+        let low_peak = frame.bins[..20].iter().copied().max().unwrap_or(0);
+        let mid_peak = frame.bins[28..44].iter().copied().max().unwrap_or(0);
+        let high_peak = frame.bins[46..].iter().copied().max().unwrap_or(0);
+        let clipped_count = frame.bins.iter().filter(|&&b| b == 255).count();
+
+        assert!(low_peak > mid_peak && mid_peak > high_peak, "expected natural roll-off: low={low_peak}, mid={mid_peak}, high={high_peak}");
+        assert!(mid_peak < 255 && high_peak < 245, "mids/highs must not slam flat to 255: mid={mid_peak}, high={high_peak}");
+        assert!(low_peak.saturating_sub(high_peak) >= 25, "expected clear dynamic spread: low={low_peak}, high={high_peak}");
+        assert!(clipped_count <= 2, "expected minimal ceiling clipping, got {clipped_count} clipped bins");
+
+        fft.reset();
+        let silence = vec![0.0f32; n];
+        let (silent_frame, _) = fft.process(&silence);
+        assert!(silent_frame.bins.iter().all(|&b| b == 0), "silence must remain exact zero");
     }
 }
