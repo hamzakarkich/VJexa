@@ -349,7 +349,7 @@ export class PlaybackEngine {
     let imageLayers = 0;
     for (const l of this.layers) {
       if (l.mediaType === 'image') imageLayers += 1;
-      else if (l.playing) playingVideos += 1;
+      else if (l.mediaType === 'video' && l.playing) playingVideos += 1;
     }
     return {
       activeLayers: this.layers.length,

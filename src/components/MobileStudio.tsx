@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import {
   Activity,
   Camera,
+  Check,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   Film,
@@ -15,6 +18,7 @@ import {
   OctagonX,
   QrCode,
   RefreshCw,
+  ShieldCheck,
   Sliders,
   Trash2,
   Type,
@@ -50,8 +54,14 @@ import {
 } from '../lib/media';
 import {
   REMOTE_DEFAULT_PORT,
+  REMOTE_DIAG_PING_TIMEOUT_MS,
+  REMOTE_PING_PROBE_TIMEOUT_MS,
+  REMOTE_WS_MULTI_TIMEOUT_MS,
+  REMOTE_WS_SINGLE_TIMEOUT_MS,
   buildRemoteWsUrl,
   formatRemoteHostPort,
+  formatRemoteRejectedMessage,
+  formatRemoteUnreachableMessage,
   isValidRemotePreviewDataUrl,
   normalizeRemoteHost,
   parseRemoteConnectionString,
@@ -68,6 +78,7 @@ type MobileMode = 'standalone' | 'remote';
 const STORAGE_REMOTE_HOST_KEY = 'vjexa_remote_last_host';
 const STORAGE_REMOTE_HOSTS_KEY = 'vjexa_remote_last_hosts';
 const STORAGE_REMOTE_PORT_KEY = 'vjexa_remote_last_port';
+const WINDOWS_STORE_URL = 'https://apps.microsoft.com/detail/9NS7X97V882P';
 
 const TRANSITION_MS_PRESETS = [
   { label: 'Cut', value: 0 },
@@ -138,6 +149,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
     }
   });
   const [remotePin, setRemotePin] = useState('');
+  const [manualAddress, setManualAddress] = useState<string>(() =>
+    remoteHost ? `ws://${formatRemoteHostPort(remoteHost, remotePort)}` : ''
+  );
+  const [copiedStoreUrl, setCopiedStoreUrl] = useState(false);
   const [qrScanning, setQrScanning] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
   const autoReconnect = true;
@@ -152,6 +167,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const connectTimerRef = useRef<number | null>(null);
   const heartbeatTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const copyStoreTimerRef = useRef<number | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
   const reconnectAttemptRef = useRef(0);
   const lastConnectArgsRef = useRef<{
@@ -269,6 +285,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       if (heartbeatTimerRef.current) window.clearInterval(heartbeatTimerRef.current);
       if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
       if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+      if (copyStoreTimerRef.current) window.clearTimeout(copyStoreTimerRef.current);
       throttles.forEach((entry) => {
         if (entry.timer) window.clearTimeout(entry.timer);
       });
@@ -490,66 +507,87 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         }, baseDelay + jitter);
       };
 
-      const runReachabilityHint = (timedOut: boolean, probeTarget: string) => {
+      const runReachabilityHint = (timedOut: boolean, probeTargets: string[]) => {
         if (
           diagnosticStarted ||
           manualDisconnectRef.current ||
           authRejected ||
-          activeAttemptIdRef.current !== attemptId
+          activeAttemptIdRef.current !== attemptId ||
+          probeTargets.length === 0
         ) {
           return;
         }
         diagnosticStarted = true;
-        const probeHost = formatRemoteHostPort(probeTarget, targetPort);
+        const primaryTargetLabel = formatRemoteHostPort(probeTargets[0], targetPort);
+        const unreachableLabel =
+          probeTargets.length > 1
+            ? `${primaryTargetLabel} (+${probeTargets.length - 1} more)`
+            : primaryTargetLabel;
+
+        if (typeof fetch !== 'function') {
+          setConnError(formatRemoteUnreachableMessage(unreachableLabel, timedOut));
+          return;
+        }
+
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const abortId = ctrl ? window.setTimeout(() => ctrl.abort(), 1800) : 0;
-        fetch(`http://${probeHost}/ping`, {
-          method: 'GET',
-          cache: 'no-store',
-          signal: ctrl?.signal,
-        })
-          .then((res) => {
-            if (
-              manualDisconnectRef.current ||
-              authRejected ||
-              activeAttemptIdRef.current !== attemptId ||
-              opened
-            ) {
-              return;
-            }
-            if (res.ok) {
-              // Desktop answered /ping but rejected the WebSocket upgrade (likely 401/429/503).
-              // Stop auto-retrying immediately so we never trigger the 60s auth rate-limit lockout.
-              authRejected = true;
-              manualDisconnectRef.current = true;
-              if (reconnectTimerRef.current) {
-                window.clearTimeout(reconnectTimerRef.current);
-                reconnectTimerRef.current = null;
+        const abortId = ctrl
+          ? window.setTimeout(() => ctrl.abort(), REMOTE_DIAG_PING_TIMEOUT_MS)
+          : 0;
+        let reachableFound = false;
+        let finishedCount = 0;
+
+        probeTargets.forEach((probeTarget) => {
+          const probeHost = formatRemoteHostPort(probeTarget, targetPort);
+          fetch(`http://${probeHost}/ping`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: ctrl?.signal,
+          })
+            .then((res) => {
+              if (
+                reachableFound ||
+                manualDisconnectRef.current ||
+                authRejected ||
+                activeAttemptIdRef.current !== attemptId ||
+                opened
+              ) {
+                return;
               }
-              setConnStatus('auth-error');
-              setConnError(
-                'Desktop rejected the connection. Check the 6-digit PIN or scan a fresh QR code.'
-              );
-            }
-          })
-          .catch(() => {
-            if (
-              manualDisconnectRef.current ||
-              authRejected ||
-              activeAttemptIdRef.current !== attemptId ||
-              opened
-            ) {
-              return;
-            }
-            if (timedOut) {
-              setConnError(
-                'Connection timed out. Make sure both devices are on the same network and scan the QR code again.'
-              );
-            }
-          })
-          .finally(() => {
-            if (abortId) window.clearTimeout(abortId);
-          });
+              if (res.ok) {
+                reachableFound = true;
+                if (abortId) window.clearTimeout(abortId);
+                ctrl?.abort();
+                // Desktop answered /ping but rejected the WebSocket upgrade (e.g. 401/403/429/503).
+                // Stop auto-retrying immediately so we never trigger the 60s auth rate-limit lockout.
+                authRejected = true;
+                manualDisconnectRef.current = true;
+                if (reconnectTimerRef.current) {
+                  window.clearTimeout(reconnectTimerRef.current);
+                  reconnectTimerRef.current = null;
+                }
+                setConnStatus('auth-error');
+                setConnError(formatRemoteRejectedMessage(probeHost));
+              }
+            })
+            .catch(() => {
+              // Handled once all candidate reachability probes finish.
+            })
+            .finally(() => {
+              finishedCount += 1;
+              if (finishedCount < probeTargets.length) return;
+              if (abortId) window.clearTimeout(abortId);
+              if (
+                reachableFound ||
+                manualDisconnectRef.current ||
+                authRejected ||
+                activeAttemptIdRef.current !== attemptId ||
+                opened
+              ) {
+                return;
+              }
+              setConnError(formatRemoteUnreachableMessage(unreachableLabel, timedOut));
+            });
+        });
       };
 
       const startWebSocketSequence = (orderedCandidates: string[]) => {
@@ -560,7 +598,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         ) {
           return;
         }
-        const perHostTimeoutMs = orderedCandidates.length > 1 ? 2000 : 5000;
+        const perHostTimeoutMs =
+          orderedCandidates.length > 1
+            ? REMOTE_WS_MULTI_TIMEOUT_MS
+            : REMOTE_WS_SINGLE_TIMEOUT_MS;
 
         const attemptHost = (index: number) => {
           if (
@@ -573,7 +614,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           const candidate = orderedCandidates[index];
           const label =
             orderedCandidates.length > 1
-              ? `Connecting… (${index + 1}/${orderedCandidates.length})`
+              ? `Connecting to ${candidate} (${index + 1}/${orderedCandidates.length})…`
               : `Connecting to ${candidate}…`;
           setConnectingLabel(label);
 
@@ -591,7 +632,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             setConnStatus('error');
             setConnectingLabel(null);
             setConnError(err instanceof Error ? err.message : 'Unable to connect to Desktop.');
-            runReachabilityHint(false, orderedCandidates[0]);
+            runReachabilityHint(false, orderedCandidates);
             return;
           }
 
@@ -613,14 +654,11 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               attemptHost(index + 1);
               return;
             }
+            const primaryLabel = formatRemoteHostPort(orderedCandidates[0], targetPort);
             setConnStatus((curr) => (curr === 'auth-error' ? curr : 'error'));
             setConnectingLabel(null);
-            setConnError(
-              orderedCandidates.length > 1
-                ? 'Could not reach VJexa Desktop. Make sure both devices are on the same network and scan the QR code again.'
-                : 'Could not connect. Scan the Desktop QR code again and check your PIN.'
-            );
-            runReachabilityHint(timedOut, orderedCandidates[0]);
+            setConnError(`Could not connect to ${primaryLabel}. Checking Desktop reachability…`);
+            runReachabilityHint(timedOut, orderedCandidates);
           };
 
           connectTimerRef.current = window.setTimeout(() => {
@@ -648,6 +686,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             const promoted = [candidate, ...orderedCandidates.filter((h) => h !== candidate)];
             setRemoteHost(candidate);
             setRemoteHosts(promoted);
+            setManualAddress(`ws://${formatRemoteHostPort(candidate, targetPort)}`);
             lastConnectArgsRef.current = {
               host: candidate,
               port: targetPort,
@@ -805,7 +844,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       if (candidates.length > 1 && typeof fetch === 'function' && typeof AbortController === 'function') {
         const ctrl = new AbortController();
         probeAbortRef.current = ctrl;
-        const probeTimeoutId = window.setTimeout(() => ctrl.abort(), 1400);
+        const probeTimeoutId = window.setTimeout(
+          () => ctrl.abort(),
+          REMOTE_PING_PROBE_TIMEOUT_MS
+        );
         setConnectingLabel('Finding VJexa Desktop…');
 
         let winnerFound = false;
@@ -943,6 +985,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               setRemoteHosts(parsed.hosts);
               setRemotePort(parsed.port);
               setRemotePin(parsed.pin);
+              setManualAddress(`ws://${formatRemoteHostPort(parsed.host, parsed.port)}`);
               connectRemote(parsed.host, parsed.port, parsed.pin, parsed.hosts);
               return;
             }
@@ -2026,106 +2069,244 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           </div>
         )}
 
-        {/* CONNECT TAB (QR Code + PIN only) */}
+        {/* CONNECT TAB (QR Code + Manual Server Address + PIN + Quick Setup + Windows Store) */}
         {tab === 'connect' && (
-          <div className="rounded-lg border border-vj-border bg-vj-surface p-4 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                {connStatus === 'connected' ? (
-                  <Wifi className="h-4 w-4 text-vj-success-text" />
-                ) : (
-                  <WifiOff className="h-4 w-4 text-vj-text-muted" />
-                )}
-                <h2 className="text-[14px] font-semibold text-vj-text">Mobile Remote</h2>
-              </div>
-              <span
-                className={`font-mono text-[11px] uppercase ${
-                  connStatus === 'connected'
-                    ? 'text-vj-success-text'
-                    : connStatus === 'connecting'
-                      ? 'text-vj-secondary-text'
-                      : connStatus === 'auth-error' || connStatus === 'error'
-                        ? 'text-vj-danger-text'
-                        : 'text-vj-text-faint'
-                }`}
-              >
-                {connStatusLabel}
-              </span>
-            </div>
-
-            {connStatus !== 'connected' && (
-              <button
-                type="button"
-                onClick={qrScanning ? stopQrScanner : startQrScanner}
-                className="flex h-14 w-full items-center justify-center gap-2 rounded-lg border border-vj-primary-border bg-vj-primary-soft text-[14px] font-semibold text-vj-primary-text cursor-pointer active:opacity-90"
-              >
-                <QrCode className="h-5 w-5" />
-                <span>{qrScanning ? 'Scanning QR Code…' : 'Scan QR Code'}</span>
-              </button>
-            )}
-
-            {qrError && (
-              <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
-                {qrError}
-              </div>
-            )}
-
-            <div>
-              <label className="mb-1.5 block text-center text-[11px] uppercase tracking-wider text-vj-text-secondary">
-                PIN
-              </label>
-              <input
-                type="text"
-                inputMode="numeric"
-                maxLength={8}
-                value={remotePin}
-                onChange={(e) => setRemotePin(e.target.value.replace(/[^0-9]/g, ''))}
-                placeholder="000000"
-                className="vj-input h-12 font-mono text-[20px] tracking-[0.3em] text-center"
-              />
-            </div>
-
-            {connStatus === 'connecting' && connectingLabel && (
-              <div className="flex items-center gap-2 rounded-lg border border-vj-secondary-border bg-vj-secondary-soft px-3 py-2 font-mono text-[11px] text-vj-secondary-pale">
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-vj-secondary-text" />
-                <span className="truncate">{connectingLabel}</span>
-              </div>
-            )}
-
-            {connError && (
-              <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
-                {connError}
-              </div>
-            )}
-
-            {connStatus === 'connected' ? (
-              <button
-                type="button"
-                onClick={disconnectRemote}
-                className="vj-btn vj-btn-secondary h-12 w-full text-vj-danger-text"
-              >
-                <WifiOff className="h-4 w-4" />
-                <span>Disconnect</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => connectRemote()}
-                disabled={connStatus === 'connecting'}
-                className="vj-btn vj-btn-primary h-12 w-full"
-              >
-                {connStatus === 'connecting' ? (
-                  <RefreshCw className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Wifi className="h-4 w-4" />
-                )}
-                <span>
-                  {connStatus === 'connecting'
-                    ? (connectingLabel ?? 'Connecting…')
-                    : 'Connect'}
+          <div className="space-y-3">
+            <div className="rounded-lg border border-vj-border bg-vj-surface p-4 space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  {connStatus === 'connected' ? (
+                    <Wifi className="h-4 w-4 text-vj-success-text" />
+                  ) : (
+                    <WifiOff className="h-4 w-4 text-vj-text-muted" />
+                  )}
+                  <h2 className="text-[14px] font-semibold text-vj-text">Mobile Remote</h2>
+                </div>
+                <span
+                  className={`font-mono text-[11px] uppercase ${
+                    connStatus === 'connected'
+                      ? 'text-vj-success-text'
+                      : connStatus === 'connecting'
+                        ? 'text-vj-secondary-text'
+                        : connStatus === 'auth-error' || connStatus === 'error'
+                          ? 'text-vj-danger-text'
+                          : 'text-vj-text-faint'
+                  }`}
+                >
+                  {connStatusLabel}
                 </span>
-              </button>
-            )}
+              </div>
+
+              {connStatus !== 'connected' && (
+                <button
+                  type="button"
+                  onClick={qrScanning ? stopQrScanner : startQrScanner}
+                  className="flex h-14 w-full items-center justify-center gap-2 rounded-lg border border-vj-primary-border bg-vj-primary-soft text-[14px] font-semibold text-vj-primary-text cursor-pointer active:opacity-90"
+                >
+                  <QrCode className="h-5 w-5" />
+                  <span>{qrScanning ? 'Scanning QR Code…' : 'Scan QR Code'}</span>
+                </button>
+              )}
+
+              {qrError && (
+                <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
+                  {qrError}
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="mobile-manual-server-address"
+                  className="mb-1.5 flex items-center justify-between text-[11px] uppercase tracking-wider text-vj-text-secondary"
+                >
+                  <span>Server Address</span>
+                  <span className="text-[10px] font-normal normal-case tracking-normal text-vj-text-faint">
+                    Optional if scanning QR
+                  </span>
+                </label>
+                <input
+                  id="mobile-manual-server-address"
+                  type="text"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  value={manualAddress}
+                  onChange={(e) => setManualAddress(e.target.value)}
+                  placeholder={`ws://192.168.1.101:${REMOTE_DEFAULT_PORT}`}
+                  className="vj-input h-11 font-mono text-[13px]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="mobile-remote-pin"
+                  className="mb-1.5 block text-center text-[11px] uppercase tracking-wider text-vj-text-secondary"
+                >
+                  PIN
+                </label>
+                <input
+                  id="mobile-remote-pin"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={8}
+                  value={remotePin}
+                  onChange={(e) => setRemotePin(e.target.value.replace(/[^0-9]/g, ''))}
+                  placeholder="000000"
+                  className="vj-input h-12 font-mono text-[20px] tracking-[0.3em] text-center"
+                />
+              </div>
+
+              {connStatus === 'connecting' && connectingLabel && (
+                <div className="flex items-center gap-2 rounded-lg border border-vj-secondary-border bg-vj-secondary-soft px-3 py-2 font-mono text-[11px] text-vj-secondary-pale">
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-vj-secondary-text" />
+                  <span className="truncate">{connectingLabel}</span>
+                </div>
+              )}
+
+              {connError && (
+                <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
+                  {connError}
+                </div>
+              )}
+
+              {connStatus === 'connected' ? (
+                <button
+                  type="button"
+                  onClick={disconnectRemote}
+                  className="vj-btn vj-btn-secondary h-12 w-full text-vj-danger-text"
+                >
+                  <WifiOff className="h-4 w-4" />
+                  <span>Disconnect</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const trimmed = manualAddress.trim();
+                    if (!trimmed) {
+                      connectRemote();
+                      return;
+                    }
+                    const parsed = parseRemoteConnectionString(trimmed, remotePort);
+                    if (!parsed) {
+                      setConnStatus('error');
+                      setConnError(
+                        `Enter a valid Server Address like ws://192.168.1.101:${REMOTE_DEFAULT_PORT}.`
+                      );
+                      return;
+                    }
+                    const nextPin = parsed.pin || remotePin;
+                    setRemoteHost(parsed.host);
+                    setRemoteHosts(parsed.hosts);
+                    setRemotePort(parsed.port);
+                    if (parsed.pin) setRemotePin(parsed.pin);
+                    connectRemote(parsed.host, parsed.port, nextPin, parsed.hosts);
+                  }}
+                  disabled={connStatus === 'connecting'}
+                  className="vj-btn vj-btn-primary h-12 w-full"
+                >
+                  {connStatus === 'connecting' ? (
+                    <RefreshCw className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Wifi className="h-4 w-4" />
+                  )}
+                  <span>
+                    {connStatus === 'connecting'
+                      ? (connectingLabel ?? 'Connecting…')
+                      : 'Connect'}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {/* Quick Setup Card */}
+            <div className="rounded-lg border border-vj-border bg-vj-surface p-4 space-y-2.5">
+              <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-vj-text-secondary">
+                <ShieldCheck className="h-4 w-4 text-vj-primary" />
+                <span>Quick Setup</span>
+              </div>
+              <ol className="list-decimal space-y-1.5 pl-5 text-[12px] leading-relaxed text-vj-text-secondary">
+                <li>Connect your phone and PC to the same Wi-Fi network.</li>
+                <li>
+                  On VJexa Desktop, open{' '}
+                  <strong className="font-medium text-vj-text">Settings → Mobile Remote</strong> to
+                  show the QR code and PIN.
+                </li>
+                <li>
+                  Scan the QR code (or enter the Server Address + PIN manually) and tap{' '}
+                  <strong className="font-medium text-vj-text">Connect</strong>.
+                </li>
+                <li>
+                  If it fails to connect, allow port{' '}
+                  <strong className="font-mono font-medium text-vj-text">
+                    {REMOTE_DEFAULT_PORT}
+                  </strong>{' '}
+                  in Windows Firewall (
+                  <strong className="font-medium text-vj-text">Private networks</strong>) and make
+                  sure your Wi-Fi profile is set to{' '}
+                  <strong className="font-medium text-vj-text">Private</strong>.
+                </li>
+              </ol>
+            </div>
+
+            {/* Get VJexa for Windows Card */}
+            <div className="rounded-lg border border-vj-border bg-vj-surface p-4 space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-vj-primary-border bg-vj-primary-soft">
+                  <Monitor className="h-4.5 w-4.5 text-vj-primary" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[13px] font-semibold text-vj-text">
+                    Get VJexa for Windows
+                  </div>
+                  <div className="text-[11px] text-vj-text-muted">
+                    Download the desktop app on Microsoft Store
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <a
+                  href={WINDOWS_STORE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="vj-btn vj-btn-primary h-10 w-full justify-center text-[12px] no-underline"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Microsoft Store</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard
+                      ?.writeText(WINDOWS_STORE_URL)
+                      .then(() => {
+                        setCopiedStoreUrl(true);
+                        if (copyStoreTimerRef.current) {
+                          window.clearTimeout(copyStoreTimerRef.current);
+                        }
+                        copyStoreTimerRef.current = window.setTimeout(() => {
+                          setCopiedStoreUrl(false);
+                          copyStoreTimerRef.current = null;
+                        }, 1500);
+                      })
+                      .catch(() => {});
+                  }}
+                  className="vj-btn vj-btn-secondary h-10 w-full justify-center text-[12px]"
+                >
+                  {copiedStoreUrl ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-vj-success-text" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>Copy link</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </main>

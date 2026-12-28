@@ -530,14 +530,17 @@ impl RemoteServerState {
         let accept_handle = thread::spawn(move || {
             while !accept_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, addr)) => {
+                    Ok((mut stream, addr)) => {
                         // CRITICAL (Windows Winsock2): accepted sockets inherit non-blocking mode
                         // from the listener, causing immediate WouldBlock errors during handshake.
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
 
                         if accept_count.load(Ordering::Relaxed) >= MAX_CLIENTS {
-                            let _ = stream.shutdown(Shutdown::Both);
+                            write_http_503_nonblocking(
+                                &mut stream,
+                                r#"{"type":"AUTH_ERROR","message":"Maximum connected remotes reached"}"#,
+                            );
                             continue;
                         }
                         if accept_in_flight.fetch_add(1, Ordering::AcqRel)
@@ -548,7 +551,10 @@ impl RemoteServerState {
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
                             );
-                            let _ = stream.shutdown(Shutdown::Both);
+                            write_http_503_nonblocking(
+                                &mut stream,
+                                r#"{"type":"AUTH_ERROR","message":"Server busy, try again"}"#,
+                            );
                             continue;
                         }
                         let handshake_guard = HandshakeGuard(Arc::clone(&accept_in_flight));
@@ -901,6 +907,49 @@ fn strip_ipconfig_preferred_suffix(raw: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
+fn is_ipconfig_disconnected_line(lower: &str) -> bool {
+    const DISCONNECTED_LABELS: &[&str] = &[
+        "media disconnected",
+        "média déconnecté",
+        "media deconnecte",
+        "media desconectado",
+        "mídia desconectada",
+        "medium getrennt",
+        "supporto disconnesso",
+    ];
+    DISCONNECTED_LABELS.iter().any(|label| lower.contains(label))
+}
+
+fn is_ipconfig_default_gateway_line(lower: &str) -> bool {
+    const GATEWAY_LABELS: &[&str] = &[
+        "default gateway",
+        "passerelle par défaut",
+        "passerelle par defaut",
+        "puerta de enlace",
+        "standardgateway",
+        "gateway predefinito",
+        "gateway padrão",
+        "gateway padrao",
+    ];
+    GATEWAY_LABELS.iter().any(|label| lower.contains(label))
+}
+
+fn is_wifi_or_ethernet_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const ADAPTER_LABELS: &[&str] = &[
+        "wi-fi",
+        "wifi",
+        "wireless",
+        "sans fil",
+        "inalámbrica",
+        "inalambrica",
+        "drahtlos",
+        "sem fio",
+        "ethernet",
+    ];
+    ADAPTER_LABELS.iter().any(|label| lower.contains(label))
+}
+
 /// Parses `ipconfig` text into `(preferred_physical_ips, virtual_or_vpn_ips)`.
 /// Kept platform-independent so adapter filtering and case-insensitive `(Preferred)`
 /// handling can be verified by unit tests on Linux CI as well as Windows.
@@ -938,7 +987,7 @@ fn parse_windows_ipconfig_output(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         };
         let lower = line.to_ascii_lowercase();
-        if lower.contains("media disconnected") {
+        if is_ipconfig_disconnected_line(&lower) {
             block.disconnected = true;
             continue;
         }
@@ -951,7 +1000,7 @@ fn parse_windows_ipconfig_output(text: &str) -> (Vec<String>, Vec<String>) {
                     block.ipv4s.push(candidate.to_string());
                 }
             }
-        } else if lower.contains("default gateway") {
+        } else if is_ipconfig_default_gateway_line(&lower) {
             if let Some((_, rhs)) = line.split_once(':') {
                 if !rhs.trim().is_empty() {
                     block.has_gateway = true;
@@ -974,10 +1023,7 @@ fn parse_windows_ipconfig_output(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         let is_virtual = is_virtual_or_vpn_adapter(&adapter.name);
-        let is_wifi_or_eth = {
-            let l = adapter.name.to_ascii_lowercase();
-            l.contains("wi-fi") || l.contains("wifi") || l.contains("wireless") || l.contains("ethernet")
-        };
+        let is_wifi_or_eth = is_wifi_or_ethernet_adapter(&adapter.name);
 
         for ip in adapter.ipv4s {
             if is_virtual {
@@ -1440,33 +1486,63 @@ enum ReadFrameOutcome {
     Closed,
 }
 
-fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> Result<Option<String>, ()> {
+fn write_http_503_nonblocking(stream: &mut TcpStream, body: &str) {
+    let _ = stream.set_nonblocking(true);
+    let resp = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write(resp.as_bytes());
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadLineError {
+    Timeout,
+    Invalid,
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> Result<Option<String>, ReadLineError> {
     let mut buf = Vec::with_capacity(max_bytes.min(256));
     let mut total = 0usize;
     loop {
         let available = match reader.fill_buf() {
             Ok(b) => b,
-            Err(_) => return Err(()),
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(ReadLineError::Timeout);
+            }
+            Err(_) => return Err(ReadLineError::Invalid),
         };
         if available.is_empty() {
             return if total == 0 {
                 Ok(None)
             } else {
-                String::from_utf8(buf).map(Some).map_err(|_| ())
+                String::from_utf8(buf)
+                    .map(Some)
+                    .map_err(|_| ReadLineError::Invalid)
             };
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if total.saturating_add(take) > max_bytes {
-                return Err(());
+                return Err(ReadLineError::Invalid);
             }
             buf.extend_from_slice(&available[..take]);
             reader.consume(take);
-            return String::from_utf8(buf).map(Some).map_err(|_| ());
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| ReadLineError::Invalid);
         }
         let avail_len = available.len();
         if total.saturating_add(avail_len) > max_bytes {
-            return Err(());
+            return Err(ReadLineError::Invalid);
         }
         buf.extend_from_slice(available);
         total = total.saturating_add(avail_len);
@@ -1566,6 +1642,10 @@ fn handle_connection(
 
     let request_line = match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES) {
         Ok(Some(line)) if !line.trim().is_empty() => line,
+        Err(ReadLineError::Timeout) => {
+            write_http_response(&mut stream, "408 Request Timeout", None, "", "");
+            return;
+        }
         _ => {
             write_http_response(&mut stream, "400 Bad Request", None, "", "");
             return;
@@ -1579,13 +1659,18 @@ fn handle_connection(
     let mut host_hdr: Option<String> = None;
     let mut origin_hdr: Option<String> = None;
     let mut header_ok = true;
+    let mut header_timed_out = false;
     let mut headers_terminated = false;
 
     for _ in 0..MAX_HTTP_HEADER_LINES {
         let line = match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES) {
             Ok(Some(l)) => l,
             Ok(None) => break,
-            Err(()) => {
+            Err(ReadLineError::Timeout) => {
+                header_timed_out = true;
+                break;
+            }
+            Err(ReadLineError::Invalid) => {
                 header_ok = false;
                 break;
             }
@@ -1624,6 +1709,10 @@ fn handle_connection(
         }
     }
 
+    if header_timed_out {
+        write_http_response(&mut stream, "408 Request Timeout", None, "", "");
+        return;
+    }
     if !header_ok || !headers_terminated {
         write_http_response(&mut stream, "400 Bad Request", None, "", "");
         return;
@@ -2130,7 +2219,7 @@ Wireless LAN adapter Wi-Fi:
     }
 
     #[test]
-    fn read_bounded_line_rejects_oversized_unterminated_input() {
+    fn read_bounded_line_rejects_oversized_and_distinguishes_timeout() {
         let mut ok_reader = std::io::Cursor::new(b"GET /ws HTTP/1.1\r\n");
         assert_eq!(
             read_bounded_line(&mut ok_reader, 64),
@@ -2140,7 +2229,27 @@ Wireless LAN adapter Wi-Fi:
 
         let oversized = vec![b'A'; 128];
         let mut bad_reader = std::io::Cursor::new(oversized);
-        assert!(read_bounded_line(&mut bad_reader, 64).is_err());
+        assert_eq!(
+            read_bounded_line(&mut bad_reader, 64),
+            Err(ReadLineError::Invalid)
+        );
+
+        struct TimeoutReader;
+        impl Read for TimeoutReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))
+            }
+        }
+        impl BufRead for TimeoutReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+        assert_eq!(
+            read_bounded_line(&mut TimeoutReader, 64),
+            Err(ReadLineError::Timeout)
+        );
     }
 
     #[test]
@@ -2260,5 +2369,22 @@ Wireless LAN adapter Hotspot Client:
                 "203.0.113.10".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn parse_windows_ipconfig_handles_localized_french_labels() {
+        let sample = "\
+Carte Ethernet Ethernet 2:
+
+   Statut du média . . . . . . . . . . . . : Média déconnecté
+
+Carte réseau sans fil Wi-Fi:
+
+   Adresse IPv4. . . . . . . . . . . . . . : 192.168.1.101(préféré)
+   Passerelle par défaut . . . . . . . . . : 192.168.1.1
+";
+        let (preferred, virtual_ips) = parse_windows_ipconfig_output(sample);
+        assert_eq!(preferred, vec!["192.168.1.101".to_string()]);
+        assert!(virtual_ips.is_empty());
     }
 }

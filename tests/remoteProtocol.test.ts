@@ -4,12 +4,18 @@ import {
   buildRemoteWsUrl,
   classifyLanHostKind,
   computeRemoteDeckThumbSignature,
+  formatRemoteRejectedMessage,
+  formatRemoteUnreachableMessage,
   isValidRemotePreviewDataUrl,
   normalizeRemoteHost,
   omitRemoteThumbnails,
   parseRemoteConnectionString,
+  REMOTE_DIAG_PING_TIMEOUT_MS,
   REMOTE_MAX_COMMAND_ID_LEN,
   REMOTE_MAX_HOST_CANDIDATES,
+  REMOTE_PING_PROBE_TIMEOUT_MS,
+  REMOTE_WS_MULTI_TIMEOUT_MS,
+  REMOTE_WS_SINGLE_TIMEOUT_MS,
   sanitizeRemoteCommand,
   type RemoteStateSnapshot,
 } from '../src/lib/remoteProtocol';
@@ -187,5 +193,29 @@ describe('remoteProtocol', () => {
     expect(snapshot.decks[0].clips[0].thumbnail).toBe('data:image/jpeg;base64,AAAA');
     expect(sig1).toBe('d1:c1:27,c2:0');
     expect(computeRemoteDeckThumbSignature(stripped.decks)).toBe('d1:c1:0,c2:0');
+  });
+
+  it('keeps mobile Wi-Fi wake timeouts generous and formats accurate reachability errors', () => {
+    expect(REMOTE_PING_PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(2500);
+    expect(REMOTE_DIAG_PING_TIMEOUT_MS).toBeGreaterThanOrEqual(2000);
+    expect(REMOTE_WS_MULTI_TIMEOUT_MS).toBeGreaterThanOrEqual(3000);
+    expect(REMOTE_WS_SINGLE_TIMEOUT_MS).toBeGreaterThanOrEqual(5000);
+
+    const unreachable = formatRemoteUnreachableMessage('192.168.1.101:8787', false);
+    expect(unreachable).toContain('192.168.1.101:8787');
+    expect(unreachable).toContain('Could not reach');
+    expect(unreachable).toContain('Windows Firewall');
+    expect(unreachable).toContain('AP/client isolation');
+    expect(unreachable).not.toContain('PIN');
+
+    const timedOut = formatRemoteUnreachableMessage('192.168.1.101:8787', true);
+    expect(timedOut).toContain('192.168.1.101:8787');
+    expect(timedOut).toContain('Timed out');
+
+    const rejected = formatRemoteRejectedMessage('192.168.1.101:8787');
+    expect(rejected).toContain('192.168.1.101:8787');
+    expect(rejected).toContain('PIN');
+    expect(rejected).toContain('rate-limited');
+    expect(rejected).toContain('max connected remotes');
   });
 });

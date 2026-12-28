@@ -17,6 +17,7 @@ import {
   formatVisibleLayersSummary,
 } from '../src/components/SettingsDialog';
 import { nativeSavePreferences, nativeSetOutputAlwaysOnTop } from '../src/lib/tauriBridge';
+import { PlaybackEngine } from '../src/engine/PlaybackEngine';
 import type { EngineCapabilities, NativeRendererDiagnostics, OutputSettings } from '../src/types';
 
 function readProjectFile(relPath: string): string {
@@ -232,6 +233,35 @@ describe('Settings wiring invariants (React & Rust)', () => {
     expect(tab).not.toContain('window.alert');
     expect(tab).not.toContain('netsh advfirewall');
     expect(tab).not.toContain('Desktop IP');
+  });
+
+  it('MobileStudio Connect tab renders Manual Server Address, Quick Setup, and Windows Store card safely', () => {
+    const mobile = readProjectFile('src/components/MobileStudio.tsx');
+    expect(mobile).toContain('mobile-manual-server-address');
+    expect(mobile).toContain('parseRemoteConnectionString(trimmed, remotePort)');
+    expect(mobile).toContain('Quick Setup');
+    expect(mobile).toContain('Get VJexa for Windows');
+    expect(mobile).toContain('https://apps.microsoft.com/detail/9NS7X97V882P');
+    expect(mobile).toContain('rel="noopener noreferrer"');
+    expect(mobile).not.toContain('window.open');
+    expect(mobile).not.toContain('window.alert');
+  });
+
+  it('PlaybackEngine.getMetrics counts only playing video layers in playingVideos', () => {
+    const engine = new PlaybackEngine();
+    (engine as unknown as { layers: Array<Record<string, unknown>> }).layers = [
+      { mediaType: 'video', playing: true },
+      { mediaType: 'video', playing: false },
+      { mediaType: 'audio', playing: true },
+      { mediaType: 'audio', playing: true, visualizerConfig: { source: 'mic' } },
+      { mediaType: 'image', playing: false },
+      { mediaType: 'camera', playing: true },
+    ];
+    const metrics = engine.getMetrics();
+    expect(metrics.activeLayers).toBe(6);
+    expect(metrics.playingVideos).toBe(1);
+    expect(metrics.imageLayers).toBe(1);
+    engine.dispose();
   });
 
   it('Rust backend defines and registers set_output_always_on_top -> PresenterCommand::SetAlwaysOnTop', () => {

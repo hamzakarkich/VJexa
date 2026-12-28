@@ -2,6 +2,10 @@ import type { BlendMode, FitMode, TransitionType } from '../types';
 
 export const REMOTE_DEFAULT_PORT = 8787;
 export const REMOTE_PROTOCOL_VERSION = 1;
+export const REMOTE_PING_PROBE_TIMEOUT_MS = 2800;
+export const REMOTE_DIAG_PING_TIMEOUT_MS = 2500;
+export const REMOTE_WS_SINGLE_TIMEOUT_MS = 5000;
+export const REMOTE_WS_MULTI_TIMEOUT_MS = 3500;
 
 export type RemoteConnectionStatus =
   | 'disconnected'
@@ -477,4 +481,16 @@ export function omitRemoteThumbnails(snapshot: RemoteStateSnapshot): RemoteState
     })),
   };
 }
+export function formatRemoteUnreachableMessage(
+  targetHostPort: string,
+  timedOut: boolean
+): string {
+  const prefix = timedOut
+    ? `Timed out reaching VJexa Desktop at ${targetHostPort}.`
+    : `Could not reach VJexa Desktop at ${targetHostPort}.`;
+  return `${prefix} Check that both devices are on the same Wi-Fi, allow port in Windows Firewall (Private), and disable router AP/client isolation.`;
+}
 
+export function formatRemoteRejectedMessage(targetHostPort: string): string {
+  return `VJexa Desktop at ${targetHostPort} is reachable, but rejected the WebSocket connection. Check your 6-digit PIN, scan a fresh QR code, or wait briefly if rate-limited or at max connected remotes.`;
+}
