@@ -6,10 +6,12 @@ import {
   formatRemainingTime,
   formatTriggerDayLabel,
   formatTriggerSummary,
+  formatWallClockNow,
   getNextArmedCue,
   isTomorrowLocal,
   parseClockTime,
   resolveCountdownTimestamp,
+  resolveCueTargetTimestamp,
   resolveNextClockTimestamp,
   sanitizeLoadedCues,
   shouldFireScheduledCue,
@@ -274,6 +276,61 @@ describe('scheduledCue', () => {
         expect(cue.fired).toBe(false);
       }
       expect(new Set(loaded.map((c) => c.id)).size).toBe(loaded.length);
+    });
+  });
+
+  describe('utcOffsetMinutes wall-clock override (WebView2 tzdata bypass)', () => {
+    it('fixes the Morocco Africa/Casablanca scenario (20:33:28 UTC+0 -> Today 21:31:00 in 57:32)', () => {
+      const nowMs = Date.UTC(2026, 11, 28, 20, 33, 28);
+      const targetMs = resolveNextClockTimestamp(21, 31, 0, nowMs, 0);
+
+      expect(targetMs).toBe(Date.UTC(2026, 11, 28, 21, 31, 0));
+      expect(isTomorrowLocal(targetMs, nowMs, 0)).toBe(false);
+      expect(formatWallClockNow(nowMs, 0)).toBe('20:33:28');
+      expect(formatTriggerSummary(targetMs, nowMs, 0)).toBe('Today 21:31:00 · in 57:32');
+    });
+
+    it('handles positive offset (UTC+1 / +60 min) accurately including rollover', () => {
+      const nowMs = Date.UTC(2026, 11, 28, 20, 33, 28); // 21:33:28 local at UTC+1
+      expect(formatWallClockNow(nowMs, 60)).toBe('21:33:28');
+
+      // 21:31:00 local has already passed at 21:33:28 local -> Tomorrow 21:31:00
+      const targetMs = resolveNextClockTimestamp(21, 31, 0, nowMs, 60);
+      expect(targetMs).toBe(Date.UTC(2026, 11, 29, 20, 31, 0));
+      expect(isTomorrowLocal(targetMs, nowMs, 60)).toBe(true);
+      expect(formatTriggerSummary(targetMs, nowMs, 60)).toBe('Tomorrow 21:31:00 · in 23:57:32');
+    });
+
+    it('handles negative offset (UTC-5 / -300 min) and midnight year rollover', () => {
+      const nowMs = Date.UTC(2027, 0, 1, 4, 30, 0); // 2026-12-31 23:30:00 EST
+      expect(formatWallClockNow(nowMs, -300)).toBe('23:30:00');
+
+      const targetMs = resolveNextClockTimestamp(0, 0, 0, nowMs, -300); // 2027-01-01 00:00:00 EST
+      expect(targetMs).toBe(Date.UTC(2027, 0, 1, 5, 0, 0));
+      expect(isTomorrowLocal(targetMs, nowMs, -300)).toBe(true);
+      expect(formatTriggerSummary(targetMs, nowMs, -300)).toBe('Tomorrow 00:00:00 · in 30:00');
+    });
+
+    it('keeps countdown mode pure elapsed milliseconds regardless of utcOffsetMinutes', () => {
+      const nowMs = Date.UTC(2026, 11, 28, 20, 33, 28);
+      const t0 = resolveCueTargetTimestamp(
+        { mode: 'countdown', clockTime: '00:00:00', countdownMinutes: 5, countdownSeconds: 0 },
+        nowMs,
+        0
+      );
+      const tPlus = resolveCueTargetTimestamp(
+        { mode: 'countdown', clockTime: '00:00:00', countdownMinutes: 5, countdownSeconds: 0 },
+        nowMs,
+        60
+      );
+      const tMinus = resolveCueTargetTimestamp(
+        { mode: 'countdown', clockTime: '00:00:00', countdownMinutes: 5, countdownSeconds: 0 },
+        nowMs,
+        -300
+      );
+      expect(t0).toBe(nowMs + 300_000);
+      expect(tPlus).toBe(nowMs + 300_000);
+      expect(tMinus).toBe(nowMs + 300_000);
     });
   });
 });

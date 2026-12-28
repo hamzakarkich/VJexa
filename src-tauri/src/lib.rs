@@ -2037,6 +2037,93 @@ fn broadcast_remote_preview(
     state.broadcast_text(&payload_json, false);
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SystemLocalTimeInfo {
+    offset_minutes: i32,
+    local_hour: u16,
+    local_minute: u16,
+    local_second: u16,
+    local_year: u16,
+    local_month: u16,
+    local_day: u16,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinSystemTime {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+}
+
+/// Howard Hinnant civil-to-days conversion (days since 1970-01-01).
+#[cfg(target_os = "windows")]
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[tauri::command]
+fn get_system_local_time_offset_minutes() -> Result<SystemLocalTimeInfo, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut st = WinSystemTime {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        let local_as_utc_ms = days_from_civil(st.w_year as i64, st.w_month as u32, st.w_day as u32)
+            * 86_400_000i64
+            + st.w_hour as i64 * 3_600_000i64
+            + st.w_minute as i64 * 60_000i64
+            + st.w_second as i64 * 1_000i64
+            + st.w_milliseconds as i64;
+        let utc_now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("System clock error: {e}"))?
+            .as_millis() as i64;
+        let diff_ms = local_as_utc_ms - utc_now_ms;
+        let offset_minutes = ((diff_ms as f64) / 60_000.0).round() as i32;
+        Ok(SystemLocalTimeInfo {
+            offset_minutes,
+            local_hour: st.w_hour,
+            local_minute: st.w_minute,
+            local_second: st.w_second,
+            local_year: st.w_year,
+            local_month: st.w_month,
+            local_day: st.w_day,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("System local time query is only available on Windows".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -2205,6 +2292,7 @@ pub fn run() {
             get_remote_server_status,
             broadcast_remote_state,
             broadcast_remote_preview,
+            get_system_local_time_offset_minutes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");

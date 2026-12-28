@@ -46,21 +46,71 @@ export function parseClockTime(value: string): { hh: number; mm: number; ss: num
   return { hh, mm, ss };
 }
 
+function hasValidOffset(utcOffsetMinutes?: number): utcOffsetMinutes is number {
+  return typeof utcOffsetMinutes === 'number' && Number.isFinite(utcOffsetMinutes);
+}
+
+interface WallClockParts {
+  year: number;
+  month: number; // 0..11
+  day: number; // 1..31
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function getWallClockParts(timestampMs: number, utcOffsetMinutes?: number): WallClockParts {
+  const safeMs = Number.isFinite(timestampMs) ? timestampMs : 0;
+  if (hasValidOffset(utcOffsetMinutes)) {
+    const shifted = new Date(safeMs + utcOffsetMinutes * 60_000);
+    return {
+      year: shifted.getUTCFullYear(),
+      month: shifted.getUTCMonth(),
+      day: shifted.getUTCDate(),
+      hour: shifted.getUTCHours(),
+      minute: shifted.getUTCMinutes(),
+      second: shifted.getUTCSeconds(),
+    };
+  }
+  const d = new Date(safeMs);
+  return {
+    year: d.getFullYear(),
+    month: d.getMonth(),
+    day: d.getDate(),
+    hour: d.getHours(),
+    minute: d.getMinutes(),
+    second: d.getSeconds(),
+  };
+}
+
 /**
  * Resolves the next local wall-clock timestamp matching HH:MM:SS.
- * If that time is already at or before `nowMs` today, rolls forward to tomorrow
- * using local calendar arithmetic so DST transitions keep the exact wall-clock time.
+ * If that time is already at or before `nowMs` today, rolls forward to tomorrow.
+ * When `utcOffsetMinutes` is provided (from native OS `GetLocalTime`), bypasses
+ * WebView2's IANA tzdata completely via UTC arithmetic on the shifted timestamp.
  */
 export function resolveNextClockTimestamp(
   hh: number,
   mm: number,
   ss: number,
-  nowMs: number
+  nowMs: number,
+  utcOffsetMinutes?: number
 ): number {
   const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
   const safeH = clampInt(hh, 0, 23);
   const safeM = clampInt(mm, 0, 59);
   const safeS = clampInt(ss, 0, 59);
+
+  if (hasValidOffset(utcOffsetMinutes)) {
+    const parts = getWallClockParts(safeNow, utcOffsetMinutes);
+    const offsetMs = utcOffsetMinutes * 60_000;
+    let targetMs = Date.UTC(parts.year, parts.month, parts.day, safeH, safeM, safeS, 0) - offsetMs;
+    if (targetMs <= safeNow) {
+      targetMs =
+        Date.UTC(parts.year, parts.month, parts.day + 1, safeH, safeM, safeS, 0) - offsetMs;
+    }
+    return targetMs;
+  }
 
   const target = new Date(safeNow);
   target.setHours(safeH, safeM, safeS, 0);
@@ -120,42 +170,61 @@ export function formatRemainingTime(remainingMs: number): string {
 
 /**
  * Formats a timestamp in local wall-clock time as "HH:MM:SS".
+ * When `utcOffsetMinutes` is provided, bypasses WebView2's IANA tzdata.
  */
-export function formatClockTime(timestampMs: number): string {
-  const d = new Date(Number.isFinite(timestampMs) ? timestampMs : 0);
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+export function formatClockTime(timestampMs: number, utcOffsetMinutes?: number): string {
+  const parts = getWallClockParts(timestampMs, utcOffsetMinutes);
+  return `${pad2(parts.hour)}:${pad2(parts.minute)}:${pad2(parts.second)}`;
 }
 
-function isSameLocalCalendarDay(a: Date, b: Date): boolean {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
+/**
+ * Formats the live current wall-clock time as "HH:MM:SS".
+ */
+export function formatWallClockNow(nowMs: number, utcOffsetMinutes?: number): string {
+  return formatClockTime(nowMs, utcOffsetMinutes);
 }
 
 /**
  * Returns true when `targetMs` falls on the next local calendar day after `nowMs`.
  */
-export function isTomorrowLocal(targetMs: number, nowMs: number): boolean {
+export function isTomorrowLocal(
+  targetMs: number,
+  nowMs: number,
+  utcOffsetMinutes?: number
+): boolean {
   if (!Number.isFinite(targetMs) || !Number.isFinite(nowMs)) return false;
-  const tomorrow = new Date(nowMs);
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  return isSameLocalCalendarDay(new Date(targetMs), tomorrow);
+  const nowParts = getWallClockParts(nowMs, utcOffsetMinutes);
+  const targetParts = getWallClockParts(targetMs, utcOffsetMinutes);
+  const tomorrow = new Date(Date.UTC(nowParts.year, nowParts.month, nowParts.day + 1));
+  return (
+    targetParts.year === tomorrow.getUTCFullYear() &&
+    targetParts.month === tomorrow.getUTCMonth() &&
+    targetParts.day === tomorrow.getUTCDate()
+  );
 }
 
 /**
  * Returns a concise local day label ("Today", "Tomorrow", or "YYYY-MM-DD").
  */
-export function formatTriggerDayLabel(targetMs: number, nowMs: number): string {
+export function formatTriggerDayLabel(
+  targetMs: number,
+  nowMs: number,
+  utcOffsetMinutes?: number
+): string {
   const safeTarget = Number.isFinite(targetMs) ? targetMs : 0;
   const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
-  const target = new Date(safeTarget);
-  const now = new Date(safeNow);
+  const targetParts = getWallClockParts(safeTarget, utcOffsetMinutes);
+  const nowParts = getWallClockParts(safeNow, utcOffsetMinutes);
 
-  if (isSameLocalCalendarDay(target, now)) return 'Today';
-  if (isTomorrowLocal(safeTarget, safeNow)) return 'Tomorrow';
-  return `${target.getFullYear()}-${pad2(target.getMonth() + 1)}-${pad2(target.getDate())}`;
+  if (
+    targetParts.year === nowParts.year &&
+    targetParts.month === nowParts.month &&
+    targetParts.day === nowParts.day
+  ) {
+    return 'Today';
+  }
+  if (isTomorrowLocal(safeTarget, safeNow, utcOffsetMinutes)) return 'Tomorrow';
+  return `${targetParts.year}-${pad2(targetParts.month + 1)}-${pad2(targetParts.day)}`;
 }
 
 /**
@@ -164,11 +233,15 @@ export function formatTriggerDayLabel(targetMs: number, nowMs: number): string {
  * - "Today 23:59:08 · in 04:12:30"
  * - "Tomorrow 00:00:00 · in 12:11:34"
  */
-export function formatTriggerSummary(targetMs: number, nowMs: number): string {
+export function formatTriggerSummary(
+  targetMs: number,
+  nowMs: number,
+  utcOffsetMinutes?: number
+): string {
   const safeTarget = Number.isFinite(targetMs) ? targetMs : 0;
   const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
-  const day = formatTriggerDayLabel(safeTarget, safeNow);
-  const clock = formatClockTime(safeTarget);
+  const day = formatTriggerDayLabel(safeTarget, safeNow, utcOffsetMinutes);
+  const clock = formatClockTime(safeTarget, utcOffsetMinutes);
   const remaining = formatRemainingTime(safeTarget - safeNow);
   return `${day} ${clock} · in ${remaining}`;
 }
@@ -195,14 +268,16 @@ export function normalizeClockTimeString(raw: unknown): string {
 
 /**
  * Resolves the next target timestamp for either clock or countdown cue settings.
+ * Countdown stays pure elapsed milliseconds and is unaffected by timezone offsets.
  */
 export function resolveCueTargetTimestamp(
   config: Pick<ScheduledCueConfig, 'mode' | 'clockTime' | 'countdownMinutes' | 'countdownSeconds'>,
-  nowMs: number
+  nowMs: number,
+  utcOffsetMinutes?: number
 ): number {
   if (config.mode === 'clock') {
     const { hh, mm, ss } = parseClockTime(config.clockTime);
-    return resolveNextClockTimestamp(hh, mm, ss, nowMs);
+    return resolveNextClockTimestamp(hh, mm, ss, nowMs, utcOffsetMinutes);
   }
   return resolveCountdownTimestamp(config.countdownMinutes, config.countdownSeconds, nowMs);
 }

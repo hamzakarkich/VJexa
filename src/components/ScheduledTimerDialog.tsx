@@ -16,6 +16,7 @@ import {
   MAX_SCHEDULED_CUES,
   formatRemainingTime,
   formatTriggerSummary,
+  formatWallClockNow,
   getNextArmedCue,
   resolveCueTargetTimestamp,
   sortScheduledCues,
@@ -33,6 +34,7 @@ interface ScheduledTimerDialogProps {
   draft: ScheduledCueConfig;
   editingCueId: string | null;
   nowMs: number;
+  utcOffsetMinutes?: number;
   onChangeDraft: (next: ScheduledCueConfig) => void;
   onAddAndArm: () => void;
   onSaveEdit: () => void;
@@ -57,6 +59,7 @@ export function ScheduledTimerDialog({
   draft,
   editingCueId,
   nowMs,
+  utcOffsetMinutes,
   onChangeDraft,
   onAddAndArm,
   onSaveEdit,
@@ -115,8 +118,8 @@ export function ScheduledTimerDialog({
   const canSubmit = canTrigger && !atLimit;
 
   const previewTargetMs = useMemo(
-    () => resolveCueTargetTimestamp(draft, nowMs),
-    [draft, nowMs]
+    () => resolveCueTargetTimestamp(draft, nowMs, utcOffsetMinutes),
+    [draft, nowMs, utcOffsetMinutes]
   );
 
   const sortedCues = useMemo(() => sortScheduledCues(cues), [cues]);
@@ -142,24 +145,19 @@ export function ScheduledTimerDialog({
     <DialogFrame
       title="Scheduled Timers"
       titleId="scheduled-timer-title"
-      subtitle={
-        nextArmedCue && nextArmedCue.targetMs !== null
-          ? `${armedCount} armed · T-${formatRemainingTime(nextArmedCue.targetMs - nowMs)}`
-          : undefined
-      }
       icon={
         <Timer
           className={`h-4 w-4 ${armedCount > 0 ? 'text-vj-primary' : 'text-vj-text-muted'}`}
         />
       }
-      widthClass="w-[540px] max-w-[95vw]"
+      widthClass="w-[560px] max-w-[95vw]"
       onClose={onClose}
       footer={
         <>
           <div className="truncate font-mono text-[11px] tabular-nums text-vj-text-muted">
             {nextArmedCue && nextArmedCue.targetMs !== null ? (
               <span className="text-vj-primary-text">
-                {armedCount} armed · {formatTriggerSummary(nextArmedCue.targetMs, nowMs)}
+                {armedCount} armed · Next: {formatTriggerSummary(nextArmedCue.targetMs, nowMs, utcOffsetMinutes)}
               </span>
             ) : (
               <span>No active timers</span>
@@ -175,9 +173,9 @@ export function ScheduledTimerDialog({
         </>
       }
     >
-      <div className="space-y-4">
+      <div className="space-y-3">
         {/* Cue Editor Form */}
-        <section className="space-y-3">
+        <section className="space-y-2.5">
           {isEditing && (
             <div className="flex items-center justify-between rounded-md border border-vj-primary-border bg-vj-primary-soft px-3 py-1.5 text-[11px] text-vj-primary-text">
               <span>Editing scheduled cue</span>
@@ -240,10 +238,22 @@ export function ScheduledTimerDialog({
           </div>
 
           {/* 2. When (Exact Time / Countdown) */}
-          <div className="space-y-2">
-            <span className="block text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
-              When
-            </span>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="block text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
+                When
+              </span>
+              <span
+                className="font-mono text-[11px] tabular-nums text-vj-text-muted"
+                title={
+                  typeof utcOffsetMinutes === 'number'
+                    ? `System local clock (UTC${utcOffsetMinutes >= 0 ? '+' : ''}${utcOffsetMinutes / 60})`
+                    : 'Local clock'
+                }
+              >
+                Now: <span className="text-vj-text">{formatWallClockNow(nowMs, utcOffsetMinutes)}</span>
+              </span>
+            </div>
             <div className="grid grid-cols-2 gap-1.5 rounded-md border border-vj-border bg-vj-surface-dim p-1">
               <button
                 type="button"
@@ -350,10 +360,12 @@ export function ScheduledTimerDialog({
           </div>
 
           {/* Preview + form actions */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
             <div className="truncate font-mono text-[11px] tabular-nums text-vj-text-muted">
               {hasClips ? (
-                <span>Next trigger: {formatTriggerSummary(previewTargetMs, nowMs)}</span>
+                <span>
+                  Next trigger: {formatTriggerSummary(previewTargetMs, nowMs, utcOffsetMinutes)}
+                </span>
               ) : (
                 <span>Add a clip to a deck to schedule</span>
               )}
@@ -419,7 +431,7 @@ export function ScheduledTimerDialog({
         </section>
 
         {/* Cue List */}
-        <section className="space-y-2 border-t border-vj-border pt-3">
+        <section className="space-y-2 border-t border-vj-border pt-2.5">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
               Scheduled Cues ({cues.length})
@@ -445,7 +457,7 @@ export function ScheduledTimerDialog({
               No scheduled cues yet.
             </div>
           ) : (
-            <ul className="max-h-[240px] space-y-1.5 overflow-y-auto pr-0.5">
+            <ul className="max-h-[280px] space-y-1.5 overflow-y-auto pr-0.5">
               {sortedCues.map((cue) => {
                 const clip = clipById.get(cue.clipId) ?? null;
                 const available = clip !== null && availabilityByPath.get(clip.path) === true;
@@ -453,7 +465,7 @@ export function ScheduledTimerDialog({
                 const isRowEditing = editingCueId === cue.id;
                 const timingLabel =
                   cue.armed && !cue.fired && cue.targetMs !== null
-                    ? formatTriggerSummary(cue.targetMs, nowMs)
+                    ? formatTriggerSummary(cue.targetMs, nowMs, utcOffsetMinutes)
                     : cue.mode === 'clock'
                       ? `Clock ${cue.clockTime}`
                       : `Countdown ${formatRemainingTime(
@@ -463,7 +475,7 @@ export function ScheduledTimerDialog({
                 return (
                   <li
                     key={cue.id}
-                    className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 ${
+                    className={`flex items-center justify-between gap-2 rounded-md border px-3 py-1.5 ${
                       isRowEditing
                         ? 'border-vj-primary-border bg-vj-primary-soft/50'
                         : cue.armed && !cue.fired

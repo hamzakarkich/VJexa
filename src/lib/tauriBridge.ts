@@ -1684,4 +1684,31 @@ export function subscribeRemoteCommands(
   };
 }
 
+export interface SystemLocalTimeInfo {
+  offset_minutes: number;
+  local_hour: number;
+  local_minute: number;
+  local_second: number;
+  local_year: number;
+  local_month: number;
+  local_day: number;
+}
 
+/**
+ * Reads the authoritative OS local wall-clock offset from the native Windows backend
+ * (bypassing WebView2's bundled IANA tzdata when OS DST rules diverge).
+ * Returns null in browser preview, non-Windows targets, or on error.
+ */
+export async function nativeGetSystemLocalTimeOffsetMinutes(): Promise<SystemLocalTimeInfo | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    const info = await internals.invoke<SystemLocalTimeInfo>(
+      'get_system_local_time_offset_minutes'
+    );
+    if (!info || !Number.isFinite(info.offset_minutes)) return null;
+    return info;
+  } catch {
+    return null;
+  }
+}

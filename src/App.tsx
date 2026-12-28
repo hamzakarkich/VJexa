@@ -160,6 +160,7 @@ import {
   nativeGenerateThumbnail,
   nativeGetRemoteServerStatus,
   nativeGetRendererStatus,
+  nativeGetSystemLocalTimeOffsetMinutes,
   nativeListMonitors,
   nativeLoadLastSession,
   nativeLoadPreferences,
@@ -496,6 +497,9 @@ function VJexaStudio() {
   );
   const [editingCueId, setEditingCueId] = useState<string | null>(null);
   const [scheduledCueNowMs, setScheduledCueNowMs] = useState(() => Date.now());
+  const [systemUtcOffsetMinutes, setSystemUtcOffsetMinutes] = useState<number | undefined>(
+    undefined
+  );
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [workspaceContextMenu, setWorkspaceContextMenu] = useState<{ x: number; y: number } | null>(
@@ -570,6 +574,8 @@ function VJexaStudio() {
   scheduledCuesRef.current = scheduledCues;
   const scheduledCueDraftRef = useRef(scheduledCueDraft);
   scheduledCueDraftRef.current = scheduledCueDraft;
+  const systemUtcOffsetMinutesRef = useRef(systemUtcOffsetMinutes);
+  systemUtcOffsetMinutesRef.current = systemUtcOffsetMinutes;
   const nativeAudioSyncRef = useRef<NativeAudioSyncState>(createNativeAudioSyncState());
   const avDriftStateRef = useRef<AvDriftState>(createAvDriftState());
   const nativeAudioLastPosMsRef = useRef<number>(0);
@@ -3354,7 +3360,25 @@ function VJexaStudio() {
     }
   }, [scheduledCues]);
 
+  const refreshSystemUtcOffset = useCallback(async () => {
+    const info = await nativeGetSystemLocalTimeOffsetMinutes();
+    if (!info || !Number.isFinite(info.offset_minutes)) return;
+    setSystemUtcOffsetMinutes((prev) =>
+      prev === info.offset_minutes ? prev : info.offset_minutes
+    );
+  }, []);
+
+  // Fetch authoritative OS local clock offset on startup and refresh gently every 60s.
+  useEffect(() => {
+    void refreshSystemUtcOffset();
+    const id = window.setInterval(() => {
+      void refreshSystemUtcOffset();
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [refreshSystemUtcOffset]);
+
   const handleOpenTimerDialog = useCallback(() => {
+    void refreshSystemUtcOffset();
     const now = Date.now();
     setScheduledCueNowMs(now);
     setScheduledCueDraft((prev) => {
@@ -3370,7 +3394,7 @@ function VJexaStudio() {
       return fallback ? { ...prev, clipId: fallback.id } : prev;
     });
     setTimerDialogOpen(true);
-  }, []);
+  }, [refreshSystemUtcOffset]);
 
   const handleAddAndArmCue = useCallback(() => {
     if (scheduledCuesRef.current.length >= MAX_SCHEDULED_CUES) {
@@ -3388,7 +3412,8 @@ function VJexaStudio() {
       return;
     }
     const now = Date.now();
-    const targetMs = resolveCueTargetTimestamp(cfg, now);
+    const utcOffset = systemUtcOffsetMinutesRef.current;
+    const targetMs = resolveCueTargetTimestamp(cfg, now, utcOffset);
     const id = `cue-${now}-${Math.random().toString(36).slice(2, 7)}`;
     const item: ScheduledCueItem = {
       ...cfg,
@@ -3400,7 +3425,7 @@ function VJexaStudio() {
     firedCueIdsRef.current.delete(id);
     setScheduledCueNowMs(now);
     setScheduledCues((prev) => [...prev, item]);
-    showStatus(`Cue armed — ${formatTriggerSummary(targetMs, now)}`, 3500);
+    showStatus(`Cue armed — ${formatTriggerSummary(targetMs, now, utcOffset)}`, 3500);
   }, [findSchedulableClip, showStatus]);
 
   const handleSaveEditCue = useCallback(() => {
@@ -3418,8 +3443,9 @@ function VJexaStudio() {
     }
     const hasFile = mediaUrlMapRef.current.has(selectedClip.path);
     const now = Date.now();
+    const utcOffset = systemUtcOffsetMinutesRef.current;
     const shouldStayArmed = existing.armed && !existing.fired && hasFile;
-    const updatedTarget = shouldStayArmed ? resolveCueTargetTimestamp(cfg, now) : null;
+    const updatedTarget = shouldStayArmed ? resolveCueTargetTimestamp(cfg, now, utcOffset) : null;
 
     firedCueIdsRef.current.delete(editingCueId);
     setScheduledCues((prev) =>
@@ -3437,7 +3463,10 @@ function VJexaStudio() {
     setEditingCueId(null);
     setScheduledCueNowMs(now);
     if (shouldStayArmed && updatedTarget !== null) {
-      showStatus(`Cue saved & re-armed — ${formatTriggerSummary(updatedTarget, now)}`, 3500);
+      showStatus(
+        `Cue saved & re-armed — ${formatTriggerSummary(updatedTarget, now, utcOffset)}`,
+        3500
+      );
     } else if (!hasFile) {
       showStatus(`Cue saved disarmed: file missing for "${selectedClip.name}"`, 4000);
     } else {
@@ -3499,13 +3528,14 @@ function VJexaStudio() {
       }
 
       const now = Date.now();
-      const targetMs = resolveCueTargetTimestamp(cue, now);
+      const utcOffset = systemUtcOffsetMinutesRef.current;
+      const targetMs = resolveCueTargetTimestamp(cue, now, utcOffset);
       firedCueIdsRef.current.delete(cueId);
       setScheduledCueNowMs(now);
       setScheduledCues((prev) =>
         prev.map((c) => (c.id === cueId ? { ...c, armed: true, fired: false, targetMs } : c))
       );
-      showStatus(`Timer armed — ${formatTriggerSummary(targetMs, now)}`, 3500);
+      showStatus(`Timer armed — ${formatTriggerSummary(targetMs, now, utcOffset)}`, 3500);
     },
     [findSchedulableClip, showStatus]
   );
@@ -5949,7 +5979,11 @@ function VJexaStudio() {
                 nextArmedCue && nextArmedCue.targetMs !== null
                   ? `${armedCueCount} scheduled ${
                       armedCueCount === 1 ? 'timer' : 'timers'
-                    } active — next: ${formatTriggerSummary(nextArmedCue.targetMs, scheduledCueNowMs)}`
+                    } active — next: ${formatTriggerSummary(
+                      nextArmedCue.targetMs,
+                      scheduledCueNowMs,
+                      systemUtcOffsetMinutes
+                    )}`
                   : 'Schedule clips to trigger by clock time or countdown',
               isTimer: true,
             },
@@ -8442,6 +8476,7 @@ function VJexaStudio() {
           draft={scheduledCueDraft}
           editingCueId={editingCueId}
           nowMs={scheduledCueNowMs}
+          utcOffsetMinutes={systemUtcOffsetMinutes}
           onChangeDraft={setScheduledCueDraft}
           onAddAndArm={handleAddAndArmCue}
           onSaveEdit={handleSaveEditCue}
