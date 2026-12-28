@@ -10,9 +10,11 @@ import {
 } from '../src/lib/media';
 import { resolvePreviewConfig } from '../src/lib/performance';
 import {
+  formatActiveCompositorBadge,
   formatHardwareDecodeSummary,
   formatNativeHwDecodeLabel,
   formatNativeVideoPipelineLabel,
+  formatVisibleLayersSummary,
 } from '../src/components/SettingsDialog';
 import { nativeSavePreferences, nativeSetOutputAlwaysOnTop } from '../src/lib/tauriBridge';
 import type { EngineCapabilities, NativeRendererDiagnostics, OutputSettings } from '../src/types';
@@ -215,12 +217,19 @@ describe('Settings wiring invariants (React & Rust)', () => {
     expect(dialog).toContain('draftSettings.computeMode');
   });
 
-  it('MobileRemoteTab renders minimal QR + PIN UI and surfaces start/stop errors', () => {
+  it('MobileRemoteTab renders 2-column QR + PIN/Server/Setup/Android UI and surfaces start/stop errors', () => {
     const tab = readProjectFile('src/components/MobileRemoteTab.tsx');
     expect(tab).toContain('QRCode.toCanvas');
     expect(tab).toContain('REMOTE_DEFAULT_PORT');
     expect(tab).toContain('localError');
     expect(tab).toContain('status.pin');
+    expect(tab).toContain('md:grid-cols-[auto_1fr]');
+    expect(tab).toContain('Server Address');
+    expect(tab).toContain('Quick Setup');
+    expect(tab).toContain('https://play.google.com/store/apps/details?id=com.vjexa.app');
+    expect(tab).toContain('rel="noopener noreferrer"');
+    expect(tab).not.toContain('window.open');
+    expect(tab).not.toContain('window.alert');
     expect(tab).not.toContain('netsh advfirewall');
     expect(tab).not.toContain('Desktop IP');
   });
@@ -424,9 +433,19 @@ describe('Settings wiring invariants (React & Rust)', () => {
       nativeRenderer: nr,
     });
 
-    // Active D3D11VA / Media Foundation HW decode (never contradicts bottom card even when legacy flag is false)
+    // Active D3D11VA / Media Foundation HW decode (concise label + full tooltip)
     expect(formatHardwareDecodeSummary(makeCaps(baseNr, false), 'd3d11')).toEqual({
-      value: 'Verified (D3D11VA / Media Foundation, 1 active)',
+      value: 'Verified (D3D11VA · 1 active)',
+      title: 'Verified (D3D11VA / Media Foundation, 1 active)',
+      badge: 'GPU',
+    });
+
+    // Multi-source active D3D11VA
+    expect(
+      formatHardwareDecodeSummary(makeCaps({ ...baseNr, hwActiveSources: 3 }, false), 'd3d11')
+    ).toEqual({
+      value: 'Verified (D3D11VA · 3 active)',
+      title: 'Verified (D3D11VA / Media Foundation, 3 active)',
       badge: 'GPU',
     });
 
@@ -452,7 +471,7 @@ describe('Settings wiring invariants (React & Rust)', () => {
       badge: 'GPU',
     });
 
-    // FFmpeg CPU fallback (with and without reason)
+    // FFmpeg CPU fallback (with reason stored in tooltip)
     expect(
       formatHardwareDecodeSummary(
         makeCaps({
@@ -465,7 +484,26 @@ describe('Settings wiring invariants (React & Rust)', () => {
         'd3d11'
       )
     ).toEqual({
-      value: 'Software (FFmpeg CPU — codec unsupported)',
+      value: 'Software (FFmpeg CPU)',
+      title: 'Software (FFmpeg CPU — codec unsupported)',
+      badge: null,
+    });
+
+    // FFmpeg CPU fallback (without reason)
+    expect(
+      formatHardwareDecodeSummary(
+        makeCaps({
+          ...baseNr,
+          hwDecodeVerified: false,
+          hwActiveSources: 0,
+          activeVideoBackend: 'ffmpeg',
+          hwFallbackReason: undefined,
+        }),
+        'd3d11'
+      )
+    ).toEqual({
+      value: 'Software (FFmpeg CPU)',
+      title: 'Software (FFmpeg CPU)',
       badge: null,
     });
 
@@ -482,7 +520,8 @@ describe('Settings wiring invariants (React & Rust)', () => {
         'd3d11'
       )
     ).toEqual({
-      value: 'Software (WARP / FFmpeg CPU)',
+      value: 'Software (WARP)',
+      title: 'Software (WARP / FFmpeg CPU)',
       badge: null,
     });
 
@@ -496,6 +535,47 @@ describe('Settings wiring invariants (React & Rust)', () => {
       value: 'Not verified (HTML5 / subprocess)',
       badge: null,
     });
+
+    // Null capabilities fallback
+    expect(formatHardwareDecodeSummary(null, 'canvas2d')).toEqual({
+      value: 'Not verified (HTML5 / subprocess)',
+      badge: null,
+    });
+
+    // Active compositor GPU badge rules
+    expect(formatActiveCompositorBadge('webgl', null)).toBe('GPU');
+    expect(formatActiveCompositorBadge('d3d11', makeCaps(baseNr))).toBe('GPU');
+    expect(formatActiveCompositorBadge('d3d11', null)).toBe('GPU');
+    expect(
+      formatActiveCompositorBadge('d3d11', makeCaps({ ...baseNr, isHardwareAdapter: false }))
+    ).toBeNull();
+    expect(formatActiveCompositorBadge('canvas2d', makeCaps(baseNr))).toBeNull();
+
+    // Visible / Culled readout rules for Native D3D11 vs WebView2
+    expect(
+      formatVisibleLayersSummary({
+        compositorBackend: 'd3d11',
+        visibleLayers: 0,
+        culledLayers: 0,
+        activeLayers: 2,
+      })
+    ).toBe('2 active (Native D3D11)');
+    expect(
+      formatVisibleLayersSummary({
+        compositorBackend: 'd3d11',
+        visibleLayers: 0,
+        culledLayers: 0,
+        activeLayers: 0,
+      })
+    ).toBe('0 visible, 0 culled');
+    expect(
+      formatVisibleLayersSummary({
+        compositorBackend: 'webgl',
+        visibleLayers: 3,
+        culledLayers: 1,
+        activeLayers: 4,
+      })
+    ).toBe('3 visible, 1 culled');
   });
 });
 

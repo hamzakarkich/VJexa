@@ -17,6 +17,12 @@ import { clamp } from './media';
 
 export const VISUALIZER_FFT_SIZE = 256;
 export const VISUALIZER_SYNC_BINS = 32;
+export const VISUALIZER_LOG_BINS = 64;
+export const LOG_BAND_MIN_HZ = 30.0;
+export const LOG_BAND_MAX_HZ = 18_000.0;
+export const DEFAULT_AUDIO_SMOOTHING = 0.72;
+export const MIN_AUDIO_SMOOTHING = 0.1;
+export const MAX_AUDIO_SMOOTHING = 0.95;
 
 export class TapBpmTracker {
   private taps: number[] = [];
@@ -68,6 +74,7 @@ export interface AudioAnalysisSample extends AudioBands {
   energy: number;
   bins: Uint8Array<ArrayBuffer>;
   waveform: Uint8Array<ArrayBuffer>;
+  sampleRate?: number;
 }
 
 /**
@@ -128,6 +135,81 @@ export function downsampleByteArray(
   return out;
 }
 
+/**
+ * Resamples linear FFT magnitude bytes (0..255) onto logarithmically spaced
+ * musical frequency bands (30 Hz..min(18 kHz, 0.96*Nyquist)), skipping DC bin 0,
+ * matching the native Rust FFT band distribution.
+ * Strictly finite-safe and silence-safe (non-finite inputs map to 0, silence = 0).
+ */
+export function resampleLogFrequencyBands(
+  source: ArrayLike<number>,
+  sampleRate = 48_000,
+  targetCount = VISUALIZER_LOG_BINS
+): number[] {
+  const count = Math.max(4, Math.min(128, Math.round(targetCount)));
+  const out = new Array<number>(count).fill(0);
+  const srcLen = source.length;
+  if (srcLen < 2) {
+    return out;
+  }
+
+  const safeSr =
+    typeof sampleRate === 'number' && Number.isFinite(sampleRate) && sampleRate >= 8_000
+      ? sampleRate
+      : 48_000;
+  const n = srcLen * 2;
+  const hzPerBin = safeSr / n;
+  const nyquist = safeSr * 0.5;
+  const maxFreq = Math.max(LOG_BAND_MIN_HZ * 2.0, Math.min(LOG_BAND_MAX_HZ, nyquist * 0.96));
+  const minFreq = Math.max(hzPerBin * 0.5, Math.min(LOG_BAND_MIN_HZ, maxFreq * 0.5));
+  const freqRatio = maxFreq / minFreq;
+  const maxBinIdx = srcLen - 1;
+
+  const readSafe = (idx: number): number => {
+    const v = source[idx];
+    return typeof v === 'number' && Number.isFinite(v) ? clamp(v, 0, 255) : 0;
+  };
+
+  for (let bi = 0; bi < count; bi += 1) {
+    const t0 = bi / count;
+    const t1 = (bi + 1) / count;
+    const tMid = (t0 + t1) * 0.5;
+    const f0 = minFreq * Math.pow(freqRatio, t0);
+    const f1 = minFreq * Math.pow(freqRatio, t1);
+    const fMid = minFreq * Math.pow(freqRatio, tMid);
+
+    const kMid = clamp(fMid / hzPerBin, 1, maxBinIdx);
+    const lo = Math.min(maxBinIdx, Math.max(1, Math.floor(f0 / hzPerBin)));
+    const hi = Math.min(srcLen, Math.max(lo + 1, Math.ceil(f1 / hzPerBin)));
+
+    let val = 0;
+    if (hi - lo <= 2) {
+      // Narrow band: linearly interpolate between adjacent bins for smooth musical slope.
+      const k0 = Math.max(1, Math.min(maxBinIdx, Math.floor(kMid)));
+      const k1 = Math.min(maxBinIdx, k0 + 1);
+      const frac = kMid - k0;
+      val = readSafe(k0) * (1 - frac) + readSafe(k1) * frac;
+    } else {
+      // Wide band: blend peak and average to keep high-frequency transients lively.
+      let sum = 0;
+      let peak = 0;
+      let nBins = 0;
+      for (let k = lo; k < hi; k += 1) {
+        const s = readSafe(k);
+        sum += s;
+        if (s > peak) peak = s;
+        nBins += 1;
+      }
+      const avg = nBins > 0 ? sum / nBins : 0;
+      val = avg * 0.35 + peak * 0.65;
+    }
+
+    out[bi] = Math.round(clamp(Number.isFinite(val) ? val : 0, 0, 255));
+  }
+
+  return out;
+}
+
 export function buildVisualizerSyncFrame(sample: AudioAnalysisSample): VisualizerSyncFrame {
   return {
     bins: downsampleByteArray(sample.bins, VISUALIZER_SYNC_BINS, 0),
@@ -135,6 +217,23 @@ export function buildVisualizerSyncFrame(sample: AudioAnalysisSample): Visualize
     bass: Math.round(sample.bass * 1000) / 1000,
     mid: Math.round(sample.mid * 1000) / 1000,
     high: Math.round(sample.high * 1000) / 1000,
+  };
+}
+
+/**
+ * Builds a 64-band logarithmic VisualizerSyncFrame for live mic input,
+ * matching the native Rust FFT band count and 30 Hz..18 kHz musical distribution.
+ */
+export function buildMicVisualizerSyncFrame(
+  sample: AudioAnalysisSample,
+  targetBins = VISUALIZER_LOG_BINS
+): VisualizerSyncFrame {
+  return {
+    bins: resampleLogFrequencyBands(sample.bins, sample.sampleRate ?? 48_000, targetBins),
+    wave: downsampleByteArray(sample.waveform, targetBins, 128),
+    bass: Math.round(clamp(Number.isFinite(sample.bass) ? sample.bass : 0, 0, 1) * 1000) / 1000,
+    mid: Math.round(clamp(Number.isFinite(sample.mid) ? sample.mid : 0, 0, 1) * 1000) / 1000,
+    high: Math.round(clamp(Number.isFinite(sample.high) ? sample.high : 0, 0, 1) * 1000) / 1000,
   };
 }
 
@@ -353,6 +452,7 @@ export class AudioReactiveEngine {
   private smoothed = 0;
   private rawLevel = 0;
   private sensitivity = DEFAULT_AUDIO_INPUT_SENSITIVITY;
+  private smoothing = DEFAULT_AUDIO_SMOOTHING;
   private activeDeviceId: string | null = null;
   private activeDeviceLabel: string | null = null;
   private usedFallbackDevice = false;
@@ -399,10 +499,19 @@ export class AudioReactiveEngine {
     this.onTrackEndedCallback = cb;
   }
 
-  public setSmoothing(smoothing: number): void {
+  public setSmoothing(value: number): void {
+    const next =
+      typeof value === 'number' && Number.isFinite(value)
+        ? clamp(value, MIN_AUDIO_SMOOTHING, MAX_AUDIO_SMOOTHING)
+        : DEFAULT_AUDIO_SMOOTHING;
+    this.smoothing = next;
     if (this.analyser) {
-      this.analyser.smoothingTimeConstant = clamp(smoothing, 0.1, 0.95);
+      this.analyser.smoothingTimeConstant = next;
     }
+  }
+
+  public getSmoothing(): number {
+    return this.smoothing;
   }
 
   public async start(
@@ -493,7 +602,7 @@ export class AudioReactiveEngine {
       }
       const analyser = ctx.createAnalyser();
       analyser.fftSize = VISUALIZER_FFT_SIZE;
-      analyser.smoothingTimeConstant = 0.72;
+      analyser.smoothingTimeConstant = this.smoothing;
       source = ctx.createMediaStreamSource(stream);
       // CRITICAL: Never connect microphone source/analyser to ctx.destination
       // to prevent speaker feedback / screeching.
@@ -657,6 +766,7 @@ export class AudioReactiveEngine {
       high: bands.high,
       bins,
       waveform,
+      sampleRate: this.ctx?.sampleRate ?? 48_000,
     };
   }
 

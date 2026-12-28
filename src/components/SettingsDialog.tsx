@@ -110,7 +110,7 @@ export function formatNativeVideoPipelineLabel(nr: NativeRendererDiagnostics): s
 export function formatHardwareDecodeSummary(
   capabilities: EngineCapabilities | null,
   compositorBackend: CompositorBackend
-): { value: string; badge: string | null } {
+): { value: string; badge: string | null; title?: string } {
   const nr = capabilities?.nativeRenderer;
   const isNativeD3d11 =
     Boolean(nr?.d3d11Compiled) &&
@@ -120,7 +120,8 @@ export function formatHardwareDecodeSummary(
     const activeSources = nr.hwActiveSources ?? 0;
     if (nr.hwDecodeVerified && activeSources > 0) {
       return {
-        value: `Verified (D3D11VA / Media Foundation, ${activeSources} active)`,
+        value: `Verified (D3D11VA · ${activeSources} active)`,
+        title: `Verified (D3D11VA / Media Foundation, ${activeSources} active)`,
         badge: 'GPU',
       };
     }
@@ -133,7 +134,8 @@ export function formatHardwareDecodeSummary(
     if (nr.activeVideoBackend === 'ffmpeg') {
       const reason = nr.hwFallbackReason?.trim();
       return {
-        value: reason ? `Software (FFmpeg CPU — ${reason})` : 'Software (FFmpeg CPU)',
+        value: 'Software (FFmpeg CPU)',
+        title: reason ? `Software (FFmpeg CPU — ${reason})` : 'Software (FFmpeg CPU)',
         badge: null,
       };
     }
@@ -145,7 +147,8 @@ export function formatHardwareDecodeSummary(
     }
     if (nr.deviceCreated && !nr.isHardwareAdapter) {
       return {
-        value: 'Software (WARP / FFmpeg CPU)',
+        value: 'Software (WARP)',
+        title: 'Software (WARP / FFmpeg CPU)',
         badge: null,
       };
     }
@@ -159,6 +162,37 @@ export function formatHardwareDecodeSummary(
     value: 'Not verified (HTML5 / subprocess)',
     badge: null,
   };
+}
+
+export function formatActiveCompositorBadge(
+  compositorBackend: CompositorBackend,
+  capabilities: EngineCapabilities | null
+): string | null {
+  if (compositorBackend === 'webgl') {
+    return 'GPU';
+  }
+  if (
+    compositorBackend === 'd3d11' &&
+    capabilities?.nativeRenderer?.isHardwareAdapter !== false
+  ) {
+    return 'GPU';
+  }
+  return null;
+}
+
+export function formatVisibleLayersSummary(metrics: Pick<
+  EngineMetrics,
+  'compositorBackend' | 'visibleLayers' | 'culledLayers' | 'activeLayers'
+>): string {
+  if (
+    metrics.compositorBackend === 'd3d11' &&
+    metrics.visibleLayers === 0 &&
+    metrics.culledLayers === 0 &&
+    metrics.activeLayers > 0
+  ) {
+    return `${metrics.activeLayers} active (Native D3D11)`;
+  }
+  return `${metrics.visibleLayers} visible, ${metrics.culledLayers} culled`;
 }
 
 function formatCompositorBackend(backend: CompositorBackend): string {
@@ -1351,7 +1385,7 @@ export function SettingsDialog({
               {
                 label: 'Active compositor',
                 value: formatCompositorBackend(liveMetrics.compositorBackend),
-                badge: liveMetrics.compositorBackend === 'webgl' ? 'GPU' : null,
+                badge: formatActiveCompositorBadge(liveMetrics.compositorBackend, capabilities),
               },
               {
                 label: 'Active layers',
@@ -1382,7 +1416,7 @@ export function SettingsDialog({
                   )}
                 </div>
                 <div
-                  title={row.value}
+                  title={row.title ?? row.value}
                   className="mt-1 truncate font-mono text-[12px] tabular-nums text-vj-text"
                 >
                   {row.value}
@@ -1602,7 +1636,7 @@ export function SettingsDialog({
               <div>
                 Visible / Culled:{' '}
                 <span className="text-vj-text">
-                  {liveMetrics.visibleLayers} visible, {liveMetrics.culledLayers} culled
+                  {formatVisibleLayersSummary(liveMetrics)}
                 </span>
               </div>
               <div>

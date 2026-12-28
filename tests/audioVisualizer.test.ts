@@ -15,14 +15,17 @@ import {
 } from '../src/lib/media';
 import {
   AudioReactiveEngine,
+  VISUALIZER_LOG_BINS,
   VISUALIZER_SYNC_BINS,
   buildAudioInputConstraintsList,
+  buildMicVisualizerSyncFrame,
   buildVisualizerSyncFrame,
   classifyAudioInputLabel,
   computeFrequencyBands,
   downsampleByteArray,
   getAudioInputKindTag,
   listAudioInputDevices,
+  resampleLogFrequencyBands,
 } from '../src/lib/audioReactive';
 import {
   computeVisualizerFrameSignature,
@@ -416,6 +419,105 @@ describe('audio analysis utilities & mic feedback safety', () => {
     engine.stop();
     expect(stopTrack).toHaveBeenCalledTimes(1);
     expect(fakeClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('clamps and persists AudioReactiveEngine.setSmoothing before and during capture', async () => {
+    const fakeStream = { getTracks: () => [{ stop: vi.fn() }] } as unknown as MediaStream;
+    const fakeAnalyser = {
+      fftSize: 256,
+      frequencyBinCount: 128,
+      smoothingTimeConstant: 0.72,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      getByteFrequencyData: vi.fn((arr: Uint8Array) => arr.fill(0)),
+      getByteTimeDomainData: vi.fn((arr: Uint8Array) => arr.fill(128)),
+    };
+    class FakeAudioContext {
+      state = 'running';
+      sampleRate = 48000;
+      destination = {};
+      resume = vi.fn(async () => {});
+      close = vi.fn(async () => {});
+      createAnalyser = vi.fn(() => fakeAnalyser);
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+    }
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn(async () => fakeStream) } });
+    vi.stubGlobal('window', { AudioContext: FakeAudioContext });
+
+    const engine = new AudioReactiveEngine();
+    expect(engine.getSmoothing()).toBe(0.72);
+
+    engine.setSmoothing(-10);
+    expect(engine.getSmoothing()).toBe(0.1);
+    engine.setSmoothing(5);
+    expect(engine.getSmoothing()).toBe(0.95);
+    engine.setSmoothing(Number.NaN);
+    expect(engine.getSmoothing()).toBe(0.72);
+    engine.setSmoothing(0.45);
+    expect(engine.getSmoothing()).toBe(0.45);
+
+    // Pre-start smoothing is applied when analyser is created
+    await engine.start();
+    expect(fakeAnalyser.smoothingTimeConstant).toBe(0.45);
+
+    // Live updates propagate immediately to analyser.smoothingTimeConstant
+    engine.setSmoothing(0.88);
+    expect(fakeAnalyser.smoothingTimeConstant).toBe(0.88);
+    engine.setSmoothing(0.01);
+    expect(fakeAnalyser.smoothingTimeConstant).toBe(0.1);
+    engine.setSmoothing(Number.POSITIVE_INFINITY);
+    expect(fakeAnalyser.smoothingTimeConstant).toBe(0.72);
+
+    engine.stop();
+  });
+
+  it('resamples linear FFT into 64 log bands safely (DC skipped, silence=0, NaN/Inf-safe, bounded)', () => {
+    // Empty input -> all zeros
+    expect(resampleLogFrequencyBands([], 48000)).toEqual(new Array(VISUALIZER_LOG_BINS).fill(0));
+
+    // Pure silence (even with huge DC bin 0) -> all zeros
+    const dcOnly = new Uint8Array(128);
+    dcOnly[0] = 255;
+    const silentBands = resampleLogFrequencyBands(dcOnly, 48000);
+    expect(silentBands).toHaveLength(VISUALIZER_LOG_BINS);
+    expect(silentBands.every((b) => b === 0)).toBe(true);
+
+    // NaN / Infinity / negative / out-of-range inputs are strictly sanitized to 0..255
+    const dirty: number[] = new Array(128).fill(0);
+    dirty[1] = Number.NaN;
+    dirty[2] = Number.POSITIVE_INFINITY;
+    dirty[3] = Number.NEGATIVE_INFINITY;
+    dirty[4] = -50;
+    dirty[5] = 999;
+    dirty[40] = 180;
+    const cleanBands = resampleLogFrequencyBands(dirty, 48000);
+    expect(cleanBands).toHaveLength(VISUALIZER_LOG_BINS);
+    expect(cleanBands.every((b) => Number.isFinite(b) && b >= 0 && b <= 255)).toBe(true);
+    expect(Math.max(...cleanBands)).toBeGreaterThan(180);
+
+    // Full-scale input -> exact 255 across all 64 bands (skipping DC bin 0)
+    const fullScale = new Uint8Array(128).fill(255);
+    fullScale[0] = 0;
+    const fullBands = resampleLogFrequencyBands(fullScale, 48000);
+    expect(fullBands.every((b) => b === 255)).toBe(true);
+
+    // buildMicVisualizerSyncFrame emits 64 log bins and 64 waveform points
+    const frame = buildMicVisualizerSyncFrame({
+      bins: new Uint8Array(128).fill(0).map((_, i) => (i === 2 ? 200 : i === 20 ? 150 : 0)),
+      waveform: new Uint8Array(256).fill(128),
+      bass: Number.NaN,
+      mid: 2,
+      high: -1,
+      energy: 0.4,
+      sampleRate: 48000,
+    });
+    expect(frame.bins).toHaveLength(VISUALIZER_LOG_BINS);
+    expect(frame.wave).toHaveLength(VISUALIZER_LOG_BINS);
+    expect(frame.wave.every((v) => v === 128)).toBe(true);
+    expect(frame.bass).toBe(0);
+    expect(frame.mid).toBe(1);
+    expect(frame.high).toBe(0);
+    expect(Math.max(...frame.bins)).toBeGreaterThan(100);
   });
 });
 

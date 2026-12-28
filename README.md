@@ -8,7 +8,18 @@
 
 VJexa is a free, open-source multi-layer live visual performance (VJ) application for Windows built with **React 19**, **TypeScript**, **Vite 6**, **Tailwind CSS v4**, **Tauri v2**, and a **native Rust + Direct3D 11 engine**.
 
-> **Media Engine Status:** VJexa `0.2.2` defaults to the **always-on Native Direct3D 11 engine** on Windows (`d3d11va-mf` zero-copy GPU video decoding with per-file FFmpeg fallback, pure-Rust `hap`/`image` decoding, WASAPI native audio via `cpal` + `symphonia`, DirectWrite text, instanced GPU visualizers, and multi-slice mapping). Output Screen 2 parks cleanly for instant Show/Hide reuse, and Screen 1 supports a native DXGI child HWND preview surface with automatic JPEG Preview Mirror fallback. Unsupported layers (camera, animated `.gif`, URL-only streams) or non-Windows/browser builds transparently fall back to **WebView2 WebGL / Canvas2D**. See [Known Limitations](#known-limitations).
+<p align="center">
+  <strong><a href="https://apps.microsoft.com/detail/9NS7X97V882P">Microsoft Store</a></strong> ·
+  <strong><a href="https://github.com/hamzakarkich/VJexa/releases">GitHub Releases (Setup / MSI / Portable)</a></strong> ·
+  <a href="./LICENSE">MIT License</a> ·
+  <a href="https://ko-fi.com/hamzakarkich">Support on Ko-fi</a>
+</p>
+
+<p align="center">
+  <img src="./public/store-screenshots/01-studio-workspace.png" alt="VJexa Windows Desktop studio workspace" width="100%" />
+</p>
+
+> **Media Engine Status:** VJexa `0.2.2` defaults to the **always-on Native Direct3D 11 engine** on Windows (`d3d11va-mf` zero-copy GPU video decoding with per-file FFmpeg fallback, pure-Rust `hap`/`image` decoding, WASAPI native audio via `cpal` + `symphonia`, DirectWrite text, instanced GPU visualizers, live rolling FPS/draw-time telemetry, and multi-slice mapping). Output Screen 2 parks cleanly for instant Show/Hide reuse, and Screen 1 supports a native DXGI child HWND preview surface with automatic JPEG Preview Mirror fallback and live `Output Mapping` parity. Unsupported layers (camera, animated `.gif`, URL-only streams) or non-Windows/browser builds transparently fall back to **WebView2 WebGL / Canvas2D**. See [Known Limitations](#known-limitations).
 
 ---
 
@@ -17,10 +28,10 @@ VJexa is a free, open-source multi-layer live visual performance (VJ) applicatio
 - **Always-on native D3D11 engine**: Single offscreen Direct3D 11 compositor stays warm while Output Screen 2 is closed for instant open/close switching, zero-lag audio/video continuity, and 1:1 FX parity between Preview Monitor and Output Screen 2.
 - **Native preview surface**: DXGI child HWND preview inside Screen 1 (hiding cleanly behind modals/dialogs) with automatic fallback to Preview Mirror.
 - **Multi-layer compositing & effects**: Simultaneous video, still image, DirectWrite text, live audio visualizer, and camera layers with z-order, opacity, blend modes (`Normal`, `Screen`, `Add`, `Multiply`), loop, speed, mute, volume, transforms (position/scale/rotation/mirror), and GPU effects (`Brightness`, `Contrast`, `Saturation`, `Hue Shift`, `Vignette`, `RGB Split`, `Blur`, `Invert`).
-- **Audio React & visualizers**: Live music-clip and mic/line-in/stereo-mix FFT analysis (`waveform`, `bars`, `circle`, `mirror-bars`) plus per-layer **Audio Mod** matrix (`bass`, `mid`, `high`, `energy`, `beat` driving opacity, scale, rotation, hue shift, and RGB split).
+- **Audio React & visualizers**: Live music-clip and mic/line-in/stereo-mix FFT analysis (`waveform`, `bars`, `circle`, `mirror-bars`) using a calibrated dB-scale, logarithmic musical-band, zero-allocation native Rust FFT (`-78 dB` to `-6 dB`) plus per-layer **Audio Mod** matrix (`bass`, `mid`, `high`, `energy`, `beat` driving opacity, scale, rotation, hue shift, and RGB split).
 - **Native WASAPI audio & A/V lip-sync**: `cpal` + `symphonia` playback with low-latency (~180 ms) ring-buffer prefill, speed-aware resampling, accurate played-out position tracking across seek/loop wrap, and hysteresis-guarded A/V drift correction.
-- **Pro output & mapping**: Secondary display picker, borderless fullscreen, Always on Top toggle, `Fit`/`Fill` scaling, resolution presets (720p–4K, square, portrait), up to **8 projection-mapping slices** with 4-corner warp, soft-edge gamma, flip, bypass, and built-in **Test Grid**, plus **Blackout**, **Flash**, and **Stop & Blackout**.
-- **Smooth transitions & performance controls**: `Cut`, `0.25 s`–`3.0 s` transitions (`crossfade`, `dip-to-black`, `wipe`, `additive`), `Auto` / `GPU` / `CPU (WARP)` compute modes, `Auto` / `Low-End PC` / `High Quality` profiles, and **Eco Preview while Output is open**.
+- **Pro output & mapping**: Secondary display picker, borderless fullscreen, Always on Top toggle, `Fit`/`Fill` scaling, resolution presets (720p–4K, square, portrait), up to **8 projection-mapping slices** with 4-corner warp, soft-edge gamma, flip, bypass, built-in **Test Grid**, and live **Preview Monitor** mapping parity (with zero double-warp on post-warp D3D11 Preview Mirror frames), plus **Blackout**, **Flash**, and **Stop & Blackout**.
+- **Diagnostics & performance controls**: Live rolling `d3d11va-mf` decoder/presented FPS and composite draw-time diagnostics with consistent Hardware decode status, `Cut` / `0.25 s`–`3.0 s` transitions (`crossfade`, `dip-to-black`, `wipe`, `additive`), `Auto` / `GPU` / `CPU (WARP)` compute modes, `Auto` / `Low-End PC` / `High Quality` profiles, and **Eco Preview while Output is open**.
 - **Decks, projects & control**: Unlimited decks, drag-and-drop reordering, project templates, recent projects, JSON v2 save/load (with legacy v1 import), atomic disk saves, autosave & crash recovery, missing-media relinking, remappable shortcuts (reserved `1–9` triggers), MIDI learn, custom dark permission dialogs (Camera/Mic/MIDI), and optional **Mobile Remote** control.
 - **External video I/O (off by default)**: Optional **Spout2** DXGI sender and **NDI** sender (dynamic load of user-installed NDI runtime DLL; no proprietary NDI binaries bundled).
 - **Auto-updates & remote policy**: Settings → **Updates** Update Center powered by Tauri v2 updater (`tauri-plugin-updater` + `tauri-plugin-process`) and strictly validated HTTPS config (`remote-config/vjexa-config.json`).
@@ -92,6 +103,14 @@ Rust backend unit tests:
 cd src-tauri
 cargo test
 ```
+
+---
+
+## CI Workflows
+
+- **Windows Desktop** (`.github/workflows/build.yml`) — Web verification, Windows installers (`Setup`, `MSI`, `Portable`), optional feature checks, updater metadata, SignPath signing integration, and GitHub Releases.
+- **Microsoft Store** (`.github/workflows/store-msix.yml`) — Standalone MSIX build with bundled verified LGPL FFmpeg, Store icon generation, and optional Partner Center submission.
+- **Android App** (`.github/workflows/android.yml`) — Capacitor Android APK/AAB build, signing, and optional Google Play upload.
 
 ---
 

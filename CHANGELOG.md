@@ -18,10 +18,14 @@ This project follows [Semantic Versioning](https://semver.org/).
 - **Rock-solid A/V Lip-Sync**: Bounded native audio ring-buffer prefill to ~180 ms, added `effective_read_frames()` so post-seek `clear()` immediately reflects zero buffered frames, computed played-out `position_ms` across speed and loop wrap, aligned video-backed initial audio start, and added hysteresis/cooldown-guarded drift correction.
 - **Playback Stability**: Prevented unexpected WebView2 `<video>` pause/ended resets during mirrored suspend, improved `d3d11va-mf` loop EOF auto-reseek, and hardened per-file fallback to FFmpeg.
 - **Settings & FX Parity**: Fixed live `ComputeMode` (`Auto`/`GPU`/`CPU`) switching to re-sync all D3D11 bindings/mapping and preserve playback position, queued `outputMapping` IPC updates cleanly, refreshed Preview Mirror on paused FX/fit/blend edits (`layer_params_visually_differ`), and aligned `RGB Split` / `RGB Split Amt` parity across Preview and Output (with WebGL upload error diagnostics).
-- **CI & Distribution**: Switched rolling `main` pre-release channel to `stable` with automatic `remote-config/vjexa-config.json` version sync and Windows feature-matrix verification.
+- **CI & Distribution**: Separated Microsoft Store MSIX packaging into `.github/workflows/store-msix.yml` (`Microsoft Store`), unified consistent Title Case naming across `Windows Desktop` (`build.yml`), `Microsoft Store` (`store-msix.yml`), and `Android App` (`android.yml`), and switched the rolling `main` release channel to `stable` with automatic `remote-config/vjexa-config.json` version sync.
+- **Live Output Mapping in Preview Monitor**: Rendered Corner-Pin warp, slices, soft-edge blending, and Test Grid live inside Screen 1 Preview Monitor with a strict zero double-warp guard when showing post-warp D3D11 Preview Mirror frames.
+- **Calibrated Native Music Visualizer FFT**: Replaced linear magnitude/binning in `src-tauri/src/native_engine/fft.rs` with zero-allocation logarithmic musical frequency bands (`30 Hz`–`18 kHz`) and decibel scaling calibrated to `-78 dB`–`-6 dB` with a gentle `+3 dB` high-frequency tilt so loud tracks stay dynamic without ceiling clipping.
+- **Live `d3d11va-mf` Telemetry & Hardware Decode Status**: Wired rolling decoder/presented FPS and `compositeDrawMs` measurements for zero-copy `d3d11va-mf` playback, added truthful idle pipeline labels, and unified the top **Hardware decode accel** card in **Settings → Media Engine** with Native Direct3D 11 diagnostics.
+- **Update Banner Filtering**: Suppressed redundant same-version self-update announcement banners when comparing against the running app version.
 
 ### Known Limitations
-- `src-tauri/Cargo.lock` is not yet committed; Windows CI uploads an updated artifact when needed.
+- `src-tauri/Cargo.lock` is not yet committed; Windows CI uploads a `Cargo-Lock-Updated` artifact when needed.
 - Physical 4× 1080p60 GPU soak testing and SignPath Foundation Authenticode signing remain pending.
 
 ## [0.2.1] - 2026-12-23 (Pre-1.0 Development Release)

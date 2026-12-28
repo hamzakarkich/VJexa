@@ -284,7 +284,7 @@ import {
   AudioReactiveEngine,
   DEFAULT_AUDIO_INPUT_DEVICE_ID,
   TapBpmTracker,
-  buildVisualizerSyncFrame,
+  buildMicVisualizerSyncFrame,
   describeAudioInputError,
   normalizeAudioSensitivity,
 } from './lib/audioReactive';
@@ -790,7 +790,7 @@ function VJexaStudio() {
       const spectrum = audio.sampleSpectrum();
       setAudioEnergy(spectrum.energy);
       engine.setAudioPulse(spectrum.energy);
-      engine.setMicVisualizerFrame(buildVisualizerSyncFrame(spectrum));
+      engine.setMicVisualizerFrame(buildMicVisualizerSyncFrame(spectrum));
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -2649,6 +2649,22 @@ function VJexaStudio() {
     () => layers.find((l) => l.id === selectedLayerId) ?? null,
     [layers, selectedLayerId]
   );
+
+  // Keep live mic analyser smoothing in sync with the selected Live Visualizer layer
+  useEffect(() => {
+    if (
+      selectedLayer?.mediaType === 'audio' &&
+      selectedLayer.visualizerConfig?.source === 'mic'
+    ) {
+      audioReactRef.current.setSmoothing(selectedLayer.visualizerConfig.smoothing);
+    }
+  }, [
+    selectedLayer?.id,
+    selectedLayer?.mediaType,
+    selectedLayer?.visualizerConfig?.source,
+    selectedLayer?.visualizerConfig?.smoothing,
+    audioReactOn,
+  ]);
 
   const isDirty = useMemo(
     () =>
@@ -6846,6 +6862,9 @@ function VJexaStudio() {
                         onChangeName={(name) => engine.updateLayer(selectedLayer.id, { name })}
                         onChangeConfig={(config) => {
                           engine.updateLayer(selectedLayer.id, { visualizerConfig: config });
+                          if (config.source === 'mic') {
+                            audioReactRef.current.setSmoothing(config.smoothing);
+                          }
                           if (selectedLayer.clipId) {
                             setDecks((prev) =>
                               prev.map((d) => ({

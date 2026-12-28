@@ -49,7 +49,7 @@ Only official VJexa release binaries compiled directly from this public reposito
 
 ## 4. Build Provenance & Pipeline Integrity
 
-- **CI/CD System:** All signed binaries are built exclusively on GitHub-hosted `windows-latest` runners via the public workflow [`.github/workflows/build.yml`](./.github/workflows/build.yml).
+- **CI/CD System:** All SignPath-submitted binaries (Setup, MSI, and Portable) are built exclusively on GitHub-hosted `windows-latest` runners via the public workflow [`.github/workflows/build.yml`](./.github/workflows/build.yml) (**Windows Desktop**). Microsoft Store `.msix` packages are built separately via [`.github/workflows/store-msix.yml`](./.github/workflows/store-msix.yml) (**Microsoft Store**) and signed by Microsoft Store upon publication.
 - **Origin Verification:** The SignPath GitHub App verifies that every submitted artifact (`VJexa-Unsigned`) originates directly from an unmodified GitHub Actions run in `hamzakarkich/VJexa`.
 - **Approval Gate:** Signing requests are submitted only for official release branches/tags (`main` rolling `stable` and `v*.*.*` release tags) when SignPath secrets/variables are configured, and remain subject to SignPath policy approval.
 - **Integrity Verification:** After signing completes, CI verifies the Authenticode signature (`Get-AuthenticodeSignature`) and regenerates `SHA256SUMS.txt` from the final signed files. When Tauri updater signing is also enabled, `.sig` files and `latest.json` are generated from the signed installers.
