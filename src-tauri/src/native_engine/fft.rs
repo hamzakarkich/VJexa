@@ -16,6 +16,32 @@ pub const DEFAULT_BIN_COUNT: usize = 64;
 /// Default waveform preview sample count matching frontend `VisualizerSyncFrame`.
 pub const DEFAULT_WAVE_COUNT: usize = 64;
 
+/// Decibel floor mapped to bin value `0` (calibrated for real music below Web Audio's -100 dB hiss floor).
+pub const VISUALIZER_MIN_DB: f32 = -85.0;
+
+/// Decibel ceiling mapped to bin value `255` (gives punchy kicks while keeping mids/highs dynamic).
+pub const VISUALIZER_MAX_DB: f32 = -18.0;
+
+/// Lowest musical band center frequency (Hz), skipping DC bin `k == 0`.
+pub const LOG_BAND_MIN_HZ: f32 = 30.0;
+
+/// Highest musical band edge frequency (Hz), clamped to `<= 0.96 * Nyquist`.
+pub const LOG_BAND_MAX_HZ: f32 = 18_000.0;
+
+/// Gentle psychoacoustic high-frequency tilt compensation (dB) at the top band.
+/// Applied only above the noise floor so silence never produces phantom bars.
+pub const HIGH_FREQ_TILT_MAX_DB: f32 = 6.0;
+
+/// Linear magnitude threshold below which a bin is treated as exact silence.
+const SILENCE_MAG_EPS: f32 = 1e-6;
+
+/// Fast attack smoothing weight (previous-frame share) for snappy beat transients.
+/// Reaches 78% of a peak on frame 1 and 95% on frame 2.
+const ATTACK_PREV_WEIGHT: f32 = 0.22;
+
+/// Default decay smoothing matching `AnalyserNode.smoothingTimeConstant = 0.72`.
+const DEFAULT_DECAY_SMOOTHING: f32 = 0.72;
+
 /// Result of a single FFT + beat analysis frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BeatAnalysis {
@@ -29,9 +55,9 @@ pub struct BeatAnalysis {
 
 /// Zero-allocation real-time audio spectrum analyzer and onset/beat detector.
 ///
-/// Precomputes bit-reversal indices, twiddle factors, and Hann window weights
-/// once at construction so `process_into` performs zero heap allocations and
-/// zero trigonometric calls per audio callback.
+/// Precomputes bit-reversal indices, twiddle factors, Hann window weights, and
+/// logarithmic musical band boundaries once at construction so `process_into`
+/// performs zero heap allocations and zero trigonometric calls per audio callback.
 pub struct RealtimeFftAnalyzer {
     fft_size: usize,
     log2_n: usize,
@@ -45,6 +71,10 @@ pub struct RealtimeFftAnalyzer {
     bit_rev: Box<[usize]>,
     twiddle_cos: Box<[f32]>,
     twiddle_sin: Box<[f32]>,
+    band_lo: Box<[usize]>,
+    band_hi: Box<[usize]>,
+    band_k_float: Box<[f32]>,
+    band_tilt_db: Box<[f32]>,
     re: Box<[f32]>,
     im: Box<[f32]>,
     prev_mag: Box<[f32]>,
@@ -109,23 +139,64 @@ impl RealtimeFftAnalyzer {
             twiddle_sin[k] = angle.sin();
         }
 
+        // Precompute logarithmic musical frequency bands (30 Hz .. min(18 kHz, 0.96*Nyquist)).
+        // Skipping DC bin `k == 0` keeps DC offsets from polluting bar 0.
+        let bin_count = DEFAULT_BIN_COUNT;
+        let hz_per_bin = sr / n as f32;
+        let nyquist = sr * 0.5;
+        let max_freq = LOG_BAND_MAX_HZ.min(nyquist * 0.96).max(LOG_BAND_MIN_HZ * 2.0);
+        let min_freq = LOG_BAND_MIN_HZ.min(max_freq * 0.5).max(hz_per_bin * 0.5);
+        let freq_ratio = max_freq / min_freq;
+        let max_bin_idx = half_n.saturating_sub(1).max(1);
+
+        let mut band_lo = vec![1usize; bin_count];
+        let mut band_hi = vec![2usize; bin_count];
+        let mut band_k_float = vec![1.0f32; bin_count];
+        let mut band_tilt_db = vec![0.0f32; bin_count];
+
+        for bi in 0..bin_count {
+            let t0 = bi as f32 / bin_count as f32;
+            let t1 = (bi + 1) as f32 / bin_count as f32;
+            let t_mid = (t0 + t1) * 0.5;
+            let f0 = min_freq * freq_ratio.powf(t0);
+            let f1 = min_freq * freq_ratio.powf(t1);
+            let f_mid = min_freq * freq_ratio.powf(t_mid);
+
+            let k_mid = (f_mid / hz_per_bin).clamp(1.0, max_bin_idx as f32);
+            let lo = (f0 / hz_per_bin).floor().max(1.0).min(max_bin_idx as f32) as usize;
+            let hi = (f1 / hz_per_bin)
+                .ceil()
+                .max((lo + 1) as f32)
+                .min(half_n as f32) as usize;
+
+            band_lo[bi] = lo;
+            band_hi[bi] = hi.max(lo + 1).min(half_n);
+            band_k_float[bi] = k_mid;
+            // Smooth linear-in-log-frequency tilt: +0 dB at bass -> +HIGH_FREQ_TILT_MAX_DB at top.
+            band_tilt_db[bi] = HIGH_FREQ_TILT_MAX_DB * t_mid;
+        }
+
         Self {
             fft_size: n,
             log2_n,
             half_n,
             sample_rate_hz: sr,
-            bin_count: DEFAULT_BIN_COUNT,
+            bin_count,
             wave_count: DEFAULT_WAVE_COUNT,
-            smoothing: 0.72,
+            smoothing: DEFAULT_DECAY_SMOOTHING,
             hann: hann.into_boxed_slice(),
             hann_norm,
             bit_rev: bit_rev.into_boxed_slice(),
             twiddle_cos: twiddle_cos.into_boxed_slice(),
             twiddle_sin: twiddle_sin.into_boxed_slice(),
+            band_lo: band_lo.into_boxed_slice(),
+            band_hi: band_hi.into_boxed_slice(),
+            band_k_float: band_k_float.into_boxed_slice(),
+            band_tilt_db: band_tilt_db.into_boxed_slice(),
             re: vec![0.0f32; n].into_boxed_slice(),
             im: vec![0.0f32; n].into_boxed_slice(),
             prev_mag: vec![0.0f32; half_n].into_boxed_slice(),
-            smooth_bins: vec![0.0f32; DEFAULT_BIN_COUNT].into_boxed_slice(),
+            smooth_bins: vec![0.0f32; bin_count].into_boxed_slice(),
             bass_smooth: 0.0,
             mid_smooth: 0.0,
             high_smooth: 0.0,
@@ -145,7 +216,7 @@ impl RealtimeFftAnalyzer {
         self.smoothing = if smoothing.is_finite() {
             smoothing.clamp(0.0, 0.95)
         } else {
-            0.72
+            DEFAULT_DECAY_SMOOTHING
         };
     }
 
@@ -298,26 +369,51 @@ impl RealtimeFftAnalyzer {
             }
         }
 
-        // Map raw FFT bins into compact 64-bin output with exponential smoothing.
+        // Map raw FFT bins into 64 precomputed logarithmic musical bands using dB scaling,
+        // subtle high-frequency tilt compensation, and fast-attack/smooth-decay ballistics.
         let alpha = self.smoothing;
-        let inv_alpha = 1.0 - alpha;
+        let max_bin_idx = self.half_n.saturating_sub(1);
         for bi in 0..self.bin_count {
-            let lo = (bi * self.half_n) / self.bin_count;
-            let hi = (((bi + 1) * self.half_n) / self.bin_count).max(lo + 1).min(self.half_n);
-            let mut peak = 0.0f32;
-            for k in lo..hi {
-                if self.prev_mag[k] > peak {
-                    peak = self.prev_mag[k];
+            let lo = self.band_lo[bi];
+            let hi = self.band_hi[bi];
+            let mag = if hi <= lo + 1 {
+                // Narrow low-frequency band: interpolate smoothly between adjacent bins
+                // so neighboring bass bars stay distinct instead of duplicating identically.
+                let kf = self.band_k_float[bi];
+                let k0 = (kf.floor() as usize).clamp(1, max_bin_idx);
+                let k1 = (k0 + 1).min(max_bin_idx);
+                let frac = (kf - k0 as f32).clamp(0.0, 1.0);
+                let interp = self.prev_mag[k0] + (self.prev_mag[k1] - self.prev_mag[k0]) * frac;
+                self.prev_mag[lo].max(interp)
+            } else {
+                let mut peak = 0.0f32;
+                for k in lo..hi {
+                    if self.prev_mag[k] > peak {
+                        peak = self.prev_mag[k];
+                    }
                 }
-            }
-            let smoothed = self.smooth_bins[bi] * alpha + peak * inv_alpha;
+                peak
+            };
+            let db_norm = mag_to_db_norm(mag, self.band_tilt_db[bi]);
+            let smoothed = smooth_band(self.smooth_bins[bi], db_norm, alpha);
             self.smooth_bins[bi] = smoothed;
             out.bins[bi] = (smoothed * 255.0).round().clamp(0.0, 255.0) as u8;
         }
 
-        let bass_raw = if bass_cnt > 0 { bass_sum / bass_cnt as f32 } else { 0.0 };
-        let mid_raw = if mid_cnt > 0 { mid_sum / mid_cnt as f32 } else { 0.0 };
-        let high_raw = if high_cnt > 0 { high_sum / high_cnt as f32 } else { 0.0 };
+        // Convert bass/mid/high linear averages to dB-normalized 0.0..=1.0 range matching
+        // Web Audio `computeFrequencyBands` energy so `audioMod` effects stay punchy on real music.
+        let bass_raw = mag_to_db_norm(
+            if bass_cnt > 0 { bass_sum / bass_cnt as f32 } else { 0.0 },
+            0.5,
+        );
+        let mid_raw = mag_to_db_norm(
+            if mid_cnt > 0 { mid_sum / mid_cnt as f32 } else { 0.0 },
+            3.0,
+        );
+        let high_raw = mag_to_db_norm(
+            if high_cnt > 0 { high_sum / high_cnt as f32 } else { 0.0 },
+            5.0,
+        );
 
         // Attack quickly and decay smoothly so visual reactivity feels tight.
         self.bass_smooth = smooth_band(self.bass_smooth, bass_raw, alpha);
@@ -385,14 +481,38 @@ fn sanitize_sample(s: f32) -> f32 {
     }
 }
 
+/// Maps a linear normalized FFT magnitude (`0.0..=1.0`) to a dB-scaled normalized
+/// value (`0.0..=1.0`) matching `AnalyserNode.getByteFrequencyData()` musical dynamics.
+/// Tilt compensation is applied only when above `VISUALIZER_MIN_DB` so silence stays zero.
+#[inline]
+fn mag_to_db_norm(mag: f32, tilt_db: f32) -> f32 {
+    if !mag.is_finite() || mag <= SILENCE_MAG_EPS {
+        return 0.0;
+    }
+    let db = 20.0 * mag.max(SILENCE_MAG_EPS).log10();
+    if !db.is_finite() || db <= VISUALIZER_MIN_DB {
+        return 0.0;
+    }
+    let safe_tilt = if tilt_db.is_finite() { tilt_db } else { 0.0 };
+    let compensated = db + safe_tilt;
+    ((compensated - VISUALIZER_MIN_DB) / (VISUALIZER_MAX_DB - VISUALIZER_MIN_DB)).clamp(0.0, 1.0)
+}
+
 #[inline]
 fn smooth_band(prev: f32, next: f32, smoothing: f32) -> f32 {
+    let safe_prev = if prev.is_finite() { prev.clamp(0.0, 1.0) } else { 0.0 };
     let clamped = if next.is_finite() { next.clamp(0.0, 1.0) } else { 0.0 };
-    if clamped >= prev {
+    let result = if clamped >= safe_prev {
         // Fast attack for crisp kicks/transients.
-        prev * 0.25 + clamped * 0.75
+        safe_prev * ATTACK_PREV_WEIGHT + clamped * (1.0 - ATTACK_PREV_WEIGHT)
     } else {
-        prev * smoothing + clamped * (1.0 - smoothing)
+        // Smooth decay matching AnalyserNode smoothingTimeConstant feel.
+        safe_prev * smoothing + clamped * (1.0 - smoothing)
+    };
+    if clamped == 0.0 && result < (0.5 / 255.0) {
+        0.0
+    } else {
+        result.clamp(0.0, 1.0)
     }
 }
 
@@ -514,5 +634,96 @@ mod tests {
         assert_eq!(out.wave.as_ptr(), wave_ptr);
         assert_eq!(out.bins.capacity(), bins_cap);
         assert_eq!(out.wave.capacity(), wave_cap);
+    }
+
+    #[test]
+    fn multi_band_signal_lights_low_mid_and_high_bins_logarithmically() {
+        let sr = 48_000u32;
+        let n = 1024usize;
+        // Realistic music-like mixture: strong 80 Hz bass + quieter 1 kHz mid (-24 dB)
+        // + quiet 6 kHz high (-30 dB). Linear scaling used to collapse mid/high to 0-4.
+        let mid_amp = 10.0f32.powf(-24.0 / 20.0); // ~0.063
+        let high_amp = 10.0f32.powf(-30.0 / 20.0); // ~0.0316
+        let signal: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.7 * (TAU * 80.0 * t).sin()
+                    + mid_amp * (TAU * 1_000.0 * t).sin()
+                    + high_amp * (TAU * 6_000.0 * t).sin()
+            })
+            .collect();
+
+        let mut fft = RealtimeFftAnalyzer::new(sr, n);
+        fft.set_smoothing(0.0);
+        let (frame, _) = fft.process(&signal);
+
+        let low_peak = frame.bins[..20].iter().copied().max().unwrap_or(0);
+        let mid_peak = frame.bins[28..44].iter().copied().max().unwrap_or(0);
+        let high_peak = frame.bins[46..].iter().copied().max().unwrap_or(0);
+        assert!(low_peak > 180, "expected strong low peak, got {low_peak}");
+        assert!(mid_peak > 140, "expected lively mid peak (-24 dB), got {mid_peak}");
+        assert!(high_peak > 120, "expected lively high peak (-30 dB), got {high_peak}");
+        assert!(frame.bass > 0.2 && frame.mid > 0.1 && frame.high > 0.05);
+    }
+
+    #[test]
+    fn fast_attack_and_smooth_decay_ballistics_match_spec() {
+        let mut fft = RealtimeFftAnalyzer::new(48_000, 512);
+        fft.set_smoothing(0.72);
+        let tone: Vec<f32> = (0..512)
+            .map(|i| 0.8 * (TAU * 187.5 * i as f32 / 48_000.0).sin())
+            .collect();
+        let silence = vec![0.0f32; 512];
+
+        let (attack_frame, _) = fft.process(&tone);
+        let attack_peak = attack_frame.bins.iter().copied().max().unwrap_or(0);
+        assert!(
+            attack_peak >= 190,
+            "fast attack should snap high on frame 1, got {attack_peak}"
+        );
+
+        let (decay_1, _) = fft.process(&silence);
+        let decay_peak_1 = decay_1.bins.iter().copied().max().unwrap_or(0);
+        assert!(
+            decay_peak_1 > 0 && decay_peak_1 < attack_peak,
+            "decay frame 1 should fall smoothly (attack={attack_peak}, decay1={decay_peak_1})"
+        );
+
+        let mut last = decay_peak_1;
+        for _ in 0..40 {
+            let (f, _) = fft.process(&silence);
+            last = f.bins.iter().copied().max().unwrap_or(0);
+        }
+        assert_eq!(last, 0, "silence should eventually settle cleanly to exact zero");
+    }
+
+    #[test]
+    fn full_scale_tone_clamps_cleanly_without_nan_or_inf() {
+        let sr = 48_000u32;
+        let n = 1024usize;
+        let full: Vec<f32> = (0..n)
+            .map(|i| (TAU * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut fft = RealtimeFftAnalyzer::new(sr, n);
+        let (frame, beat) = fft.process(&full);
+        assert!(frame.bins.iter().all(|&b| b <= 255));
+        assert!(frame.bass.is_finite() && (0.0..=1.0).contains(&frame.bass));
+        assert!(frame.mid.is_finite() && (0.0..=1.0).contains(&frame.mid));
+        assert!(frame.high.is_finite() && (0.0..=1.0).contains(&frame.high));
+        assert!(beat.spectral_flux.is_finite() && beat.beat_strength.is_finite());
+    }
+
+    #[test]
+    fn log_band_table_is_monotonic_skips_dc_and_spans_musical_range() {
+        let fft = RealtimeFftAnalyzer::new(48_000, 1024);
+        assert_eq!(fft.band_lo.len(), DEFAULT_BIN_COUNT);
+        assert!(fft.band_lo[0] >= 1, "DC bin 0 must be excluded from band 0");
+        for i in 1..DEFAULT_BIN_COUNT {
+            assert!(fft.band_lo[i] >= fft.band_lo[i - 1]);
+            assert!(fft.band_hi[i] >= fft.band_lo[i] + 1);
+            assert!(fft.band_hi[i] <= fft.half_n);
+            assert!(fft.band_k_float[i] >= fft.band_k_float[i - 1]);
+        }
+        assert!(fft.band_k_float[DEFAULT_BIN_COUNT - 1] > fft.half_n as f32 * 0.5);
     }
 }

@@ -298,6 +298,7 @@ export interface NativeRendererDiagnostics {
   presentedFrames: number;
   presentedFps: number;
   decoderFps: number;
+  compositeDrawMs?: number;
   clockDriftMs: number;
   droppedLateFrames: number;
   deviceLostRecoveries: number;

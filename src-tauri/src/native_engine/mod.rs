@@ -740,7 +740,9 @@ impl NativeEngineManager {
         Self::reconcile_hw_fallback_if_needed(&mut guard, &st);
         if let Some(decoder) = guard.decoder.as_ref() {
             let ds = decoder.status();
-            st.decoder_fps = ds.decoder_fps;
+            if st.decoder_fps <= 0.0 && ds.decoder_fps > 0.0 {
+                st.decoder_fps = ds.decoder_fps;
+            }
             if st.last_frame_format.is_none() {
                 st.last_frame_format = ds.active_pixel_format;
             }

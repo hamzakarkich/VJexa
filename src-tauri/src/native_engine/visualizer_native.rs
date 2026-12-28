@@ -288,15 +288,31 @@ pub fn lerp_color(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Samples a scaled FFT magnitude in `[0, 1]` from the lower 78% of bins.
+/// Samples a scaled FFT magnitude in `[0, 1]`.
+/// - For 64-bin native log-spaced FFT frames (`30 Hz .. 18 kHz`), uses 100% of bins
+///   and peak-pools neighboring bins so hi-hats and narrow synth peaks never vanish.
+/// - For compact linear Web Audio frames (`<= 32` bins), trims to the lower 78%.
 pub fn read_scaled_bin(bins: &[u8], index: usize, total: usize, sensitivity: f32) -> f32 {
     if bins.is_empty() || !sensitivity.is_finite() {
         return 0.0;
     }
-    let usable = ((bins.len() as f32 * USABLE_FFT_BIN_RATIO).floor() as usize).max(1);
+    let usable = if bins.len() >= 64 {
+        bins.len()
+    } else {
+        ((bins.len() as f32 * USABLE_FFT_BIN_RATIO).floor() as usize).max(1)
+    };
     let denom = total.max(1);
-    let pos = (((index as f64 / denom as f64) * usable as f64).floor() as usize).min(usable - 1);
-    ((bins[pos] as f32 / 255.0) * sensitivity).clamp(0.0, 1.0)
+    let start = (((index as f64 / denom as f64) * usable as f64).floor() as usize).min(usable - 1);
+    let end = ((((index + 1) as f64 / denom as f64) * usable as f64).ceil() as usize)
+        .max(start + 1)
+        .min(usable);
+    let mut peak = 0u8;
+    for &b in &bins[start..end] {
+        if b > peak {
+            peak = b;
+        }
+    }
+    ((peak as f32 / 255.0) * sensitivity).clamp(0.0, 1.0)
 }
 
 /// Samples a centered waveform offset in `[-1, 1]` from unsigned 8-bit PCM bytes.

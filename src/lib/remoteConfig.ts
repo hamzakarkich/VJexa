@@ -234,6 +234,31 @@ export function validateRemoteConfig(input: unknown): RemoteConfig | null {
   };
 }
 
+/**
+ * Extracts a target release semver (e.g. "0.2.135") from a release/update announcement
+ * so the client never advertises an update to its own or an older version.
+ * Returns null for non-release/general announcements.
+ */
+export function extractAnnouncementTargetVersion(
+  announcement: RemoteAnnouncement
+): string | null {
+  const idMatch = announcement.id.match(/^vjexa-(\d+)-(\d+)-(\d+)(?:-(?:release|update))?$/i);
+  if (idMatch) {
+    const candidate = `${idMatch[1]}.${idMatch[2]}.${idMatch[3]}`;
+    return parseSemver(candidate) ? candidate : null;
+  }
+  const titleVer = announcement.title.match(/\b(?:vjexa\s+)?v?(\d+\.\d+\.\d+)\b/i);
+  if (!titleVer?.[1] || !parseSemver(titleVer[1])) {
+    return null;
+  }
+  const combined = `${announcement.title} ${announcement.message} ${announcement.linkLabel ?? ''}`;
+  const looksLikeUpdateNotice =
+    /\b(update|release|available|upgrade)\b/i.test(combined) ||
+    /\b(release|update)\b/i.test(announcement.id) ||
+    Boolean(announcement.linkUrl && /\/releases\b/i.test(announcement.linkUrl));
+  return looksLikeUpdateNotice ? titleVer[1] : null;
+}
+
 export function filterActiveAnnouncements(
   config: RemoteConfig | null,
   currentVersion: string,
@@ -241,11 +266,18 @@ export function filterActiveAnnouncements(
 ): RemoteAnnouncement[] {
   if (!config) return [];
   const dismissed = new Set(dismissedIds);
+  const currentValid = parseSemver(currentVersion) !== null;
   return config.announcements.filter((a) => {
     if (!a.active) return false;
     if (dismissed.has(a.id) && a.severity !== 'maintenance') return false;
     if (a.minVersion && compareSemver(currentVersion, a.minVersion) < 0) return false;
     if (a.maxVersion && compareSemver(currentVersion, a.maxVersion) > 0) return false;
+    if (currentValid) {
+      const targetVersion = extractAnnouncementTargetVersion(a);
+      if (targetVersion && compareSemver(targetVersion, currentVersion) <= 0) {
+        return false;
+      }
+    }
     return true;
   });
 }

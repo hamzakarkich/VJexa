@@ -23,6 +23,7 @@ import type {
   EngineMetrics,
   FfmpegInstallProgress,
   GridSize,
+  NativeRendererDiagnostics,
   OutputEngineMode,
   OutputSettings,
   PerformanceMode,
@@ -73,6 +74,38 @@ import { MobileRemoteTab } from './MobileRemoteTab';
 import { DialogFrame } from './ui/DialogFrame';
 
 type SettingsTabId = 'output' | 'shortcuts' | 'preferences' | 'engine' | 'remote' | 'updates';
+
+export function formatNativeHwDecodeLabel(nr: NativeRendererDiagnostics): string {
+  if (nr.hwDecodeVerified) {
+    return `Verified (${nr.hwActiveSources ?? 0} active)`;
+  }
+  if (nr.activeVideoBackend === 'd3d11va-mf' && (nr.hwActiveSources ?? 0) === 0) {
+    return 'Idle (HW ready)';
+  }
+  if (nr.activeVideoBackend === 'hap') {
+    return 'HAP GPU';
+  }
+  return 'Not verified / FFmpeg';
+}
+
+export function formatNativeVideoPipelineLabel(nr: NativeRendererDiagnostics): string {
+  const base = nr.activeVideoBackend ?? 'unknown';
+  const dims =
+    (nr.decodedWidth ?? 0) > 0 && (nr.decodedHeight ?? 0) > 0
+      ? ` ${nr.decodedWidth}x${nr.decodedHeight}`
+      : '';
+  const surface =
+    (nr.surfaceWidth ?? 0) > 0 &&
+    (nr.surfaceHeight ?? 0) > 0 &&
+    (nr.surfaceWidth !== nr.decodedWidth || nr.surfaceHeight !== nr.decodedHeight)
+      ? ` (surface ${nr.surfaceWidth}x${nr.surfaceHeight})`
+      : '';
+  const details = `${base}${dims}${surface}`;
+  if (base === 'd3d11va-mf' && !nr.hwDecodeVerified && (nr.hwActiveSources ?? 0) === 0) {
+    return `Idle (last: ${details})`;
+  }
+  return details;
+}
 
 function formatCompositorBackend(backend: CompositorBackend): string {
   switch (backend) {
@@ -1478,9 +1511,7 @@ export function SettingsDialog({
                 <div>
                   HW decode:{' '}
                   <span className="text-vj-text">
-                    {capabilities.nativeRenderer.hwDecodeVerified
-                      ? `Verified (${capabilities.nativeRenderer.hwActiveSources ?? 0} active)`
-                      : 'Not verified / FFmpeg'}
+                    {formatNativeHwDecodeLabel(capabilities.nativeRenderer)}
                   </span>
                 </div>
                 {(capabilities.nativeRenderer.activeVideoBackend ||
@@ -1488,19 +1519,7 @@ export function SettingsDialog({
                   <div>
                     Video pipeline:{' '}
                     <span className="text-vj-text">
-                      {capabilities.nativeRenderer.activeVideoBackend ?? 'unknown'}
-                      {(capabilities.nativeRenderer.decodedWidth ?? 0) > 0 &&
-                      (capabilities.nativeRenderer.decodedHeight ?? 0) > 0
-                        ? ` ${capabilities.nativeRenderer.decodedWidth}x${capabilities.nativeRenderer.decodedHeight}`
-                        : ''}
-                      {(capabilities.nativeRenderer.surfaceWidth ?? 0) > 0 &&
-                      (capabilities.nativeRenderer.surfaceHeight ?? 0) > 0 &&
-                      (capabilities.nativeRenderer.surfaceWidth !==
-                        capabilities.nativeRenderer.decodedWidth ||
-                        capabilities.nativeRenderer.surfaceHeight !==
-                          capabilities.nativeRenderer.decodedHeight)
-                        ? ` (surface ${capabilities.nativeRenderer.surfaceWidth}x${capabilities.nativeRenderer.surfaceHeight})`
-                        : ''}
+                      {formatNativeVideoPipelineLabel(capabilities.nativeRenderer)}
                     </span>
                   </div>
                 )}
@@ -1538,7 +1557,12 @@ export function SettingsDialog({
               <div>
                 Composite draw:{' '}
                 <span className="text-vj-primary-text">
-                  {liveMetrics.lastRenderMs.toFixed(2)} ms
+                  {(liveMetrics.compositorBackend === 'd3d11' &&
+                  capabilities?.nativeRenderer?.compositeDrawMs != null
+                    ? capabilities.nativeRenderer.compositeDrawMs
+                    : liveMetrics.lastRenderMs
+                  ).toFixed(2)}{' '}
+                  ms
                 </span>
               </div>
               <div>

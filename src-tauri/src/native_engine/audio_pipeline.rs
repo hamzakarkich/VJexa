@@ -137,6 +137,11 @@ impl NativeAudioVisualizerPipeline {
         self.last_beat
     }
 
+    /// Configured FFT window size in stereo frames.
+    pub fn fft_size(&self) -> usize {
+        self.fft.fft_size()
+    }
+
     /// Produces GPU-ready `VisualizerQuadInstance` draw batches directly from the
     /// latest analyzed FFT frame without allocating intermediate frames.
     pub fn build_draw_batch(

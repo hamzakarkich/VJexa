@@ -9,8 +9,12 @@ import {
   saveLocalPreferences,
 } from '../src/lib/media';
 import { resolvePreviewConfig } from '../src/lib/performance';
+import {
+  formatNativeHwDecodeLabel,
+  formatNativeVideoPipelineLabel,
+} from '../src/components/SettingsDialog';
 import { nativeSavePreferences, nativeSetOutputAlwaysOnTop } from '../src/lib/tauriBridge';
-import type { OutputSettings } from '../src/types';
+import type { NativeRendererDiagnostics, OutputSettings } from '../src/types';
 
 function readProjectFile(relPath: string): string {
   return readFileSync(resolve(process.cwd(), relPath), 'utf8');
@@ -312,4 +316,66 @@ describe('Settings wiring invariants (React & Rust)', () => {
     expect(app).toContain('engine.syncAuthoritativeAudioPosition(');
     expect(app).toContain('ok = await nativeSetComputeMode(nextMode);');
   });
+
+  it('displays honest idle vs active HW decode labels and wires rolling FPS + compositeDrawMs telemetry', () => {
+    const baseDiag: NativeRendererDiagnostics = {
+      d3d11Compiled: true,
+      deviceCreated: true,
+      adapterName: 'NVIDIA GeForce RTX 3050 Ti',
+      gpuClass: 'dedicated-nvidia',
+      isHardwareAdapter: true,
+      nv12SrvSupported: true,
+      swapchainActive: true,
+      outputHwndActive: false,
+      width: 1920,
+      height: 1080,
+      presentedFrames: 1000,
+      presentedFps: 60,
+      decoderFps: 60,
+      compositeDrawMs: 0.42,
+      clockDriftMs: 0,
+      droppedLateFrames: 0,
+      deviceLostRecoveries: 0,
+      lastFrameFormat: 'Nv12',
+      hwDecodeVerified: true,
+      hwActiveSources: 1,
+      activeVideoBackend: 'd3d11va-mf',
+      decodedWidth: 1920,
+      decodedHeight: 1080,
+      surfaceWidth: 1920,
+      surfaceHeight: 1088,
+      lastError: null,
+    };
+
+    expect(formatNativeHwDecodeLabel(baseDiag)).toBe('Verified (1 active)');
+    expect(formatNativeVideoPipelineLabel(baseDiag)).toBe('d3d11va-mf 1920x1080 (surface 1920x1088)');
+
+    const idleHw: NativeRendererDiagnostics = {
+      ...baseDiag,
+      hwDecodeVerified: false,
+      hwActiveSources: 0,
+    };
+    expect(formatNativeHwDecodeLabel(idleHw)).toBe('Idle (HW ready)');
+    expect(formatNativeVideoPipelineLabel(idleHw)).toBe(
+      'Idle (last: d3d11va-mf 1920x1080 (surface 1920x1088))'
+    );
+
+    const ffmpegActive: NativeRendererDiagnostics = {
+      ...baseDiag,
+      hwDecodeVerified: false,
+      hwActiveSources: 0,
+      activeVideoBackend: 'ffmpeg',
+      surfaceWidth: 1920,
+      surfaceHeight: 1080,
+    };
+    expect(formatNativeHwDecodeLabel(ffmpegActive)).toBe('Not verified / FFmpeg');
+    expect(formatNativeVideoPipelineLabel(ffmpegActive)).toBe('ffmpeg 1920x1080');
+
+    const backendRs = readProjectFile('src-tauri/src/native_engine/d3d11_backend.rs');
+    expect(backendRs).toContain('pub struct RollingFpsCounter');
+    expect(backendRs).toContain('pub composite_draw_ms: f64');
+    const modRs = readProjectFile('src-tauri/src/native_engine/mod.rs');
+    expect(modRs).toContain('if st.decoder_fps <= 0.0 && ds.decoder_fps > 0.0');
+  });
 });
+

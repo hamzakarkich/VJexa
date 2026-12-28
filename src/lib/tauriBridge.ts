@@ -178,6 +178,7 @@ interface RawNativeRendererStatus {
   presented_frames: number;
   presented_fps?: number;
   decoder_fps?: number;
+  composite_draw_ms?: number;
   clock_drift_ms?: number;
   dropped_late_frames: number;
   device_lost_recoveries: number;
@@ -222,6 +223,7 @@ function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDi
     presentedFrames: raw.presented_frames ?? 0,
     presentedFps: raw.presented_fps ?? 0,
     decoderFps: raw.decoder_fps ?? 0,
+    compositeDrawMs: raw.composite_draw_ms ?? 0,
     clockDriftMs: raw.clock_drift_ms ?? 0,
     droppedLateFrames: raw.dropped_late_frames ?? 0,
     deviceLostRecoveries: raw.device_lost_recoveries ?? 0,

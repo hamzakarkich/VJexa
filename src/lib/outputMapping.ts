@@ -547,3 +547,60 @@ export function buildSoftEdgeCssMask(
   return layers.join(', ');
 }
 
+export interface PreviewOutputMappingState {
+  applyCssMapping: boolean;
+  activeSlices: OutputSliceConfig[] | null;
+  singleSlice: OutputSliceConfig | null;
+  mappingTransform: string | null;
+  softEdgeMask: string | null;
+  showTestPattern: boolean;
+}
+
+/**
+ * Resolves live Output Mapping CSS presentation for Preview Monitor.
+ *
+ * STRICT ZERO DOUBLE-WARP GUARD: When `nativeSurfaceOwning` is true (either the
+ * Phase 2 DXGI child HWND or the D3D11 Preview Mirror is actively displaying the
+ * post-warp GPU frame), CSS warp, soft-edge mask, and Test Grid overlay are all
+ * suppressed so Output Mapping is never applied twice.
+ */
+export function resolvePreviewOutputMappingState(
+  outputMapping: Partial<OutputMappingConfig> | null | undefined,
+  widthPx: number,
+  heightPx: number,
+  nativeSurfaceOwning: boolean
+): PreviewOutputMappingState {
+  if (nativeSurfaceOwning || !outputMapping?.enabled) {
+    return {
+      applyCssMapping: false,
+      activeSlices: null,
+      singleSlice: null,
+      mappingTransform: null,
+      softEdgeMask: null,
+      showTestPattern: false,
+    };
+  }
+  const normalized = normalizeOutputMapping(outputMapping);
+  const activeSlices =
+    normalized.slices && normalized.slices.length > 0
+      ? normalized.slices.filter((s) => s.enabled && !s.bypass)
+      : null;
+  const singleSlice = activeSlices && activeSlices.length === 1 ? activeSlices[0] : null;
+  const mappingTransform = singleSlice
+    ? buildSliceCssMatrix3d(singleSlice, widthPx, heightPx)
+    : buildCssMatrix3d(normalized, widthPx, heightPx);
+  const softEdgeMask = buildSoftEdgeCssMask(normalized, singleSlice);
+  const showTestPattern = Boolean(normalized.testPattern);
+  const applyCssMapping = Boolean(
+    mappingTransform || softEdgeMask || showTestPattern || (activeSlices && activeSlices.length > 1)
+  );
+  return {
+    applyCssMapping,
+    activeSlices,
+    singleSlice,
+    mappingTransform,
+    softEdgeMask,
+    showTestPattern,
+  };
+}
+

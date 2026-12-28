@@ -115,7 +115,7 @@ cargo test
 ## Known Limitations
 
 - Rust compilation, Windows installer packaging, multi-monitor hardware placement, and physical 4× 1080p60 GPU soak testing require Windows hardware or the GitHub Actions `windows-latest` runner.
-- `src-tauri/Cargo.lock` is not yet committed in the repository (CI currently uploads an updated `Cargo-lock-updated` artifact when needed).
+- `src-tauri/Cargo.lock` is not yet committed in the repository (CI currently uploads an updated `Cargo-Lock-Updated` artifact when needed).
 - Live camera layers, animated `.gif` images, and non-local/URL-only streams render via the WebView2 fallback path rather than native D3D11.
 - In browser preview mode, `blob:` object URLs do not persist across reloads (native desktop mode persists absolute disk paths).
 - SignPath Foundation Authenticode signing is currently pending approval.

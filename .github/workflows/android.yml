@@ -1,4 +1,4 @@
-name: Build and Sign Android App (APK & AAB)
+name: Android App
 
 on:
   push:
@@ -32,14 +32,14 @@ concurrency:
 
 jobs:
   build-android:
-    name: Build VJexa Android (APK & AAB)
+    name: Build Android Package
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout code
+      - name: Checkout Source
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -61,13 +61,13 @@ jobs:
             fi
           fi
 
-      - name: Install npm dependencies
+      - name: Install Dependencies
         run: |
           set -euo pipefail
           test -f package-lock.json || { echo "ERROR: package-lock.json is required for reproducible Android CI builds."; exit 1; }
           npm ci
 
-      - name: Resolve Android version
+      - name: Resolve Android Version
         id: ver
         run: |
           BASE_VER="$(node -p "require('./package.json').version")"
@@ -82,10 +82,10 @@ jobs:
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "Android versionName=${BUILD_VER} | versionCode=${VERSION_CODE}"
 
-      - name: Type check
+      - name: Type Check
         run: npm run lint
 
-      - name: Build web app
+      - name: Build Frontend
         env:
           BUILD_RUN_NUMBER: ${{ github.run_number }}
         run: |
@@ -95,20 +95,20 @@ jobs:
             VITE_APP_BUILD_NUMBER="${BUILD_RUN_NUMBER}" npm run build
           fi
 
-      - name: Add Android platform
+      - name: Add Android Platform
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
           fi
 
-      - name: Set up JDK 21
+      - name: Setup JDK 21
         uses: actions/setup-java@v5
         with:
           java-version: "21"
           distribution: "zulu"
           cache: "gradle"
 
-      - name: Generate App Icons & Splash Screens
+      - name: Generate Icons and Splash
         run: |
           set -euo pipefail
           SOURCE_LOGO="public/assets/logo.png"
@@ -134,10 +134,10 @@ jobs:
           fi
           echo "Verified ${ICON_COUNT} generated Android launcher icon asset(s)."
 
-      - name: Sync web assets to Android
+      - name: Sync Android Assets
         run: npx cap sync android
 
-      - name: Configure Android Manifest, Version & Bundle
+      - name: Configure Android Bundle
         env:
           BUILD_VER: ${{ steps.ver.outputs.build_ver }}
           VERSION_CODE: ${{ steps.ver.outputs.version_code }}
@@ -145,11 +145,11 @@ jobs:
           node scripts/patch-android.mjs
           node scripts/optimize-android-bundle.mjs
 
-      - name: Make gradlew executable
+      - name: Make Gradlew Executable
         working-directory: android
         run: chmod +x ./gradlew
 
-      - name: Check signing secrets availability
+      - name: Check Signing Secrets
         id: signing
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
@@ -171,17 +171,17 @@ jobs:
             echo "::warning::GOOGLE_PLAY_SERVICE_ACCOUNT_JSON secret missing or empty; skipping Play upload."
           fi
 
-      - name: Build release APK
+      - name: Build Release APK
         if: steps.signing.outputs.can_sign == 'true'
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon
 
-      - name: Build release AAB
+      - name: Build Release AAB
         if: steps.signing.outputs.can_sign == 'true'
         working-directory: android
         run: ./gradlew bundleRelease --no-daemon
 
-      - name: Sign release APK
+      - name: Sign Release APK
         if: steps.signing.outputs.can_sign == 'true'
         id: sign_apk
         uses: r0adkll/sign-android-release@v1
@@ -192,7 +192,7 @@ jobs:
           keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
           keyPassword: ${{ secrets.KEY_PASSWORD }}
 
-      - name: Sign release AAB
+      - name: Sign Release AAB
         if: steps.signing.outputs.can_sign == 'true'
         id: sign_aab
         uses: r0adkll/sign-android-release@v1
@@ -203,12 +203,12 @@ jobs:
           keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
           keyPassword: ${{ secrets.KEY_PASSWORD }}
 
-      - name: Build debug APK
+      - name: Build Debug APK
         if: steps.signing.outputs.can_sign != 'true'
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Prepare Production Artifacts
+      - name: Stage Android Packages
         env:
           CAN_SIGN: ${{ steps.signing.outputs.can_sign }}
           SIGNED_APK: ${{ steps.sign_apk.outputs.signedReleaseFile }}
@@ -233,15 +233,15 @@ jobs:
             ls -lh release-builds/
           fi
 
-      - name: Upload Signed Build Artifacts
+      - name: Upload Android Package
         uses: actions/upload-artifact@v4
         with:
-          name: vjexa
+          name: VJexa-Android
           path: release-builds/
           retention-days: 7
           if-no-files-found: error
 
-      - name: Upload AAB to Google Play (Closed Testing)
+      - name: Upload to Google Play
         if: >-
           steps.signing.outputs.can_sign == 'true' &&
           steps.signing.outputs.has_play_json == 'true' &&
@@ -254,7 +254,7 @@ jobs:
           track: ${{ github.event_name == 'workflow_dispatch' && inputs.play_track || 'alpha' }}
           status: completed
 
-      - name: Attach APK to GitHub release
+      - name: Attach APK to Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
@@ -263,11 +263,12 @@ jobs:
           fail_on_unmatched_files: false
 
   cleanup-old-runs:
+    name: Cleanup Old Runs
     needs: build-android
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - name: Keep only the 2 most recent GitHub Actions runs
+      - name: Prune Old Workflow Runs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

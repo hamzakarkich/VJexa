@@ -1,4 +1,4 @@
-name: VJexa Build & Release
+name: Windows Desktop
 
 on:
   push:
@@ -8,6 +8,7 @@ on:
       - "capacitor.config.ts"
       - "src/components/MobileStudio.tsx"
       - ".github/workflows/android.yml"
+      - ".github/workflows/store-msix.yml"
     tags:
       - "v*.*.*"
   pull_request:
@@ -17,13 +18,8 @@ on:
       - "capacitor.config.ts"
       - "src/components/MobileStudio.tsx"
       - ".github/workflows/android.yml"
+      - ".github/workflows/store-msix.yml"
   workflow_dispatch:
-    inputs:
-      publish_to_store:
-        description: "Also submit the MSIX package to Microsoft Store"
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -35,31 +31,31 @@ concurrency:
 
 jobs:
   verify-web:
-    name: Web Checks & Build
+    name: Web Build
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source
+      - name: Checkout Source
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Install dependencies
+      - name: Install Dependencies
         run: |
           set -euo pipefail
           test -f package-lock.json || { echo "ERROR: package-lock.json is required for reproducible builds."; exit 1; }
           npm ci
 
-      - name: Check version consistency
+      - name: Check Version Consistency
         run: npm run check:version
 
-      - name: Check remote config
+      - name: Check Remote Config
         run: npm run check:remote-config
 
-      - name: Verify tag matches package version and remote config
+      - name: Verify Release Tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
@@ -72,13 +68,13 @@ jobs:
           fi
           EXPECTED_RECOMMENDED_VERSION="${TAG_VERSION}" node scripts/verify-remote-config.mjs
 
-      - name: Type check
+      - name: Type Check
         run: npm run lint
 
-      - name: Run unit tests
+      - name: Run Web Tests
         run: npm test
 
-      - name: Build web app
+      - name: Build Frontend
         env:
           BUILD_RUN_NUMBER: ${{ github.run_number }}
         run: |
@@ -88,7 +84,7 @@ jobs:
             VITE_APP_BUILD_NUMBER="${BUILD_RUN_NUMBER}" npm run build
           fi
 
-      - name: Upload web build
+      - name: Upload Web Build
         uses: actions/upload-artifact@v4
         with:
           name: VJexa-Web
@@ -97,7 +93,7 @@ jobs:
           if-no-files-found: error
 
   windows-tauri:
-    name: Windows App (Setup, MSI & Portable)
+    name: Windows Installers
     needs: verify-web
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
@@ -105,23 +101,23 @@ jobs:
       build_label_ver: ${{ steps.stage.outputs.build_label_ver }}
 
     steps:
-      - name: Checkout source
+      - name: Checkout Source
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Set up Rust
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Rust build
+      - name: Cache Rust Build
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
 
-      - name: Install dependencies
+      - name: Install Dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -131,13 +127,13 @@ jobs:
           npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check version consistency
+      - name: Check Version Consistency
         run: npm run check:version
 
-      - name: Check remote config
+      - name: Check Remote Config
         run: npm run check:remote-config
 
-      - name: Run Rust tests
+      - name: Run Rust Tests
         working-directory: src-tauri
         shell: pwsh
         run: |
@@ -149,28 +145,28 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } else {
               $global:LASTEXITCODE = 0
-              Write-Warning "src-tauri/Cargo.lock is out of sync with Cargo.toml (new dependencies/features added). Running cargo test to refresh it — commit the Cargo-lock-updated artifact to restore --locked CI."
+              Write-Warning "src-tauri/Cargo.lock is out of sync with Cargo.toml (new dependencies/features added). Running cargo test to refresh it — commit the Cargo-Lock-Updated artifact to restore --locked CI."
               "CARGO_LOCK_STALE=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
               cargo test
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           } else {
-            Write-Warning "src-tauri/Cargo.lock is missing — running unlocked Cargo resolution. Commit the Cargo-lock-updated artifact to enable --locked CI."
+            Write-Warning "src-tauri/Cargo.lock is missing — running unlocked Cargo resolution. Commit the Cargo-Lock-Updated artifact to enable --locked CI."
             "CARGO_LOCK_STALE=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
             cargo test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Upload updated Cargo.lock
+      - name: Upload Updated Cargo.lock
         if: env.CARGO_LOCK_STALE == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Cargo-lock-updated
+          name: Cargo-Lock-Updated
           path: src-tauri/Cargo.lock
           retention-days: 3
           if-no-files-found: ignore
 
-      - name: Download and verify FFmpeg
+      - name: Download FFmpeg
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -375,7 +371,7 @@ jobs:
           Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
           Get-ChildItem $destDir | Select-Object Name, Length
 
-      - name: Build Windows installers and portable app
+      - name: Build Windows Installers
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -453,7 +449,7 @@ jobs:
           Set-Content -Path $overridePath -Value $override -Encoding UTF8
           npx @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --config $overridePath
 
-      - name: Stage installers, updater manifest, and checksums
+      - name: Stage Installers and Checksums
         id: stage
         shell: pwsh
         run: |
@@ -549,7 +545,7 @@ jobs:
           Write-Host "=== Actions Artifacts ==="
           Get-ChildItem $rootOut -Recurse -File | Sort-Object FullName | Select-Object FullName, Length
 
-      - name: Check SignPath code signing config
+      - name: Check SignPath Configuration
         shell: pwsh
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -567,7 +563,7 @@ jobs:
             "SIGNPATH_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
           }
 
-      - name: Stage unsigned packages for SignPath
+      - name: Stage Unsigned Packages
         if: env.SIGNPATH_ENABLED == 'true'
         shell: pwsh
         run: |
@@ -581,7 +577,7 @@ jobs:
 
           Get-ChildItem $unsignedDir -File | Sort-Object Name | Select-Object Name, Length
 
-      - name: Upload unsigned packages for SignPath
+      - name: Upload Unsigned Packages
         id: upload-unsigned
         if: env.SIGNPATH_ENABLED == 'true'
         uses: actions/upload-artifact@v4
@@ -591,7 +587,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      - name: Sign Windows packages with SignPath
+      - name: Sign Windows Packages
         if: env.SIGNPATH_ENABLED == 'true'
         uses: signpath/github-action-submit-signing-request@v3
         with:
@@ -604,7 +600,7 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: release-signed
 
-      - name: Verify signed binaries and re-sign updater metadata
+      - name: Verify Signed Packages
         if: env.SIGNPATH_ENABLED == 'true'
         shell: pwsh
         env:
@@ -694,7 +690,7 @@ jobs:
             }
           }
 
-      - name: Upload Setup installer
+      - name: Upload Setup Installer
         uses: actions/upload-artifact@v4
         with:
           name: VJexa-Setup
@@ -702,7 +698,7 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-      - name: Upload MSI installer
+      - name: Upload MSI Installer
         uses: actions/upload-artifact@v4
         with:
           name: VJexa-MSI
@@ -710,7 +706,7 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-      - name: Upload Portable app
+      - name: Upload Portable App
         uses: actions/upload-artifact@v4
         with:
           name: VJexa-Portable
@@ -718,7 +714,7 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-      - name: Upload updater metadata
+      - name: Upload Updater Metadata
         uses: actions/upload-artifact@v4
         with:
           name: VJexa-Updater
@@ -726,453 +722,25 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-  build-msix:
-    name: Microsoft Store Package (MSIX)
-    needs: verify-web
-    if: github.event_name != 'pull_request'
-    runs-on: windows-latest
-    env:
-      CARGO_TERM_COLOR: always
-
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-          key: msix-store
-
-      - name: Install dependencies
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (-not (Test-Path "package-lock.json")) {
-            throw "package-lock.json is required for reproducible MSIX builds."
-          }
-          npm ci
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Resolve MSIX version
-        id: ver
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $raw = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version.Trim()
-          if ($raw -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
-            throw "MSIX packaging requires a strict X.Y.Z version in src-tauri/tauri.conf.json, got '$raw'."
-          }
-          $major = $Matches[1]
-          $minor = $Matches[2]
-          $isTagRelease = "${{ github.ref }}".StartsWith("refs/tags/v")
-          if ($isTagRelease) {
-            $appVersion = $raw
-            $msixVersion = "$raw.0"
-          } else {
-            $runNumber = [int]"${{ github.run_number }}"
-            if ($runNumber -gt 65535) {
-              throw "MSIX build segment exceeded 65535 ($runNumber)."
-            }
-            $appVersion = "$major.$minor.$runNumber"
-            $msixVersion = "$appVersion.0"
-          }
-          Write-Host "Packaging VJexa MSIX app version: $appVersion (MSIX: $msixVersion)"
-          "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "msix_version=$msixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Download and verify FFmpeg
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-          $releaseBase = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
-          $checksumsUrl = "$releaseBase/checksums.sha256"
-          $checksumsPath = Join-Path $env:RUNNER_TEMP "ffmpeg-checksums.sha256"
-          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-lgpl.zip"
-          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
-          $destDir = "src-tauri/resources/ffmpeg"
-
-          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
-          if (Test-Path $destDir) { Remove-Item $destDir -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $extractDir, $destDir | Out-Null
-
-          function Select-LgplWin64FromLines {
-            param([string[]]$Lines)
-            $cands = @()
-            foreach ($line in $Lines) {
-              $trim = $line.Trim()
-              if (-not $trim -or $trim.StartsWith("#")) { continue }
-              if ($trim -match '^([0-9a-fA-F]{64})\s+\*?([^\s/\\]+\.zip)$') {
-                $hash = $Matches[1].ToLower()
-                $name = $Matches[2]
-                $lower = $name.ToLower()
-                if ($lower.Contains("win64-lgpl") -and -not $lower.Contains("shared")) {
-                  $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
-                  $cands += [PSCustomObject]@{ Priority = $prio; Name = $name; Hash = $hash }
-                }
-              }
-            }
-            return ($cands | Sort-Object Priority, Name | Select-Object -First 1)
-          }
-
-          function Invoke-DownloadWithRetry {
-            param(
-              [string]$Uri,
-              [string]$OutFile,
-              [int]$MaxAttempts = 3,
-              [hashtable]$Headers = @{}
-            )
-            for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-              try {
-                if (Test-Path $OutFile) { Remove-Item $OutFile -Force -ErrorAction SilentlyContinue }
-                $params = @{
-                  Uri             = $Uri
-                  OutFile         = $OutFile
-                  UseBasicParsing = $true
-                  TimeoutSec      = 120
-                }
-                if ($Headers.Count -gt 0) { $params.Headers = $Headers }
-                Invoke-WebRequest @params
-                return $true
-              } catch {
-                $status = $null
-                if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
-                  $status = [int]$_.Exception.Response.StatusCode
-                }
-                $msg = if ($status) { "HTTP $status" } else { $_.Exception.Message }
-                Write-Warning "Download attempt $attempt/$MaxAttempts failed for $Uri ($msg)"
-                if ($status -eq 404 -and $attempt -ge 2) {
-                  return $false
-                }
-                if ($attempt -lt $MaxAttempts) {
-                  Start-Sleep -Seconds (5 * $attempt)
-                }
-              }
-            }
-            return $false
-          }
-
-          $picked = $null
-          $zipUrl = $null
-
-          Write-Host "Fetching official FFmpeg checksums manifest: $checksumsUrl"
-          if (Invoke-DownloadWithRetry -Uri $checksumsUrl -OutFile $checksumsPath -MaxAttempts 2) {
-            $lines = Get-Content -Path $checksumsPath
-            $candidate = Select-LgplWin64FromLines -Lines $lines
-            if ($candidate) {
-              $picked = $candidate
-              $zipUrl = "$releaseBase/$($candidate.Name)"
-            } else {
-              Write-Warning "checksums.sha256 from latest did not contain a valid static win64-lgpl ZIP entry; falling back to GitHub Releases API."
-            }
-          } else {
-            Write-Warning "Could not fetch latest/checksums.sha256 (BtbN tag may be rotating or temporarily unavailable); falling back to GitHub Releases API."
-          }
-
-          if (-not $picked) {
-            $apiHeaders = @{
-              "Accept"     = "application/vnd.github+json"
-              "User-Agent" = "VJexa-CI"
-            }
-            if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
-              $apiHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)"
-            }
-
-            $releasesUrl = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=10"
-            Write-Host "Querying BtbN/FFmpeg-Builds releases API: $releasesUrl"
-            $releases = Invoke-RestMethod -Uri $releasesUrl -Headers $apiHeaders -TimeoutSec 60
-
-            $orderedReleases = @($releases | Where-Object { -not $_.draft }) | Sort-Object @{ Expression = { if ($_.tag_name -eq "latest") { 0 } else { 1 } } }, @{ Expression = { $_.published_at }; Descending = $true }
-
-            foreach ($rel in $orderedReleases) {
-              $assets = @($rel.assets)
-              if ($assets.Count -eq 0) { continue }
-
-              $csAsset = $assets | Where-Object { $_.name -eq "checksums.sha256" } | Select-Object -First 1
-              if ($csAsset -and $csAsset.browser_download_url) {
-                if (Invoke-DownloadWithRetry -Uri $csAsset.browser_download_url -OutFile $checksumsPath -MaxAttempts 2) {
-                  $lines = Get-Content -Path $checksumsPath
-                  $candidate = Select-LgplWin64FromLines -Lines $lines
-                  if ($candidate) {
-                    $zipAsset = $assets | Where-Object { $_.name -eq $candidate.Name } | Select-Object -First 1
-                    if ($zipAsset -and $zipAsset.browser_download_url) {
-                      $picked = $candidate
-                      $zipUrl = $zipAsset.browser_download_url
-                      Write-Host "Selected $($candidate.Name) from release tag '$($rel.tag_name)' via checksums.sha256."
-                      break
-                    }
-                  }
-                }
-              }
-
-              $zipCandidates = @()
-              foreach ($asset in $assets) {
-                $name = [string]$asset.name
-                $lower = $name.ToLower()
-                $digest = [string]$asset.digest
-                if ($lower.EndsWith(".zip") -and $lower.Contains("win64-lgpl") -and -not $lower.Contains("shared") -and $digest -match '^sha256:([0-9a-fA-F]{64})$') {
-                  $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
-                  $zipCandidates += [PSCustomObject]@{
-                    Priority = $prio
-                    Name     = $name
-                    Hash     = $Matches[1].ToLower()
-                    Url      = [string]$asset.browser_download_url
-                  }
-                }
-              }
-              $apiPicked = $zipCandidates | Sort-Object Priority, Name | Select-Object -First 1
-              if ($apiPicked) {
-                $picked = [PSCustomObject]@{ Priority = $apiPicked.Priority; Name = $apiPicked.Name; Hash = $apiPicked.Hash }
-                $zipUrl = $apiPicked.Url
-                Write-Host "Selected $($apiPicked.Name) from release tag '$($rel.tag_name)' via GitHub asset SHA-256 digest."
-                break
-              }
-            }
-          }
-
-          if (-not $picked -or -not $zipUrl) {
-            Write-Error "Could not locate a verified static win64-lgpl ZIP build from BtbN/FFmpeg-Builds (tried latest checksums.sha256 and GitHub Releases API)."
-            exit 1
-          }
-
-          Write-Host "Downloading verified LGPL archive: $zipUrl"
-          if (-not (Invoke-DownloadWithRetry -Uri $zipUrl -OutFile $zipPath -MaxAttempts 3)) {
-            Write-Error "Failed to download FFmpeg archive after 3 attempts: $zipUrl"
-            exit 1
-          }
-
-          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-          if ($actualHash -ne $picked.Hash) {
-            Write-Error "FFmpeg SHA-256 mismatch! Expected $($picked.Hash), got $actualHash."
-            exit 1
-          }
-          Write-Host "SHA-256 verified OK: $actualHash"
-
-          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-
-          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
-          $licenseTxt = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
-
-          if (-not $ffmpegExe -or -not $ffprobeExe) {
-            Write-Error "Downloaded FFmpeg archive did not contain both ffmpeg.exe and ffprobe.exe."
-            exit 1
-          }
-
-          Copy-Item $ffmpegExe.FullName -Destination (Join-Path $destDir "ffmpeg.exe") -Force
-          Copy-Item $ffprobeExe.FullName -Destination (Join-Path $destDir "ffprobe.exe") -Force
-          if ($licenseTxt) {
-            Copy-Item $licenseTxt.FullName -Destination (Join-Path $destDir "LICENSE.txt") -Force
-          }
-
-          $sourceNote = @(
-            "VJexa Bundled FFmpeg Runtime Notice"
-            "Archive: $($picked.Name)"
-            "Source URL: $zipUrl"
-            "SHA-256: $actualHash"
-            "License: LGPL v2.1+ (static win64-lgpl build from BtbN/FFmpeg-Builds)"
-            "Project: https://github.com/BtbN/FFmpeg-Builds"
-          ) -join "`n"
-          Set-Content -Path (Join-Path $destDir "FFMPEG_SOURCE.txt") -Value $sourceNote -Encoding UTF8
-
-          "VJEXA_FFMPEG_ZIP_URL=$zipUrl" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
-          "VJEXA_FFMPEG_SHA256=$actualHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
-
-          Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-          Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
-          Get-ChildItem $destDir | Select-Object Name, Length
-
-      - name: Build Store app binary
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (-not "${{ github.ref }}".StartsWith("refs/tags/v")) {
-            $env:VITE_APP_BUILD_NUMBER = "${{ github.run_number }}"
-          } else {
-            Remove-Item Env:VITE_APP_BUILD_NUMBER -ErrorAction SilentlyContinue
-          }
-          npx @tauri-apps/cli@2 build --no-bundle --features msix-store
-
-      - name: Stage MSIX files and Store icons
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $stage = Join-Path $env:RUNNER_TEMP "msix-stage"
-          $assets = Join-Path $stage "Assets"
-          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $assets | Out-Null
-
-          $exePath = "src-tauri/target/release/vjexa.exe"
-          if (-not (Test-Path $exePath)) {
-            throw "Expected release binary not found at $exePath"
-          }
-          Copy-Item $exePath -Destination (Join-Path $stage "vjexa.exe") -Force
-
-          $wv2Dll = "src-tauri/target/release/WebView2Loader.dll"
-          if (Test-Path $wv2Dll) {
-            Copy-Item $wv2Dll -Destination (Join-Path $stage "WebView2Loader.dll") -Force
-          }
-
-          $ffmpegDir = "src-tauri/resources/ffmpeg"
-          if (Test-Path $ffmpegDir) {
-            $dstFfmpeg = Join-Path $stage "resources/ffmpeg"
-            New-Item -ItemType Directory -Force -Path $dstFfmpeg | Out-Null
-            Copy-Item "$ffmpegDir/*" -Destination $dstFfmpeg -Recurse -Force
-          }
-
-          Add-Type -AssemblyName System.Drawing
-          $srcImg = [System.Drawing.Image]::FromFile((Resolve-Path "src-tauri/icons/icon.png"))
-          try {
-            function Save-StoreAsset([int]$w, [int]$h, [string]$fileName) {
-              $bmp = New-Object System.Drawing.Bitmap($w, $h)
-              $g = [System.Drawing.Graphics]::FromImage($bmp)
-              try {
-                $g.Clear([System.Drawing.Color]::FromArgb(255, 14, 16, 21))
-                $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-                $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-                $side = [int]([Math]::Min($w, $h) * 0.86)
-                $x = [int](($w - $side) / 2)
-                $y = [int](($h - $side) / 2)
-                $g.DrawImage($srcImg, $x, $y, $side, $side)
-              } finally {
-                $g.Dispose()
-              }
-              $bmp.Save((Join-Path $assets $fileName), [System.Drawing.Imaging.ImageFormat]::Png)
-              $bmp.Dispose()
-            }
-            Save-StoreAsset 50 50 "StoreLogo.png"
-            Save-StoreAsset 44 44 "Square44x44Logo.png"
-            Save-StoreAsset 150 150 "Square150x150Logo.png"
-            Save-StoreAsset 310 150 "Wide310x150Logo.png"
-          } finally {
-            $srcImg.Dispose()
-          }
-
-          $manifest = Get-Content "src-tauri/msix/AppxManifest.xml" -Raw
-          $manifest = $manifest.Replace("__MSIX_VERSION__", "${{ steps.ver.outputs.msix_version }}")
-          if ($manifest.Contains("__MSIX_VERSION__")) {
-            throw "Failed to stamp MSIX version in AppxManifest.xml"
-          }
-          Set-Content -Path (Join-Path $stage "AppxManifest.xml") -Value $manifest -Encoding utf8
-
-      - name: Pack MSIX package
-        id: pack
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $makeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "makeappx.exe" |
-            Where-Object { $_.FullName -like "*\x64\makeappx.exe" } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1
-          if (-not $makeAppx) {
-            throw "MakeAppx.exe (Windows SDK) not found on runner."
-          }
-          $outFile = "VJexa-${{ steps.ver.outputs.app_version }}-x64.msix"
-          & $makeAppx.FullName pack /d "$env:RUNNER_TEMP\msix-stage" /p $outFile /o
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outFile)) {
-            throw "MakeAppx.exe failed to create $outFile"
-          }
-          (Get-FileHash -Path $outFile -Algorithm SHA256).Hash.ToLower() + "  $outFile" | Set-Content -Path "$outFile.sha256" -Encoding utf8
-          "msix_file=$outFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Get-Item $outFile | Select-Object Name, Length
-
-      - name: Upload MSIX package
-        uses: actions/upload-artifact@v4
-        with:
-          name: VJexa-MSIX
-          path: |
-            ${{ steps.pack.outputs.msix_file }}
-            ${{ steps.pack.outputs.msix_file }}.sha256
-          retention-days: 3
-          if-no-files-found: error
-
-      - name: Check Microsoft Store credentials
-        id: creds
-        shell: pwsh
-        env:
-          MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
-          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
-          MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
-          MS_SELLER_ID: ${{ secrets.MS_SELLER_ID }}
-          MS_PRODUCT_ID: ${{ secrets.MS_PRODUCT_ID }}
-        run: |
-          $ready = (
-            -not [string]::IsNullOrWhiteSpace($env:MS_TENANT_ID) -and
-            -not [string]::IsNullOrWhiteSpace($env:MS_CLIENT_ID) -and
-            -not [string]::IsNullOrWhiteSpace($env:MS_CLIENT_SECRET) -and
-            -not [string]::IsNullOrWhiteSpace($env:MS_SELLER_ID) -and
-            -not [string]::IsNullOrWhiteSpace($env:MS_PRODUCT_ID)
-          )
-          $readyStr = if ($ready) { "true" } else { "false" }
-          "ready=$readyStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          if (-not $ready) {
-            Write-Host "Skipping automatic Microsoft Store submission (one or more MS_* GitHub Secrets are not set yet)."
-          }
-
-      - name: Set up Microsoft Store Developer CLI
-        if: |
-          (github.event_name != 'workflow_dispatch' || inputs.publish_to_store != false) &&
-          steps.creds.outputs.ready == 'true'
-        uses: microsoft/microsoft-store-apppublisher@v1
-
-      - name: Submit MSIX to Microsoft Store
-        if: |
-          (github.event_name != 'workflow_dispatch' || inputs.publish_to_store != false) &&
-          steps.creds.outputs.ready == 'true'
-        shell: pwsh
-        env:
-          MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
-          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
-          MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
-          MS_SELLER_ID: ${{ secrets.MS_SELLER_ID }}
-          MS_PRODUCT_ID: ${{ secrets.MS_PRODUCT_ID }}
-          MSIX_FILE: ${{ steps.pack.outputs.msix_file }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $msixPath = (Resolve-Path "$env:MSIX_FILE").Path
-
-          msstore reconfigure `
-            --tenantId "$env:MS_TENANT_ID" `
-            --sellerId "$env:MS_SELLER_ID" `
-            --clientId "$env:MS_CLIENT_ID" `
-            --clientSecret "$env:MS_CLIENT_SECRET"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          msstore publish "$msixPath" --appId "$env:MS_PRODUCT_ID" --uploadTimeout 300 --verbose
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
   verify-extra-features:
-    name: Extra Features Check
+    name: Extra Features
     needs: verify-web
     runs-on: windows-latest
 
     steps:
-      - name: Checkout source
+      - name: Checkout Source
         uses: actions/checkout@v4
 
-      - name: Set up Rust
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Rust build
+      - name: Cache Rust Build
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
           key: extra-features
 
-      - name: Test combined optional features
+      - name: Test Optional Features
         working-directory: src-tauri
         shell: pwsh
         run: |
@@ -1195,7 +763,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Test Microsoft Store feature
+      - name: Test Microsoft Store Feature
         working-directory: src-tauri
         shell: pwsh
         run: |
@@ -1220,53 +788,47 @@ jobs:
           }
 
   publish-release:
-    name: Publish GitHub Release
-    needs: [windows-tauri, build-msix]
+    name: Publish Release
+    needs: [windows-tauri]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source
+      - name: Checkout Source
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Download Setup installer
+      - name: Download Setup Installer
         uses: actions/download-artifact@v4
         with:
           name: VJexa-Setup
           path: release-publish
 
-      - name: Download MSI installer
+      - name: Download MSI Installer
         uses: actions/download-artifact@v4
         with:
           name: VJexa-MSI
           path: release-publish
 
-      - name: Download Portable app
+      - name: Download Portable App
         uses: actions/download-artifact@v4
         with:
           name: VJexa-Portable
           path: release-publish
 
-      - name: Download MSIX package
-        uses: actions/download-artifact@v4
-        with:
-          name: VJexa-MSIX
-          path: release-publish
-
-      - name: Download updater metadata
+      - name: Download Updater Metadata
         uses: actions/download-artifact@v4
         with:
           name: VJexa-Updater
           path: updater-meta
 
-      - name: Combine release assets and checksums
+      - name: Combine Assets and Checksums
         run: |
           set -euo pipefail
           if [ -f updater-meta/latest.json ]; then
@@ -1274,14 +836,14 @@ jobs:
           fi
           (
             cd release-publish
-            LC_ALL=C sha256sum VJexa-*.exe VJexa-*.msi VJexa-*.msix | sort -k2 > SHA256SUMS.txt
+            LC_ALL=C sha256sum VJexa-*.exe VJexa-*.msi | sort -k2 > SHA256SUMS.txt
           )
           echo "=== Release Assets ==="
           ls -lh release-publish/
           echo "=== SHA256SUMS.txt ==="
           cat release-publish/SHA256SUMS.txt
 
-      - name: Update stable tag and remove old assets
+      - name: Prepare Stable Release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1315,12 +877,13 @@ jobs:
 
           - Version label: \`${BUILD_LABEL_VER}\`
           - Channel: **Stable** (automatically updated on every push to \`main\`)
-          - Includes Setup (\`.exe\`), MSI (\`.msi\`), Portable (\`.exe\`), Microsoft Store package (\`.msix\`), \`.msix.sha256\`, and \`SHA256SUMS.txt\`.
-          - Installers and MSIX bundle verified static LGPL FFmpeg & ffprobe binaries (BtbN/FFmpeg-Builds, LGPL v2.1+).
+          - Includes Setup (\`.exe\`), MSI (\`.msi\`), Portable (\`.exe\`), \`latest.json\`, and \`SHA256SUMS.txt\`.
+          - Microsoft Store MSIX is built separately via the **Microsoft Store** workflow.
+          - Installers bundle verified static LGPL FFmpeg & ffprobe binaries (BtbN/FFmpeg-Builds, LGPL v2.1+).
           - Versioned releases remain clean under their own version tags (e.g. \`v0.2.2\`, \`v1.0.0\`).
           EOF
 
-      - name: Publish rolling Stable release
+      - name: Publish Stable Release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
@@ -1331,7 +894,7 @@ jobs:
           prerelease: false
           make_latest: "true"
 
-      - name: Sync remote config with stable version
+      - name: Sync Remote Config
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           BUILD_LABEL_VER: ${{ needs.windows-tauri.outputs.build_label_ver }}
@@ -1391,7 +954,7 @@ jobs:
           fi
           echo "Synced remote-config/vjexa-config.json to VJexa ${BUILD_VER}"
 
-      - name: Publish tagged release
+      - name: Publish Tagged Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
@@ -1403,12 +966,12 @@ jobs:
 
   cleanup-old-runs:
     name: Cleanup Old Builds
-    needs: [verify-web, windows-tauri, build-msix]
+    needs: [verify-web, windows-tauri]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     steps:
-      - name: Keep only the 2 most recent runs
+      - name: Prune Old Workflow Runs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_RUN_ID: ${{ github.run_id }}
@@ -1427,7 +990,7 @@ jobs:
             gh run delete "$id" --repo "$REPO" || echo "::warning::Could not delete run $id"
           done
 
-      - name: Keep only the live Cloudflare Pages deployment
+      - name: Prune Old Pages Deployments
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

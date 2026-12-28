@@ -16,6 +16,7 @@ use super::GpuClass;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Virtual-key code for Escape (`VK_ESCAPE`), defined as a literal so we do not
 /// need the extra `Win32_UI_Input_KeyboardAndMouse` Cargo feature on Windows CI.
@@ -676,6 +677,8 @@ pub struct NativeRendererStatus {
     pub presented_frames: u64,
     pub presented_fps: f64,
     pub decoder_fps: f64,
+    #[serde(default)]
+    pub composite_draw_ms: f64,
     pub clock_drift_ms: f64,
     pub dropped_late_frames: u64,
     pub device_lost_recoveries: u32,
@@ -723,6 +726,68 @@ pub struct NativeRendererStatus {
     #[serde(default)]
     pub vram_used_bytes: usize,
     pub last_error: Option<String>,
+}
+
+/// Windowed rolling frame-rate tracker shared by decoder (d3d11va-mf + FFmpeg/HAP)
+/// and presenter (Screen 2 + headless preview) telemetry, with clean idle decay.
+#[derive(Debug, Clone)]
+pub struct RollingFpsCounter {
+    window_start: Instant,
+    window_frames: u64,
+    last_frame_at: Option<Instant>,
+    pub fps: f64,
+}
+
+impl RollingFpsCounter {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            window_frames: 0,
+            last_frame_at: None,
+            fps: 0.0,
+        }
+    }
+
+    /// Records a newly produced/presented frame and returns an updated FPS reading
+    /// once the rolling window reaches `>= 0.5s`.
+    pub fn record_frame(&mut self, now: Instant) -> Option<f64> {
+        self.window_frames = self.window_frames.saturating_add(1);
+        self.last_frame_at = Some(now);
+        let elapsed = now.saturating_duration_since(self.window_start).as_secs_f64();
+        if elapsed >= 0.5 {
+            let next_fps = (self.window_frames as f64) / elapsed;
+            self.fps = if next_fps.is_finite() && next_fps >= 0.0 {
+                next_fps
+            } else {
+                0.0
+            };
+            self.window_start = now;
+            self.window_frames = 0;
+            return Some(self.fps);
+        }
+        None
+    }
+
+    /// Resets FPS cleanly to `0.0` if no frame has arrived within `idle_after`.
+    /// Returns `true` when the counter transitioned from active (`> 0.0`) to idle (`0.0`).
+    pub fn decay_if_idle(&mut self, now: Instant, idle_after: Duration) -> bool {
+        let Some(last_at) = self.last_frame_at else {
+            return false;
+        };
+        if now.saturating_duration_since(last_at) >= idle_after {
+            let changed = self.fps > 0.0 || self.window_frames > 0;
+            self.reset(now);
+            return changed;
+        }
+        false
+    }
+
+    pub fn reset(&mut self, now: Instant) {
+        self.window_start = now;
+        self.window_frames = 0;
+        self.last_frame_at = None;
+        self.fps = 0.0;
+    }
 }
 
 /// Compact per-layer audio visualizer state streamed to the D3D11 render thread.
@@ -1447,8 +1512,12 @@ mod win_impl {
         scene_tex: Option<ID3D11Texture2D>,
         scene_rtv: Option<ID3D11RenderTargetView>,
         scene_srv: Option<ID3D11ShaderResourceView>,
+        warped_tex: Option<ID3D11Texture2D>,
+        warped_rtv: Option<ID3D11RenderTargetView>,
         width: u32,
         height: u32,
+        warped_width: u32,
+        warped_height: u32,
     }
 
     impl OutputMappingGpuPass {
@@ -1475,8 +1544,12 @@ mod win_impl {
                 scene_tex: None,
                 scene_rtv: None,
                 scene_srv: None,
+                warped_tex: None,
+                warped_rtv: None,
                 width: 0,
                 height: 0,
+                warped_width: 0,
+                warped_height: 0,
             })
         }
 
@@ -1531,12 +1604,61 @@ mod win_impl {
             Ok((rtv, srv))
         }
 
+        fn ensure_warped_target(
+            &mut self,
+            device: &ID3D11Device,
+            width: u32,
+            height: u32,
+        ) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView), String> {
+            let w = width.max(1);
+            let h = height.max(1);
+            if self.warped_width == w && self.warped_height == h {
+                if let (Some(tex), Some(rtv)) = (self.warped_tex.clone(), self.warped_rtv.clone()) {
+                    return Ok((tex, rtv));
+                }
+            }
+            self.warped_tex = None;
+            self.warped_rtv = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }
+                .map_err(|e| format!("OutputMapping warped CreateTexture2D failed: {}", e))?;
+            let tex = tex_opt.ok_or_else(|| "OutputMapping warped Texture2D was None".to_string())?;
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            unsafe { device.CreateRenderTargetView(&tex, None, Some(&mut rtv_opt)) }
+                .map_err(|e| format!("OutputMapping warped CreateRenderTargetView failed: {}", e))?;
+            let rtv = rtv_opt.ok_or_else(|| "OutputMapping warped RTV was None".to_string())?;
+            self.warped_tex = Some(tex.clone());
+            self.warped_rtv = Some(rtv.clone());
+            self.warped_width = w;
+            self.warped_height = h;
+            Ok((tex, rtv))
+        }
+
         fn release_target(&mut self) {
             self.scene_tex = None;
             self.scene_rtv = None;
             self.scene_srv = None;
+            self.warped_tex = None;
+            self.warped_rtv = None;
             self.width = 0;
             self.height = 0;
+            self.warped_width = 0;
+            self.warped_height = 0;
         }
     }
 
@@ -3186,6 +3308,7 @@ mod win_impl {
         fn present_preview_surface_from_srv(
             &mut self,
             scene_srv: Option<&ID3D11ShaderResourceView>,
+            mapping: &OutputMappingConfig,
             blackout: bool,
         ) -> Result<(), String> {
             if !self.is_preview_surface_visible() {
@@ -3204,11 +3327,23 @@ mod win_impl {
                     self.context.OMSetRenderTargets(None, None);
                 }
             } else if let Some(srv) = scene_srv {
-                let sw = self.width.max(1);
-                let sh = self.height.max(1);
-                if let Err((_, err)) = self.blit_srv_to_rtv(&rtv, pw, ph, srv, sw, sh, true) {
-                    self.release_preview_surface();
-                    return Err(err);
+                if !mapping.is_identity() && self.mapping_pass.is_some() {
+                    if let Err((_, err)) = self.draw_output_mapping_warp_sized(
+                        &rtv, pw, ph, srv, mapping, true,
+                    ) {
+                        self.release_preview_surface();
+                        return Err(err);
+                    }
+                    unsafe {
+                        self.context.OMSetRenderTargets(None, None);
+                    }
+                } else {
+                    let sw = self.width.max(1);
+                    let sh = self.height.max(1);
+                    if let Err((_, err)) = self.blit_srv_to_rtv(&rtv, pw, ph, srv, sw, sh, true) {
+                        self.release_preview_surface();
+                        return Err(err);
+                    }
                 }
             }
             let hr = unsafe { sc.Present(0, DXGI_PRESENT(0)) };
@@ -3826,15 +3961,34 @@ mod win_impl {
             scene_srv: &ID3D11ShaderResourceView,
             mapping: &OutputMappingConfig,
         ) -> Result<(), (bool, String)> {
+            let w = self.width;
+            let h = self.height;
+            self.draw_output_mapping_warp_sized(back_rtv, w, h, scene_srv, mapping, false)
+        }
+
+        fn draw_output_mapping_warp_sized(
+            &mut self,
+            back_rtv: &ID3D11RenderTargetView,
+            target_w: u32,
+            target_h: u32,
+            scene_srv: &ID3D11ShaderResourceView,
+            mapping: &OutputMappingConfig,
+            preserve_aspect: bool,
+        ) -> Result<(), (bool, String)> {
             let Some(mp) = self.mapping_pass.as_ref() else {
                 return Ok(());
             };
             let slices = mapping.resolve_active_slices();
+            let (vx, vy, vw, vh) = if preserve_aspect {
+                compute_aspect_fit_viewport(self.width.max(1), self.height.max(1), target_w, target_h)
+            } else {
+                (0.0, 0.0, target_w.max(1) as f32, target_h.max(1) as f32)
+            };
             let vp = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: self.width as f32,
-                Height: self.height as f32,
+                TopLeftX: vx,
+                TopLeftY: vy,
+                Width: vw,
+                Height: vh,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
@@ -5294,7 +5448,7 @@ mod win_impl {
                 .or(fallback_rtv);
             let Some(active_rtv) = active_rtv else {
                 let preview_err = if preview_visible {
-                    self.present_preview_surface_from_srv(None, blackout).err()
+                    self.present_preview_surface_from_srv(None, mapping, blackout).err()
                 } else {
                     None
                 };
@@ -5346,7 +5500,7 @@ mod win_impl {
 
             let preview_err = if preview_visible {
                 let srv_ref = scene_target.as_ref().map(|(_, _, srv)| srv);
-                self.present_preview_surface_from_srv(srv_ref, blackout).err()
+                self.present_preview_surface_from_srv(srv_ref, mapping, blackout).err()
             } else {
                 None
             };
@@ -5411,9 +5565,27 @@ mod win_impl {
                 } else {
                     false
                 }
-            } else if let Some((Some(scene_tex), _, _)) = scene_target.as_ref() {
+            } else if let Some((Some(scene_tex), _, scene_srv)) = scene_target.as_ref() {
+                let mirror_tex = if preview_mirror_cfg.enabled && !mapping.is_identity() {
+                    let warped = self
+                        .mapping_pass
+                        .as_mut()
+                        .and_then(|mp| mp.ensure_warped_target(&self.device, self.width, self.height).ok());
+                    if let Some((w_tex, w_rtv)) = warped {
+                        let _ = self.draw_output_mapping_warp(&w_rtv, scene_srv, mapping);
+                        unsafe {
+                            self.context.OMSetRenderTargets(None, None);
+                        }
+                        Some(w_tex)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let capture_src = mirror_tex.as_ref().unwrap_or(scene_tex);
                 self.capture_preview_mirror_from_tex_if_due(
-                    scene_tex,
+                    capture_src,
                     preview_mirror_cfg,
                     false,
                     has_visible_content,
@@ -5470,7 +5642,7 @@ mod win_impl {
                 .or(fallback_rtv);
             let Some(active_rtv) = active_rtv else {
                 let preview_err = if preview_visible {
-                    self.present_preview_surface_from_srv(None, blackout).err()
+                    self.present_preview_surface_from_srv(None, mapping, blackout).err()
                 } else {
                     None
                 };
@@ -5536,7 +5708,7 @@ mod win_impl {
 
             let preview_err = if preview_visible {
                 let srv_ref = scene_target.as_ref().map(|(_, _, srv)| srv);
-                self.present_preview_surface_from_srv(srv_ref, blackout).err()
+                self.present_preview_surface_from_srv(srv_ref, mapping, blackout).err()
             } else {
                 None
             };
@@ -5603,9 +5775,27 @@ mod win_impl {
                 } else {
                     false
                 }
-            } else if let Some((Some(scene_tex), _, _)) = scene_target.as_ref() {
+            } else if let Some((Some(scene_tex), _, scene_srv)) = scene_target.as_ref() {
+                let mirror_tex = if preview_mirror_cfg.enabled && !mapping.is_identity() {
+                    let warped = self
+                        .mapping_pass
+                        .as_mut()
+                        .and_then(|mp| mp.ensure_warped_target(&self.device, self.width, self.height).ok());
+                    if let Some((w_tex, w_rtv)) = warped {
+                        let _ = self.draw_output_mapping_warp(&w_rtv, scene_srv, mapping);
+                        unsafe {
+                            self.context.OMSetRenderTargets(None, None);
+                        }
+                        Some(w_tex)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let capture_src = mirror_tex.as_ref().unwrap_or(scene_tex);
                 self.capture_preview_mirror_from_tex_if_due(
-                    scene_tex,
+                    capture_src,
                     preview_mirror_cfg,
                     false,
                     has_visible_content,
@@ -5712,7 +5902,10 @@ mod win_impl {
                 s.output_hwnd_active = false;
                 s.offscreen_active = engine_alive;
                 s.preview_surface_active = preview_alive;
-                s.presented_fps = 0.0;
+                if !preview_alive {
+                    s.presented_fps = 0.0;
+                    s.composite_draw_ms = 0.0;
+                }
                 if let Some(p) = pipeline.as_ref() {
                     s.visualizer_shader_ready = p.visualizer_pass.is_some();
                     s.text_rasterizer_ready = p.text_rasterizer_ready();
@@ -5786,6 +5979,9 @@ mod win_impl {
             let mut last_clock_tick = Instant::now();
             let mut fps_window_start = Instant::now();
             let mut fps_window_presents = 0u64;
+            let mut decoder_fps_tracker = RollingFpsCounter::new(Instant::now());
+            let mut present_fps_tracker = RollingFpsCounter::new(Instant::now());
+            let mut last_present_at: Option<Instant> = None;
             let mut deferred_cmds = CoalescingCommandQueue::new(128);
             let frame_timer = HighResFrameTimer::new();
 
@@ -6261,7 +6457,9 @@ mod win_impl {
                             clock.set_speed(safe_speed);
                             last_clock_tick = Instant::now();
                             if !playing {
+                                decoder_fps_tracker.reset(Instant::now());
                                 if let Ok(mut s) = status.lock() {
+                                    s.decoder_fps = 0.0;
                                     s.presented_fps = 0.0;
                                 }
                             }
@@ -6282,8 +6480,11 @@ mod win_impl {
                             last_clock_tick = Instant::now();
                             fps_window_start = Instant::now();
                             fps_window_presents = 0;
+                            decoder_fps_tracker.reset(last_clock_tick);
+                            present_fps_tracker.reset(last_clock_tick);
                             if let Ok(mut s) = status.lock() {
                                 s.clock_drift_ms = 0.0;
+                                s.decoder_fps = 0.0;
                                 s.presented_fps = 0.0;
                             }
                             dirty = true;
@@ -6988,6 +7189,7 @@ mod win_impl {
                                             let due_wait =
                                                 p.compute_hw_wait_ms(&binding.source_key, Instant::now());
                                             min_sleep_ms = min_sleep_ms.min(due_wait);
+                                            let dec_fps = decoder_fps_tracker.record_frame(Instant::now());
                                             if let Ok(mut s) = status.lock() {
                                                 // Record truthful format (Nv12 vs P010) and actual vs surface dims.
                                                 s.last_frame_format = Some(px_fmt);
@@ -6996,6 +7198,9 @@ mod win_impl {
                                                 s.decoded_height = decoded_h;
                                                 s.surface_width = surface_w;
                                                 s.surface_height = surface_h;
+                                                if let Some(fps) = dec_fps {
+                                                    s.decoder_fps = fps;
+                                                }
                                                 s.hw_decode_verified = true;
                                                 s.hw_active_sources = p.hw_active_sources();
                                                 s.hw_eof_sources = p.hw_eof_sources();
@@ -7085,6 +7290,7 @@ mod win_impl {
                                             | PixelFormat::HapYcocg => "hap",
                                             _ => "ffmpeg",
                                         };
+                                        let dec_fps = decoder_fps_tracker.record_frame(Instant::now());
                                         if let Ok(mut s) = status.lock() {
                                             s.last_frame_format = Some(frame_fmt);
                                             s.active_video_backend = Some(backend_name.to_string());
@@ -7092,6 +7298,9 @@ mod win_impl {
                                             s.decoded_height = fh;
                                             s.surface_width = fw;
                                             s.surface_height = fh;
+                                            if let Some(fps) = dec_fps {
+                                                s.decoder_fps = fps;
+                                            }
                                             s.clock_drift_ms = clk.last_drift_ms();
                                         }
                                     }
@@ -7137,6 +7346,7 @@ mod win_impl {
                                         | PixelFormat::HapYcocg => "hap",
                                         _ => "ffmpeg",
                                     };
+                                    let dec_fps = decoder_fps_tracker.record_frame(Instant::now());
                                     if let Ok(mut s) = status.lock() {
                                         s.last_frame_format = Some(frame_fmt);
                                         s.active_video_backend = Some(backend_name.to_string());
@@ -7144,6 +7354,9 @@ mod win_impl {
                                         s.decoded_height = fh;
                                         s.surface_width = fw;
                                         s.surface_height = fh;
+                                        if let Some(fps) = dec_fps {
+                                            s.decoder_fps = fps;
+                                        }
                                         s.clock_drift_ms = clock.last_drift_ms();
                                     }
                                 }
@@ -7162,6 +7375,7 @@ mod win_impl {
                 if dirty && should_tick {
                     if let Some(p) = pipeline.as_mut() {
                         let sync_interval = if present_output { 1 } else { 0 };
+                        let draw_start = Instant::now();
                         let present_res = if use_multi_layer {
                             p.render_layers_and_present(
                                 blackout,
@@ -7204,20 +7418,24 @@ mod win_impl {
                                     force_mirror_capture = false;
                                 }
                                 recovery.record_healthy_frame();
-                                let updated_fps = if present_output {
-                                    fps_window_presents = fps_window_presents.saturating_add(1);
-                                    let win_elapsed = fps_window_start.elapsed().as_secs_f64();
-                                    if win_elapsed >= 0.5 {
-                                        let fps = (fps_window_presents as f64) / win_elapsed;
-                                        fps_window_start = Instant::now();
-                                        fps_window_presents = 0;
-                                        Some(fps)
-                                    } else {
-                                        None
-                                    }
+                                let draw_ms = draw_start.elapsed().as_secs_f64() * 1000.0;
+                                let present_now = Instant::now();
+                                last_present_at = Some(present_now);
+                                let counts_as_present =
+                                    present_output || preview_now_visible || mirror_captured;
+                                let updated_fps = if counts_as_present {
+                                    present_fps_tracker.record_frame(present_now)
                                 } else {
                                     None
                                 };
+                                if present_output {
+                                    fps_window_presents = fps_window_presents.saturating_add(1);
+                                    let win_elapsed = fps_window_start.elapsed().as_secs_f64();
+                                    if win_elapsed >= 0.5 {
+                                        fps_window_start = present_now;
+                                        fps_window_presents = 0;
+                                    }
+                                }
                                 p.sync_vram_accounting();
                                 let vram_used = p.vram_used_bytes();
                                 let hw_active = p.hw_active_sources();
@@ -7229,6 +7447,11 @@ mod win_impl {
                                     s.presented_frames = s.presented_frames.saturating_add(1);
                                     s.offscreen_active = true;
                                     s.preview_surface_active = preview_now_visible;
+                                    s.composite_draw_ms = if s.composite_draw_ms <= 0.001 {
+                                        draw_ms
+                                    } else {
+                                        s.composite_draw_ms * 0.8 + draw_ms * 0.2
+                                    };
                                     if preview_err.is_some() {
                                         s.preview_surface_error = preview_err;
                                     } else if preview_now_visible {
@@ -7517,6 +7740,30 @@ mod win_impl {
                     } else {
                         sleep_ms
                     };
+                    let idle_now = Instant::now();
+                    let dec_decayed =
+                        decoder_fps_tracker.decay_if_idle(idle_now, Duration::from_millis(1200));
+                    let pres_decayed =
+                        present_fps_tracker.decay_if_idle(idle_now, Duration::from_millis(1200));
+                    let draw_decayed = last_present_at
+                        .map(|t| idle_now.saturating_duration_since(t) >= Duration::from_millis(1200))
+                        .unwrap_or(false);
+                    if dec_decayed || pres_decayed || draw_decayed {
+                        if draw_decayed {
+                            last_present_at = None;
+                        }
+                        if let Ok(mut s) = status.lock() {
+                            if dec_decayed {
+                                s.decoder_fps = 0.0;
+                            }
+                            if pres_decayed {
+                                s.presented_fps = 0.0;
+                            }
+                            if draw_decayed {
+                                s.composite_draw_ms = 0.0;
+                            }
+                        }
+                    }
                     frame_timer.sleep_ms(wait);
                 }
             }
@@ -8225,4 +8472,39 @@ mod tests {
         assert!(px.abs() < 0.5 && (py - 175.0).abs() < 0.5);
         assert!((pw - 800.0).abs() < 0.5 && (ph - 450.0).abs() < 0.5);
     }
+
+    #[test]
+    fn rolling_fps_counter_tracks_d3d11va_mf_rate_and_decays_to_zero_when_idle() {
+        let t0 = Instant::now();
+        let mut tracker = RollingFpsCounter::new(t0);
+        assert_eq!(tracker.fps, 0.0);
+
+        // 30 frames over ~500 ms => ~60 FPS (typical d3d11va-mf 60p stream).
+        let mut last_reading = None;
+        for i in 1..=30u64 {
+            let t = t0 + Duration::from_micros(i * 16_667);
+            if let Some(fps) = tracker.record_frame(t) {
+                last_reading = Some(fps);
+            }
+        }
+        let measured = last_reading.expect("window >= 0.5s should emit rolling FPS");
+        assert!(
+            (measured - 60.0).abs() < 2.5,
+            "expected ~60.0 FPS from 16.667ms frames, got {measured}"
+        );
+        assert!((tracker.fps - measured).abs() < 1e-6);
+
+        // Brief pause (< 1.2s) keeps last FPS reading steady.
+        let t_short = t0 + Duration::from_millis(900);
+        assert!(!tracker.decay_if_idle(t_short, Duration::from_millis(1200)));
+        assert!(tracker.fps > 55.0);
+
+        // Idle >= 1.2s cleanly decays back to 0.0.
+        let t_idle = t0 + Duration::from_millis(2000);
+        assert!(tracker.decay_if_idle(t_idle, Duration::from_millis(1200)));
+        assert_eq!(tracker.fps, 0.0);
+        // Repeated idle checks return false once already zeroed.
+        assert!(!tracker.decay_if_idle(t_idle + Duration::from_secs(1), Duration::from_millis(1200)));
+    }
 }
+

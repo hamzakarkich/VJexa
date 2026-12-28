@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_OUTPUT_MAPPING,
@@ -14,6 +16,7 @@ import {
   normalizeSourceRect,
   projectPoint,
   resolveActiveSlices,
+  resolvePreviewOutputMappingState,
   solveHomography,
 } from '../src/lib/outputMapping';
 import { DEFAULT_OUTPUT_SETTINGS, sanitizeOutputSettings } from '../src/lib/media';
@@ -241,4 +244,72 @@ describe('outputMapping homography solver', () => {
     expect(mask).toContain('linear-gradient(to bottom');
     expect(mask).toContain('rgba(0,0,0,0.25)');
   });
+
+  it('resolves Preview Monitor Output Mapping with strict zero double-warp guard', () => {
+    const warpedCfg = {
+      ...DEFAULT_OUTPUT_MAPPING,
+      enabled: true,
+      topLeft: { x: 0.1, y: 0.08 },
+      topRight: { x: 0.9, y: 0.12 },
+      bottomRight: { x: 0.95, y: 0.92 },
+      bottomLeft: { x: 0.05, y: 0.88 },
+      softEdgeLeft: 0.1,
+      testPattern: true,
+    };
+
+    // Disabled mapping stays completely clean.
+    const disabled = resolvePreviewOutputMappingState(
+      { ...warpedCfg, enabled: false },
+      320,
+      180,
+      false
+    );
+    expect(disabled.applyCssMapping).toBe(false);
+    expect(disabled.mappingTransform).toBeNull();
+    expect(disabled.softEdgeMask).toBeNull();
+    expect(disabled.showTestPattern).toBe(false);
+
+    // Local WebGL/Canvas2D preview applies warp + soft-edge + Test Grid sized to Preview container.
+    const localPreview = resolvePreviewOutputMappingState(warpedCfg, 320, 180, false);
+    expect(localPreview.applyCssMapping).toBe(true);
+    expect(localPreview.mappingTransform).toMatch(/^matrix3d\(/);
+    expect(localPreview.softEdgeMask).toContain('linear-gradient(to right');
+    expect(localPreview.showTestPattern).toBe(true);
+
+    // STRICT ZERO DOUBLE-WARP GUARD: Native D3D11 surface / mirror suppresses all CSS mapping overlays.
+    const nativeOwned = resolvePreviewOutputMappingState(warpedCfg, 320, 180, true);
+    expect(nativeOwned.applyCssMapping).toBe(false);
+    expect(nativeOwned.mappingTransform).toBeNull();
+    expect(nativeOwned.softEdgeMask).toBeNull();
+    expect(nativeOwned.showTestPattern).toBe(false);
+
+    // Multi-slice local preview exposes active slices without crashing.
+    const multiSlice = resolvePreviewOutputMappingState(
+      {
+        enabled: true,
+        slices: [
+          createDefaultOutputSlice(0, { srcRect: { x: 0, y: 0, w: 0.5, h: 1 } }),
+          createDefaultOutputSlice(1, { srcRect: { x: 0.5, y: 0, w: 0.5, h: 1 } }),
+        ],
+      },
+      320,
+      180,
+      false
+    );
+    expect(multiSlice.applyCssMapping).toBe(true);
+    expect(multiSlice.activeSlices).toHaveLength(2);
+    expect(multiSlice.mappingTransform).toBeNull();
+
+    // Verify SceneCanvas and D3D11 backend post-warp preview wiring.
+    const sceneCanvas = readFileSync(resolve(process.cwd(), 'src/components/SceneCanvas.tsx'), 'utf8');
+    expect(sceneCanvas).toContain('resolvePreviewOutputMappingState(');
+    expect(sceneCanvas).toContain('data-preview-test-pattern');
+    const backendRs = readFileSync(
+      resolve(process.cwd(), 'src-tauri/src/native_engine/d3d11_backend.rs'),
+      'utf8'
+    );
+    expect(backendRs).toContain('draw_output_mapping_warp_sized(');
+    expect(backendRs).toContain('ensure_warped_target(');
+  });
 });
+

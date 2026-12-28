@@ -6137,6 +6137,7 @@ function VJexaStudio() {
                 nativeMirrorMaxHeight={perfProfile.tier === 'low-end' ? 360 : 540}
                 nativeMirrorFpsCap={perfProfile.tier === 'low-end' ? 15 : 30}
                 onNativeMirrorHealthChange={setD3d11MirrorHealthy}
+                outputMapping={settings.outputMapping}
                 className="h-full w-full"
               />
               {blackout && (
@@ -7680,6 +7681,7 @@ function VJexaStudio() {
             width={settings.width}
             height={settings.height}
             fitMode={settings.fitMode}
+            outputMapping={settings.outputMapping}
             className="h-full w-full"
           />
           <button

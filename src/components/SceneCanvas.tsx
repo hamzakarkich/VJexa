@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { PlaybackEngine } from '../engine/PlaybackEngine';
 import type { FitMode } from '../types';
 import { createVsyncRenderScheduler } from '../lib/imageOutput';
+import {
+  resolvePreviewOutputMappingState,
+  type OutputMappingConfig,
+} from '../lib/outputMapping';
 import {
   acceptMirrorFrame,
   createPreviewMirrorState,
@@ -39,6 +43,8 @@ interface SceneCanvasProps {
   /** When true (modal/menu/dialog/blackout overlay open), hide child HWND to avoid Win32 airspace occlusion. */
   overlayBlocked?: boolean;
   onNativePreviewSurfaceHealthChange?: (healthy: boolean) => void;
+  /** Optional live Output Mapping config for local WebGL/Canvas2D preview parity (skipped when native D3D11 owns viewport). */
+  outputMapping?: OutputMappingConfig;
 }
 
 /**
@@ -70,6 +76,7 @@ export function SceneCanvas({
   nativePreviewSurfaceActive = false,
   overlayBlocked = false,
   onNativePreviewSurfaceHealthChange,
+  outputMapping,
 }: SceneCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvas2dRef = useRef<HTMLCanvasElement | null>(null);
@@ -86,13 +93,43 @@ export function SceneCanvas({
   const previewSurfaceHealthCbRef = useRef(onNativePreviewSurfaceHealthChange);
   previewSurfaceHealthCbRef.current = onNativePreviewSurfaceHealthChange;
   const previewSurfaceServingRef = useRef(false);
+  const [nativeOwning, setNativeOwning] = useState(false);
+  const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
   const overlayBlockedRef = useRef(overlayBlocked);
   overlayBlockedRef.current = overlayBlocked;
   const lastPreviewRectSigRef = useRef('');
   const syncPreviewRectRef = useRef<(force?: boolean) => void>(() => {});
 
+  const syncNativeOwning = () => {
+    const owning = mirrorServingRef.current || previewSurfaceServingRef.current;
+    setNativeOwning((prev) => (prev === owning ? prev : owning));
+  };
+
   const safeW = Math.max(320, Math.min(Math.max(320, maxWidth), Math.round(width)));
   const safeH = Math.max(180, Math.min(Math.max(180, maxHeight), Math.round(height)));
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      const nw = Math.round(r.width);
+      const nh = Math.round(r.height);
+      if (nw > 0 && nh > 0) {
+        setContainerSize((prev) =>
+          prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh }
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -112,6 +149,7 @@ export function SceneCanvas({
     const notifySurfaceHealth = (healthy: boolean) => {
       if (previewSurfaceServingRef.current === healthy) return;
       previewSurfaceServingRef.current = healthy;
+      syncNativeOwning();
       previewSurfaceHealthCbRef.current?.(healthy);
       if (!healthy && active) {
         scheduleDirtyRef.current();
@@ -255,6 +293,7 @@ export function SceneCanvas({
       }
       if (previewSurfaceServingRef.current) {
         previewSurfaceServingRef.current = false;
+        syncNativeOwning();
         previewSurfaceHealthCbRef.current?.(false);
       }
     };
@@ -279,6 +318,7 @@ export function SceneCanvas({
     const notifyHealth = (healthy: boolean) => {
       if (mirrorServingRef.current === healthy) return;
       mirrorServingRef.current = healthy;
+      syncNativeOwning();
       mirrorHealthCbRef.current?.(healthy);
       if (!healthy && active) {
         scheduleDirtyRef.current();
@@ -383,6 +423,7 @@ export function SceneCanvas({
       mirrorStateRef.current = setMirrorEnabled(mirrorStateRef.current, false, Date.now());
       if (mirrorServingRef.current) {
         mirrorServingRef.current = false;
+        syncNativeOwning();
         mirrorHealthCbRef.current?.(false);
       }
       void nativeRendererSetPreviewMirror(false);
@@ -530,24 +571,119 @@ export function SceneCanvas({
     };
   }, [engine, fitMode, safeW, safeH, previewFpsCap]);
 
+  const mappingW = containerSize.width > 0 ? containerSize.width : safeW;
+  const mappingH = containerSize.height > 0 ? containerSize.height : safeH;
+  const mappingState = useMemo(
+    () => resolvePreviewOutputMappingState(outputMapping, mappingW, mappingH, nativeOwning),
+    [outputMapping, mappingW, mappingH, nativeOwning]
+  );
+
+  const mappingWrapperStyle: CSSProperties | undefined =
+    mappingState.mappingTransform || mappingState.softEdgeMask
+      ? {
+          ...(mappingState.mappingTransform
+            ? {
+                transform: mappingState.mappingTransform,
+                transformOrigin: '0 0',
+                willChange: 'transform',
+              }
+            : {}),
+          ...(mappingState.softEdgeMask
+            ? {
+                maskImage: mappingState.softEdgeMask,
+                WebkitMaskImage: mappingState.softEdgeMask,
+                maskComposite:
+                  mappingState.softEdgeMask.includes('to bottom') &&
+                  mappingState.softEdgeMask.includes('to right')
+                    ? 'intersect'
+                    : undefined,
+                WebkitMaskComposite:
+                  mappingState.softEdgeMask.includes('to bottom') &&
+                  mappingState.softEdgeMask.includes('to right')
+                    ? 'source-in'
+                    : undefined,
+              }
+            : {}),
+        }
+      : undefined;
+
   return (
     <div ref={containerRef} className={`relative bg-black overflow-hidden ${className}`}>
-      <canvas
-        ref={canvas2dRef}
-        width={safeW}
-        height={safeH}
-        aria-label="Compositor output canvas"
-        className="block h-full w-full bg-black object-contain"
-        style={{ display: visibleBackend === 'canvas2d' ? 'block' : 'none' }}
-      />
-      <canvas
-        ref={canvasGlRef}
-        width={safeW}
-        height={safeH}
-        aria-label="WebGL GPU compositor output canvas"
-        className="block h-full w-full bg-black object-contain"
-        style={{ display: visibleBackend === 'webgl' ? 'block' : 'none' }}
-      />
+      <div
+        data-preview-mapping-active={mappingState.applyCssMapping ? 'true' : 'false'}
+        className="relative flex h-full w-full items-center justify-center"
+        style={mappingWrapperStyle}
+      >
+        <canvas
+          ref={canvas2dRef}
+          width={safeW}
+          height={safeH}
+          aria-label="Compositor output canvas"
+          className="block h-full w-full bg-black object-contain"
+          style={{ display: visibleBackend === 'canvas2d' ? 'block' : 'none' }}
+        />
+        <canvas
+          ref={canvasGlRef}
+          width={safeW}
+          height={safeH}
+          aria-label="WebGL GPU compositor output canvas"
+          className="block h-full w-full bg-black object-contain"
+          style={{ display: visibleBackend === 'webgl' ? 'block' : 'none' }}
+        />
+        {mappingState.showTestPattern && (
+          <svg
+            aria-hidden="true"
+            data-preview-test-pattern="true"
+            viewBox="0 0 1000 1000"
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 z-[5] h-full w-full"
+          >
+            <rect x="0" y="0" width="1000" height="1000" fill="rgba(21, 23, 27, 0.35)" />
+            {[1, 2, 3, 4, 5, 6, 7].map((i) => {
+              const p = i * 125;
+              return (
+                <g key={i} stroke="rgba(255,255,255,0.28)" strokeWidth="2">
+                  <line x1={p} y1="0" x2={p} y2="1000" />
+                  <line x1="0" y1={p} x2="1000" y2={p} />
+                </g>
+              );
+            })}
+            <line x1="500" y1="0" x2="500" y2="1000" stroke="#2fc4d9" strokeWidth="4" />
+            <line x1="0" y1="500" x2="1000" y2="500" stroke="#2fc4d9" strokeWidth="4" />
+            <line x1="0" y1="0" x2="1000" y2="1000" stroke="#f0a43a" strokeWidth="3" />
+            <line x1="1000" y1="0" x2="0" y2="1000" stroke="#f0a43a" strokeWidth="3" />
+            <rect x="2" y="2" width="996" height="996" fill="none" stroke="#f0a43a" strokeWidth="4" />
+            <circle cx="500" cy="500" r="180" fill="none" stroke="#ffffff" strokeWidth="4" />
+          </svg>
+        )}
+        {mappingState.activeSlices && mappingState.activeSlices.length > 1 && (
+          <svg
+            aria-hidden="true"
+            data-preview-slice-guides="true"
+            viewBox="0 0 1000 1000"
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 z-[4] h-full w-full"
+          >
+            {mappingState.activeSlices.map((s) => {
+              const pts = [s.topLeft, s.topRight, s.bottomRight, s.bottomLeft]
+                .map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`)
+                .join(' ');
+              return (
+                <polygon
+                  key={s.id}
+                  points={pts}
+                  fill="none"
+                  stroke="#2fc4d9"
+                  strokeWidth="3"
+                  strokeDasharray="10 6"
+                  opacity="0.85"
+                />
+              );
+            })}
+          </svg>
+        )}
+      </div>
     </div>
   );
 }
+

@@ -1,10 +1,13 @@
-name: Microsoft Store MSIX
+name: Microsoft Store
 
 on:
+  push:
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
     inputs:
       publish_to_store:
-        description: "Publish MSIX update to Microsoft Store (manual fallback; build.yml auto-publishes on push to main/tags)"
+        description: "Submit MSIX package to Microsoft Store"
         required: false
         type: boolean
         default: false
@@ -18,13 +21,13 @@ concurrency:
 
 jobs:
   build-msix:
-    name: Build VJexa MSIX (Windows x64)
+    name: Build Store Package
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Source
         uses: actions/checkout@v4
 
       - name: Setup Node.js
@@ -32,15 +35,16 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Setup Rust toolchain
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Rust build
+      - name: Cache Rust Build
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "src-tauri -> target"
+          workspaces: src-tauri -> target
+          key: msix-store
 
-      - name: Install frontend dependencies
+      - name: Install Dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -50,7 +54,7 @@ jobs:
           npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Resolve & validate 4-part MSIX version
+      - name: Resolve Store Version
         id: ver
         shell: pwsh
         env:
@@ -61,19 +65,25 @@ jobs:
           if ($raw -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
             throw "MSIX packaging requires a strict X.Y.Z version in src-tauri/tauri.conf.json, got '$raw'."
           }
-          $major = [int]$Matches[1]
-          $minor = [int]$Matches[2]
-          $runNumber = [int]$env:RUN_NUMBER
-          if ($runNumber -gt 65535) {
-            throw "MSIX build segment exceeded 65535 ($runNumber)."
+          $major = $Matches[1]
+          $minor = $Matches[2]
+          $isTagRelease = "${{ github.ref }}".StartsWith("refs/tags/v")
+          if ($isTagRelease) {
+            $appVersion = $raw
+            $msixVersion = "$raw.0"
+          } else {
+            $runNumber = [int]$env:RUN_NUMBER
+            if ($runNumber -gt 65535) {
+              throw "MSIX build segment exceeded 65535 ($runNumber)."
+            }
+            $appVersion = "$major.$minor.$runNumber"
+            $msixVersion = "$appVersion.0"
           }
-          $appVersion = "$major.$minor.$runNumber"
-          $msixVersion = "$appVersion.0"
-          Write-Host "Packaging VJexa MSIX version: $msixVersion (base $raw, run #$runNumber)"
+          Write-Host "Packaging VJexa MSIX app version: $appVersion (MSIX: $msixVersion, base: $raw)"
           "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "msix_version=$msixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Download, verify & stage bundled LGPL FFmpeg (Windows x64)
+      - name: Download FFmpeg
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -82,6 +92,7 @@ jobs:
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
           $releaseBase = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+          $checksumsUrl = "$releaseBase/checksums.sha256"
           $checksumsPath = Join-Path $env:RUNNER_TEMP "ffmpeg-checksums.sha256"
           $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-lgpl.zip"
           $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
@@ -110,55 +121,148 @@ jobs:
             return ($cands | Sort-Object Priority, Name | Select-Object -First 1)
           }
 
+          function Invoke-DownloadWithRetry {
+            param(
+              [string]$Uri,
+              [string]$OutFile,
+              [int]$MaxAttempts = 3,
+              [hashtable]$Headers = @{}
+            )
+            for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+              try {
+                if (Test-Path $OutFile) { Remove-Item $OutFile -Force -ErrorAction SilentlyContinue }
+                $params = @{
+                  Uri             = $Uri
+                  OutFile         = $OutFile
+                  UseBasicParsing = $true
+                  TimeoutSec      = 120
+                }
+                if ($Headers.Count -gt 0) { $params.Headers = $Headers }
+                Invoke-WebRequest @params
+                return $true
+              } catch {
+                $status = $null
+                if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                  $status = [int]$_.Exception.Response.StatusCode
+                }
+                $msg = if ($status) { "HTTP $status" } else { $_.Exception.Message }
+                Write-Warning "Download attempt $attempt/$MaxAttempts failed for $Uri ($msg)"
+                if ($status -eq 404 -and $attempt -ge 2) {
+                  return $false
+                }
+                if ($attempt -lt $MaxAttempts) {
+                  Start-Sleep -Seconds (5 * $attempt)
+                }
+              }
+            }
+            return $false
+          }
+
           $picked = $null
           $zipUrl = $null
-          try {
-            Invoke-WebRequest -Uri "$releaseBase/checksums.sha256" -OutFile $checksumsPath -UseBasicParsing -TimeoutSec 60
-            $picked = Select-LgplWin64FromLines -Lines (Get-Content $checksumsPath)
-            if ($picked) { $zipUrl = "$releaseBase/$($picked.Name)" }
-          } catch {
-            Write-Warning "Could not read latest checksums.sha256: $($_.Exception.Message)"
+
+          Write-Host "Fetching official FFmpeg checksums manifest: $checksumsUrl"
+          if (Invoke-DownloadWithRetry -Uri $checksumsUrl -OutFile $checksumsPath -MaxAttempts 2) {
+            $lines = Get-Content -Path $checksumsPath
+            $candidate = Select-LgplWin64FromLines -Lines $lines
+            if ($candidate) {
+              $picked = $candidate
+              $zipUrl = "$releaseBase/$($candidate.Name)"
+            } else {
+              Write-Warning "checksums.sha256 from latest did not contain a valid static win64-lgpl ZIP entry; falling back to GitHub Releases API."
+            }
+          } else {
+            Write-Warning "Could not fetch latest/checksums.sha256 (BtbN tag may be rotating or temporarily unavailable); falling back to GitHub Releases API."
           }
 
           if (-not $picked) {
-            $headers = @{ "User-Agent" = "VJexa-MSIX-Build" }
-            if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $env:GH_TOKEN" }
-            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=10" -Headers $headers -TimeoutSec 60
-            foreach ($rel in @($releases | Where-Object { -not $_.draft })) {
-              $cands = @()
-              foreach ($asset in @($rel.assets)) {
-                $lower = [string]$asset.name.ToLower()
+            $apiHeaders = @{
+              "Accept"     = "application/vnd.github+json"
+              "User-Agent" = "VJexa-CI"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+              $apiHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)"
+            }
+
+            $releasesUrl = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=10"
+            Write-Host "Querying BtbN/FFmpeg-Builds releases API: $releasesUrl"
+            $releases = Invoke-RestMethod -Uri $releasesUrl -Headers $apiHeaders -TimeoutSec 60
+
+            $orderedReleases = @($releases | Where-Object { -not $_.draft }) | Sort-Object @{ Expression = { if ($_.tag_name -eq "latest") { 0 } else { 1 } } }, @{ Expression = { $_.published_at }; Descending = $true }
+
+            foreach ($rel in $orderedReleases) {
+              $assets = @($rel.assets)
+              if ($assets.Count -eq 0) { continue }
+
+              $csAsset = $assets | Where-Object { $_.name -eq "checksums.sha256" } | Select-Object -First 1
+              if ($csAsset -and $csAsset.browser_download_url) {
+                if (Invoke-DownloadWithRetry -Uri $csAsset.browser_download_url -OutFile $checksumsPath -MaxAttempts 2) {
+                  $lines = Get-Content -Path $checksumsPath
+                  $candidate = Select-LgplWin64FromLines -Lines $lines
+                  if ($candidate) {
+                    $zipAsset = $assets | Where-Object { $_.name -eq $candidate.Name } | Select-Object -First 1
+                    if ($zipAsset -and $zipAsset.browser_download_url) {
+                      $picked = $candidate
+                      $zipUrl = $zipAsset.browser_download_url
+                      Write-Host "Selected $($candidate.Name) from release tag '$($rel.tag_name)' via checksums.sha256."
+                      break
+                    }
+                  }
+                }
+              }
+
+              $zipCandidates = @()
+              foreach ($asset in $assets) {
+                $name = [string]$asset.name
+                $lower = $name.ToLower()
                 $digest = [string]$asset.digest
                 if ($lower.EndsWith(".zip") -and $lower.Contains("win64-lgpl") -and -not $lower.Contains("shared") -and $digest -match '^sha256:([0-9a-fA-F]{64})$') {
                   $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
-                  $cands += [PSCustomObject]@{ Priority = $prio; Name = $asset.name; Hash = $Matches[1].ToLower(); Url = $asset.browser_download_url }
+                  $zipCandidates += [PSCustomObject]@{
+                    Priority = $prio
+                    Name     = $name
+                    Hash     = $Matches[1].ToLower()
+                    Url      = [string]$asset.browser_download_url
+                  }
                 }
               }
-              $best = $cands | Sort-Object Priority, Name | Select-Object -First 1
-              if ($best) {
-                $picked = $best
-                $zipUrl = $best.Url
+              $apiPicked = $zipCandidates | Sort-Object Priority, Name | Select-Object -First 1
+              if ($apiPicked) {
+                $picked = [PSCustomObject]@{ Priority = $apiPicked.Priority; Name = $apiPicked.Name; Hash = $apiPicked.Hash }
+                $zipUrl = $apiPicked.Url
+                Write-Host "Selected $($apiPicked.Name) from release tag '$($rel.tag_name)' via GitHub asset SHA-256 digest."
                 break
               }
             }
           }
 
           if (-not $picked -or -not $zipUrl) {
-            throw "Could not locate a verified static win64-lgpl FFmpeg ZIP build."
+            Write-Error "Could not locate a verified static win64-lgpl ZIP build from BtbN/FFmpeg-Builds (tried latest checksums.sha256 and GitHub Releases API)."
+            exit 1
           }
 
-          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 180
+          Write-Host "Downloading verified LGPL archive: $zipUrl"
+          if (-not (Invoke-DownloadWithRetry -Uri $zipUrl -OutFile $zipPath -MaxAttempts 3)) {
+            Write-Error "Failed to download FFmpeg archive after 3 attempts: $zipUrl"
+            exit 1
+          }
+
           $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
           if ($actualHash -ne $picked.Hash) {
-            throw "FFmpeg SHA-256 mismatch! Expected $($picked.Hash), got $actualHash."
+            Write-Error "FFmpeg SHA-256 mismatch! Expected $($picked.Hash), got $actualHash."
+            exit 1
           }
+          Write-Host "SHA-256 verified OK: $actualHash"
 
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
           $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
           $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
           $licenseTxt = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
+
           if (-not $ffmpegExe -or -not $ffprobeExe) {
-            throw "FFmpeg archive missing ffmpeg.exe or ffprobe.exe."
+            Write-Error "Downloaded FFmpeg archive did not contain both ffmpeg.exe and ffprobe.exe."
+            exit 1
           }
 
           Copy-Item $ffmpegExe.FullName -Destination (Join-Path $destDir "ffmpeg.exe") -Force
@@ -179,17 +283,24 @@ jobs:
 
           "VJEXA_FFMPEG_ZIP_URL=$zipUrl" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
           "VJEXA_FFMPEG_SHA256=$actualHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+
           Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
           Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $destDir | Select-Object Name, Length
 
-      - name: Build Tauri v2 desktop binary (Store mode, no NSIS/MSI bundle)
+      - name: Build Store Binary
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if (-not "${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $env:VITE_APP_BUILD_NUMBER = "${{ github.run_number }}"
+          } else {
+            Remove-Item Env:VITE_APP_BUILD_NUMBER -ErrorAction SilentlyContinue
+          }
           # tauri build --no-bundle enables custom-protocol and embeds ../dist properly (unlike raw cargo build).
           npx @tauri-apps/cli@2 build --no-bundle --features msix-store
 
-      - name: Stage MSIX layout and generate Store PNG assets
+      - name: Stage Package and Icons
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -255,7 +366,8 @@ jobs:
           }
           Set-Content -Path (Join-Path $stage "AppxManifest.xml") -Value $manifest -Encoding utf8
 
-      - name: Pack MSIX with MakeAppx.exe
+      - name: Pack MSIX Package
+        id: pack
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -274,9 +386,8 @@ jobs:
           (Get-FileHash -Path $outFile -Algorithm SHA256).Hash.ToLower() + "  $outFile" | Set-Content -Path "$outFile.sha256" -Encoding utf8
           "msix_file=$outFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Get-Item $outFile | Select-Object Name, Length
-        id: pack
 
-      - name: Upload MSIX artifact
+      - name: Upload Store Package
         uses: actions/upload-artifact@v4
         with:
           name: VJexa-MSIX
@@ -285,7 +396,7 @@ jobs:
             ${{ steps.pack.outputs.msix_file }}.sha256
           if-no-files-found: error
 
-      - name: Check Microsoft Store secrets availability
+      - name: Check Store Credentials
         id: creds
         shell: pwsh
         env:
@@ -308,15 +419,15 @@ jobs:
             Write-Host "Skipping automatic Microsoft Store submission (one or more MS_* GitHub Secrets are not set yet)."
           }
 
-      - name: Set up Microsoft Store Developer CLI
+      - name: Setup Store Developer CLI
         if: |
-          inputs.publish_to_store == true &&
+          ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_to_store == true)) &&
           steps.creds.outputs.ready == 'true'
         uses: microsoft/microsoft-store-apppublisher@v1
 
-      - name: Publish MSIX update to Microsoft Store
+      - name: Submit to Microsoft Store
         if: |
-          inputs.publish_to_store == true &&
+          ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_to_store == true)) &&
           steps.creds.outputs.ready == 'true'
         shell: pwsh
         env:

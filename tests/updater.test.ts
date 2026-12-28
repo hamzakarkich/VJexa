@@ -16,6 +16,7 @@ vi.mock('@tauri-apps/plugin-process', () => ({
 import {
   compareSemver,
   dismissAnnouncementId,
+  extractAnnouncementTargetVersion,
   filterActiveAnnouncements,
   isAllowedUpdateManifestUrl,
   isSafeHttpsUrl,
@@ -222,6 +223,70 @@ describe('remoteConfig validation & announcements', () => {
 
     const afterDismiss = filterActiveAnnouncements(config, '0.2.0', dismissed);
     expect(afterDismiss.map((a) => a.id)).toEqual(['maint-1']);
+  });
+
+  it('suppresses self-update and older-version release announcements while showing newer updates', () => {
+    const releaseCfg: RemoteConfig = {
+      schemaVersion: 1,
+      updatedAt: '2026-12-28T13:44:26Z',
+      updatePolicy: {
+        recommendedVersion: '0.2.135',
+        minimumSafeVersion: null,
+        disabledVersions: [],
+        criticalVersions: [],
+        releaseNotesOverrides: {},
+      },
+      announcements: [
+        {
+          id: 'vjexa-0-2-135-release',
+          title: 'VJexa 0.2.135',
+          message: 'A new stable update of VJexa is available with the latest improvements, fixes, and performance enhancements.',
+          date: '2026-12-28',
+          severity: 'feature',
+          active: true,
+          linkUrl: 'https://github.com/hamzakarkich/VJexa/releases/tag/stable',
+          linkLabel: 'View Stable Release',
+        },
+        {
+          id: 'vjexa-0-2-136-release',
+          title: 'VJexa 0.2.136',
+          message: 'A new stable update of VJexa is available.',
+          date: '2026-12-29',
+          severity: 'feature',
+          active: true,
+          linkUrl: 'https://github.com/hamzakarkich/VJexa/releases/tag/stable',
+          linkLabel: 'View Stable Release',
+        },
+        {
+          id: 'general-tip',
+          title: 'Tip: Keyboard Shortcuts',
+          message: 'Press B for blackout anytime during live shows.',
+          date: '2026-12-28',
+          severity: 'info',
+          active: true,
+        },
+      ],
+    };
+
+    expect(extractAnnouncementTargetVersion(releaseCfg.announcements[0])).toBe('0.2.135');
+    expect(extractAnnouncementTargetVersion(releaseCfg.announcements[1])).toBe('0.2.136');
+    expect(extractAnnouncementTargetVersion(releaseCfg.announcements[2])).toBeNull();
+
+    // On v0.2.135: suppress 0.2.135 self-update, keep 0.2.136 and general tip.
+    expect(filterActiveAnnouncements(releaseCfg, '0.2.135', []).map((a) => a.id)).toEqual([
+      'vjexa-0-2-136-release',
+      'general-tip',
+    ]);
+    // On v0.2.136: suppress both 0.2.135 and 0.2.136, keep general tip.
+    expect(filterActiveAnnouncements(releaseCfg, '0.2.136', []).map((a) => a.id)).toEqual([
+      'general-tip',
+    ]);
+    // On v0.2.134: both newer release announcements stay visible.
+    expect(filterActiveAnnouncements(releaseCfg, '0.2.134', []).map((a) => a.id)).toEqual([
+      'vjexa-0-2-135-release',
+      'vjexa-0-2-136-release',
+      'general-tip',
+    ]);
   });
 });
 

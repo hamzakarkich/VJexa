@@ -12,7 +12,9 @@
 use super::audio_engine::{
     compute_effective_audio_gain, AudioRingBuffer, LayerAudioState, MasterAudioState,
 };
-use super::audio_pipeline::{NativeAudioVisualizerPipeline, RingBufferAudioSource};
+use super::audio_pipeline::{
+    AudioFrameSource, NativeAudioVisualizerPipeline, RingBufferAudioSource,
+};
 use super::decoder::validate_media_path;
 use super::visualizer_native::VisualizerSyncFrame;
 use serde::{Deserialize, Serialize};
@@ -593,12 +595,46 @@ impl NativeAudioController {
     }
 
     /// Drains pending analysis samples into `pipeline` and returns the latest FFT frame.
+    /// Keeps only the newest `fft_size` frames so polling slower than the audio callback
+    /// never accumulates stale backlog or drops fresh transients. Zero heap allocations.
     pub fn sample_visualizer_frame(
         &self,
         pipeline: &mut NativeAudioVisualizerPipeline,
     ) -> VisualizerSyncFrame {
+        let fft_frames = pipeline.fft_size().clamp(64, 2048);
         let mut chunk = [0.0_f32; 4096];
-        let frames = self.analysis_ring.pop_interleaved_padded(&mut chunk);
+        let mut tail = [0.0_f32; 4096];
+        let mut total_drained = 0usize;
+        let mut tail_frames = 0usize;
+        // Drain all currently queued audio (analysis_ring capacity is 4,096 frames)
+        // while keeping the newest `fft_frames` interleaved stereo samples.
+        for _ in 0..4 {
+            let frames = self.analysis_ring.pop_interleaved_padded(&mut chunk);
+            if frames == 0 {
+                break;
+            }
+            total_drained += frames;
+            if frames >= fft_frames {
+                let keep_start = (frames - fft_frames) * 2;
+                let keep_len = fft_frames * 2;
+                tail[..keep_len].copy_from_slice(&chunk[keep_start..frames * 2]);
+                tail_frames = fft_frames;
+            } else {
+                let keep_prev = tail_frames.min(fft_frames - frames);
+                if keep_prev > 0 {
+                    let drop_prev = tail_frames - keep_prev;
+                    if drop_prev > 0 {
+                        tail.copy_within(drop_prev * 2..tail_frames * 2, 0);
+                    }
+                    tail[keep_prev * 2..(keep_prev + frames) * 2]
+                        .copy_from_slice(&chunk[..frames * 2]);
+                    tail_frames = keep_prev + frames;
+                } else {
+                    tail[..frames * 2].copy_from_slice(&chunk[..frames * 2]);
+                    tail_frames = frames;
+                }
+            }
+        }
         let layer_audio = LayerAudioState {
             media_type: "audio".to_string(),
             enabled: true,
@@ -612,8 +648,20 @@ impl NativeAudioController {
             blackout: self.shared.blackout.load(Ordering::Relaxed),
         };
         if let Ok(mut src) = self.analysis_source.lock() {
-            if frames > 0 {
-                let _ = src.push_interleaved(&chunk[..frames * 2]);
+            if total_drained > 0 {
+                if tail_frames >= fft_frames {
+                    src.clear();
+                    let _ = src.push_interleaved(&tail[..tail_frames * 2]);
+                } else {
+                    let avail = src.available_frames();
+                    let mut excess = avail.saturating_add(tail_frames).saturating_sub(fft_frames);
+                    while excess > 0 {
+                        let step = excess.min(2048);
+                        let _ = src.read_stereo_frames(&mut chunk[..step * 2]);
+                        excess -= step;
+                    }
+                    let _ = src.push_interleaved(&tail[..tail_frames * 2]);
+                }
             }
             let _beat = pipeline.tick(&mut *src, &layer_audio, &master_audio);
         }
@@ -1364,6 +1412,34 @@ mod tests {
         let active = ctrl.sample_visualizer_frame(&mut pipeline);
         assert!(active.bass.is_finite() && active.mid.is_finite() && active.high.is_finite());
         assert!(!active.bins.is_empty());
+    }
+
+    #[test]
+    fn sample_visualizer_frame_keeps_newest_window_without_stale_backlog() {
+        let ctrl = NativeAudioController::new();
+        let mut pipeline = NativeAudioVisualizerPipeline::new(48_000, 1024);
+
+        // Push 2,560 frames of silence followed by 1,024 frames of strong mid tone (total 3,584 < 4,096).
+        // Old code left stale silence ahead of the tone and grew backlog on every 33 ms poll.
+        let silence = vec![0.0_f32; 2_560 * 2];
+        assert_eq!(ctrl.analysis_ring.push_interleaved(&silence), 2_560);
+        let tone: Vec<f32> = (0..1_024)
+            .flat_map(|i| {
+                let s = (std::f32::consts::TAU * 1_000.0 * (i as f32) / 48_000.0).sin() * 0.7;
+                [s, s]
+            })
+            .collect();
+        assert_eq!(ctrl.analysis_ring.push_interleaved(&tone), 1_024);
+
+        let frame = ctrl.sample_visualizer_frame(&mut pipeline);
+        let peak = frame.bins.iter().copied().max().unwrap_or(0);
+        assert!(
+            peak > 150,
+            "expected fresh tone to light visualizer immediately without stale backlog, got {peak}"
+        );
+        // Ring and staging buffer should both be completely drained after one poll.
+        assert_eq!(ctrl.analysis_ring.available_read_frames(), 0);
+        assert_eq!(ctrl.analysis_source.lock().unwrap().available_frames(), 0);
     }
 
     #[test]

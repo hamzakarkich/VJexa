@@ -22,12 +22,18 @@ const SILENT_DATA: VisualizerSyncFrame = {
 function readScaledBin(bins: ArrayLike<number>, index: number, total: number, sensitivity: number): number {
   const len = bins.length;
   if (len === 0) return 0;
-  // Use lower 78% of FFT bins so musical frequencies fill the whole width.
-  const usable = Math.max(1, Math.floor(len * 0.78));
-  const pos = Math.min(usable - 1, Math.floor((index / Math.max(1, total)) * usable));
-  const raw = Number(bins[pos] ?? 0);
-  if (!Number.isFinite(raw)) return 0;
-  return clamp((raw / 255) * sensitivity, 0, 1);
+  // Native Rust FFT sends 64 log-spaced musical bins (30 Hz..18 kHz): keep 100% with peak pooling.
+  // Web Audio sends 32 linear bins: trim to lower 78% so musical frequencies fill the width.
+  const usable = len >= 64 ? len : Math.max(1, Math.floor(len * 0.78));
+  const denom = Math.max(1, total);
+  const start = Math.min(usable - 1, Math.floor((index / denom) * usable));
+  const end = Math.min(usable, Math.max(start + 1, Math.ceil(((index + 1) / denom) * usable)));
+  let peak = 0;
+  for (let i = start; i < end; i += 1) {
+    const val = Number(bins[i] ?? 0);
+    if (Number.isFinite(val) && val > peak) peak = val;
+  }
+  return clamp((peak / 255) * sensitivity, 0, 1);
 }
 
 function readWaveSample(wave: ArrayLike<number>, index: number, total: number, sensitivity: number): number {
