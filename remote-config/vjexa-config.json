@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-27T21:33:16Z",
+  "updatedAt": "2026-12-28T13:44:26Z",
   "updatePolicy": {
-    "recommendedVersion": "0.2.130",
+    "recommendedVersion": "0.2.135",
     "minimumSafeVersion": null,
     "disabledVersions": [],
     "criticalVersions": [],
@@ -26,10 +26,10 @@
   },
   "announcements": [
     {
-      "id": "vjexa-0-2-130-release",
-      "title": "VJexa 0.2.130",
+      "id": "vjexa-0-2-135-release",
+      "title": "VJexa 0.2.135",
       "message": "A new stable update of VJexa is available with the latest improvements, fixes, and performance enhancements.",
-      "date": "2026-12-27",
+      "date": "2026-12-28",
       "severity": "feature",
       "active": true,
       "linkUrl": "https://github.com/hamzakarkich/VJexa/releases/tag/stable",
