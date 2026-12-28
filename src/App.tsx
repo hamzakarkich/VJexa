@@ -258,13 +258,16 @@ import { SettingsDialog } from './components/SettingsDialog';
 import { ScheduledTimerDialog } from './components/ScheduledTimerDialog';
 import {
   DEFAULT_SCHEDULED_CUE_CONFIG,
+  MAX_SCHEDULED_CUES,
+  SCHEDULED_CUES_STORAGE_KEY,
+  collectDueScheduledCues,
   formatRemainingTime,
   formatTriggerSummary,
-  parseClockTime,
-  resolveCountdownTimestamp,
-  resolveNextClockTimestamp,
-  shouldFireScheduledCue,
+  getNextArmedCue,
+  resolveCueTargetTimestamp,
+  sanitizeLoadedCues,
   type ScheduledCueConfig,
+  type ScheduledCueItem,
 } from './lib/scheduledCue';
 import {
   ContextMenu,
@@ -479,11 +482,19 @@ function VJexaStudio() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'output' | 'shortcuts' | 'preferences' | 'engine' | 'remote' | 'updates'>('output');
   const [timerDialogOpen, setTimerDialogOpen] = useState(false);
-  const [scheduledCueConfig, setScheduledCueConfig] = useState<ScheduledCueConfig>(
+  const [scheduledCues, setScheduledCues] = useState<ScheduledCueItem[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(SCHEDULED_CUES_STORAGE_KEY);
+      if (!raw) return [];
+      return sanitizeLoadedCues(JSON.parse(raw));
+    } catch {
+      return [];
+    }
+  });
+  const [scheduledCueDraft, setScheduledCueDraft] = useState<ScheduledCueConfig>(
     DEFAULT_SCHEDULED_CUE_CONFIG
   );
-  const [scheduledCueTargetMs, setScheduledCueTargetMs] = useState<number | null>(null);
-  const [scheduledCueArmed, setScheduledCueArmed] = useState(false);
+  const [editingCueId, setEditingCueId] = useState<string | null>(null);
   const [scheduledCueNowMs, setScheduledCueNowMs] = useState(() => Date.now());
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -554,11 +565,11 @@ function VJexaStudio() {
   transitionTypeRef.current = transitionType;
   const decksRef = useRef(decks);
   decksRef.current = decks;
-  const scheduledCueFiredRef = useRef(false);
-  const scheduledCueConfigRef = useRef(scheduledCueConfig);
-  scheduledCueConfigRef.current = scheduledCueConfig;
-  const scheduledCueTargetMsRef = useRef(scheduledCueTargetMs);
-  scheduledCueTargetMsRef.current = scheduledCueTargetMs;
+  const firedCueIdsRef = useRef<Set<string>>(new Set());
+  const scheduledCuesRef = useRef(scheduledCues);
+  scheduledCuesRef.current = scheduledCues;
+  const scheduledCueDraftRef = useRef(scheduledCueDraft);
+  scheduledCueDraftRef.current = scheduledCueDraft;
   const nativeAudioSyncRef = useRef<NativeAudioSyncState>(createNativeAudioSyncState());
   const avDriftStateRef = useRef<AvDriftState>(createAvDriftState());
   const nativeAudioLastPosMsRef = useRef<number>(0);
@@ -3303,10 +3314,50 @@ function VJexaStudio() {
     [engine, showStatus]
   );
 
+  const findSchedulableClip = useCallback((clipId: string): Clip | undefined => {
+    for (const deck of decksRef.current) {
+      const found = deck.clips.find(
+        (c) =>
+          c.id === clipId &&
+          (c.mediaType === 'video' || c.mediaType === 'image' || c.mediaType === 'audio')
+      );
+      if (found) return found;
+    }
+    return undefined;
+  }, []);
+
+  const armedCueCount = useMemo(
+    () => scheduledCues.filter((c) => c.armed && !c.fired).length,
+    [scheduledCues]
+  );
+  const nextArmedCue = useMemo(() => getNextArmedCue(scheduledCues), [scheduledCues]);
+
+  // Persist cue definitions safely; always store disarmed so nothing auto-fires after restart.
+  useEffect(() => {
+    try {
+      const toPersist = scheduledCues.map((c) => ({
+        id: c.id,
+        clipId: c.clipId,
+        mode: c.mode,
+        clockTime: c.clockTime,
+        countdownMinutes: c.countdownMinutes,
+        countdownSeconds: c.countdownSeconds,
+        action: c.action,
+        loop: c.loop,
+        armed: false,
+        targetMs: null,
+        fired: false,
+      }));
+      window.localStorage.setItem(SCHEDULED_CUES_STORAGE_KEY, JSON.stringify(toPersist));
+    } catch {
+      // Ignore storage quota or privacy-mode errors.
+    }
+  }, [scheduledCues]);
+
   const handleOpenTimerDialog = useCallback(() => {
     const now = Date.now();
     setScheduledCueNowMs(now);
-    setScheduledCueConfig((prev) => {
+    setScheduledCueDraft((prev) => {
       const allSchedulable = decksRef.current
         .flatMap((d) => d.clips)
         .filter(
@@ -3321,17 +3372,15 @@ function VJexaStudio() {
     setTimerDialogOpen(true);
   }, []);
 
-  const handleStartScheduledCue = useCallback(() => {
-    const cfg = scheduledCueConfigRef.current;
-    const selectedClip = decksRef.current
-      .flatMap((d) => d.clips)
-      .find(
-        (c) =>
-          c.id === cfg.clipId &&
-          (c.mediaType === 'video' || c.mediaType === 'image' || c.mediaType === 'audio')
-      );
+  const handleAddAndArmCue = useCallback(() => {
+    if (scheduledCuesRef.current.length >= MAX_SCHEDULED_CUES) {
+      showStatus(`Maximum of ${MAX_SCHEDULED_CUES} scheduled cues reached`, 3500);
+      return;
+    }
+    const cfg = scheduledCueDraftRef.current;
+    const selectedClip = findSchedulableClip(cfg.clipId);
     if (!selectedClip) {
-      showStatus('Select a valid clip before starting the timer', 3000);
+      showStatus('Select a valid clip before adding a cue', 3000);
       return;
     }
     if (!mediaUrlMapRef.current.has(selectedClip.path)) {
@@ -3339,60 +3388,185 @@ function VJexaStudio() {
       return;
     }
     const now = Date.now();
-    const targetMs =
-      cfg.mode === 'clock'
-        ? (() => {
-            const { hh, mm, ss } = parseClockTime(cfg.clockTime);
-            return resolveNextClockTimestamp(hh, mm, ss, now);
-          })()
-        : resolveCountdownTimestamp(cfg.countdownMinutes, cfg.countdownSeconds, now);
-
-    scheduledCueFiredRef.current = false;
-    scheduledCueTargetMsRef.current = targetMs;
+    const targetMs = resolveCueTargetTimestamp(cfg, now);
+    const id = `cue-${now}-${Math.random().toString(36).slice(2, 7)}`;
+    const item: ScheduledCueItem = {
+      ...cfg,
+      id,
+      armed: true,
+      targetMs,
+      fired: false,
+    };
+    firedCueIdsRef.current.delete(id);
     setScheduledCueNowMs(now);
-    setScheduledCueTargetMs(targetMs);
-    setScheduledCueArmed(true);
-    showStatus(`Timer armed — ${formatTriggerSummary(targetMs, now)}`, 3500);
+    setScheduledCues((prev) => [...prev, item]);
+    showStatus(`Cue armed — ${formatTriggerSummary(targetMs, now)}`, 3500);
+  }, [findSchedulableClip, showStatus]);
+
+  const handleSaveEditCue = useCallback(() => {
+    if (!editingCueId) return;
+    const cfg = scheduledCueDraftRef.current;
+    const selectedClip = findSchedulableClip(cfg.clipId);
+    if (!selectedClip) {
+      showStatus('Select a valid clip before saving this cue', 3000);
+      return;
+    }
+    const existing = scheduledCuesRef.current.find((c) => c.id === editingCueId);
+    if (!existing) {
+      setEditingCueId(null);
+      return;
+    }
+    const hasFile = mediaUrlMapRef.current.has(selectedClip.path);
+    const now = Date.now();
+    const shouldStayArmed = existing.armed && !existing.fired && hasFile;
+    const updatedTarget = shouldStayArmed ? resolveCueTargetTimestamp(cfg, now) : null;
+
+    firedCueIdsRef.current.delete(editingCueId);
+    setScheduledCues((prev) =>
+      prev.map((cue) => {
+        if (cue.id !== editingCueId) return cue;
+        return {
+          ...cue,
+          ...cfg,
+          armed: shouldStayArmed,
+          fired: false,
+          targetMs: updatedTarget,
+        };
+      })
+    );
+    setEditingCueId(null);
+    setScheduledCueNowMs(now);
+    if (shouldStayArmed && updatedTarget !== null) {
+      showStatus(`Cue saved & re-armed — ${formatTriggerSummary(updatedTarget, now)}`, 3500);
+    } else if (!hasFile) {
+      showStatus(`Cue saved disarmed: file missing for "${selectedClip.name}"`, 4000);
+    } else {
+      showStatus('Scheduled cue saved', 2200);
+    }
+  }, [editingCueId, findSchedulableClip, showStatus]);
+
+  const handleCancelEditCue = useCallback(() => {
+    setEditingCueId(null);
+  }, []);
+
+  const handleEditCue = useCallback((cueId: string) => {
+    const cue = scheduledCuesRef.current.find((c) => c.id === cueId);
+    if (!cue) return;
+    setScheduledCueDraft({
+      clipId: cue.clipId,
+      mode: cue.mode,
+      clockTime: cue.clockTime,
+      countdownMinutes: cue.countdownMinutes,
+      countdownSeconds: cue.countdownSeconds,
+      action: cue.action,
+      loop: cue.loop,
+    });
+    setEditingCueId(cue.id);
+  }, []);
+
+  const handleDeleteCue = useCallback(
+    (cueId: string) => {
+      firedCueIdsRef.current.delete(cueId);
+      setScheduledCues((prev) => prev.filter((c) => c.id !== cueId));
+      setEditingCueId((prev) => (prev === cueId ? null : prev));
+      showStatus('Scheduled cue deleted', 2000);
+    },
+    [showStatus]
+  );
+
+  const handleToggleArmCue = useCallback(
+    (cueId: string) => {
+      const cue = scheduledCuesRef.current.find((c) => c.id === cueId);
+      if (!cue) return;
+
+      if (cue.armed && !cue.fired) {
+        firedCueIdsRef.current.delete(cueId);
+        setScheduledCues((prev) =>
+          prev.map((c) => (c.id === cueId ? { ...c, armed: false, targetMs: null } : c))
+        );
+        showStatus('Scheduled timer cancelled', 2200);
+        return;
+      }
+
+      const clip = findSchedulableClip(cue.clipId);
+      if (!clip) {
+        showStatus('Cannot arm timer: clip was removed from deck', 4000);
+        return;
+      }
+      if (!mediaUrlMapRef.current.has(clip.path)) {
+        showStatus(`Cannot arm timer: file missing for "${clip.name}"`, 4000);
+        return;
+      }
+
+      const now = Date.now();
+      const targetMs = resolveCueTargetTimestamp(cue, now);
+      firedCueIdsRef.current.delete(cueId);
+      setScheduledCueNowMs(now);
+      setScheduledCues((prev) =>
+        prev.map((c) => (c.id === cueId ? { ...c, armed: true, fired: false, targetMs } : c))
+      );
+      showStatus(`Timer armed — ${formatTriggerSummary(targetMs, now)}`, 3500);
+    },
+    [findSchedulableClip, showStatus]
+  );
+
+  const handleDisarmAllCues = useCallback(() => {
+    setScheduledCues((prev) =>
+      prev.map((c) => {
+        if (c.armed) firedCueIdsRef.current.delete(c.id);
+        return c.armed ? { ...c, armed: false, targetMs: null } : c;
+      })
+    );
+    showStatus('All scheduled timers cancelled', 2500);
   }, [showStatus]);
 
-  const handleCancelScheduledCue = useCallback(() => {
-    scheduledCueFiredRef.current = false;
-    scheduledCueTargetMsRef.current = null;
-    setScheduledCueArmed(false);
-    setScheduledCueTargetMs(null);
-    showStatus('Scheduled timer cancelled', 2200);
-  }, [showStatus]);
-
-  const handleTestScheduledCue = useCallback(() => {
-    fireScheduledCue(scheduledCueConfigRef.current);
+  const handleTestDraftCue = useCallback(() => {
+    fireScheduledCue(scheduledCueDraftRef.current);
   }, [fireScheduledCue]);
 
-  // Drift-free Date.now() scheduler active only while armed.
+  const handleTestSavedCue = useCallback(
+    (cueId: string) => {
+      const cue = scheduledCuesRef.current.find((c) => c.id === cueId);
+      if (cue) fireScheduledCue(cue);
+    },
+    [fireScheduledCue]
+  );
+
+  // Single drift-free Date.now() scheduler active only while >= 1 cue is armed.
   useEffect(() => {
-    if (!scheduledCueArmed) return;
+    if (armedCueCount === 0) return;
     const tick = () => {
       const now = Date.now();
       setScheduledCueNowMs(now);
-      const targetMs = scheduledCueTargetMsRef.current;
-      if (shouldFireScheduledCue(targetMs, true, scheduledCueFiredRef.current, now)) {
-        scheduledCueFiredRef.current = true;
-        scheduledCueTargetMsRef.current = null;
-        setScheduledCueArmed(false);
-        setScheduledCueTargetMs(null);
-        fireScheduledCue(scheduledCueConfigRef.current);
+      const due = collectDueScheduledCues(scheduledCuesRef.current, now).filter(
+        (c) => !firedCueIdsRef.current.has(c.id)
+      );
+      if (due.length === 0) return;
+
+      const dueIds = new Set(due.map((c) => c.id));
+      dueIds.forEach((id) => firedCueIdsRef.current.add(id));
+      setScheduledCues((prev) =>
+        prev.map((c) => (dueIds.has(c.id) ? { ...c, armed: false, fired: true, targetMs: null } : c))
+      );
+
+      // If multiple cues collide in the same tick, trigger only the latest due cue cleanly.
+      const winner = due[due.length - 1];
+      if (due.length > 1) {
+        showStatus(`${due.length} cues due together — playing latest cue`, 3500);
       }
+      fireScheduledCue(winner);
     };
     tick();
     const id = window.setInterval(tick, 200);
     return () => window.clearInterval(id);
-  }, [scheduledCueArmed, fireScheduledCue]);
+  }, [armedCueCount, fireScheduledCue, showStatus]);
 
-  // Keep the target preview clock fresh while the dialog is open and disarmed.
+  // Keep the target preview clock fresh while the dialog is open with no armed cues.
   useEffect(() => {
-    if (!timerDialogOpen || scheduledCueArmed) return;
+    if (!timerDialogOpen || armedCueCount > 0) return;
     const id = window.setInterval(() => setScheduledCueNowMs(Date.now()), 500);
     return () => window.clearInterval(id);
-  }, [timerDialogOpen, scheduledCueArmed]);
+  }, [timerDialogOpen, armedCueCount]);
 
   const addAssetToDeck = useCallback(
     (asset: MediaAsset, targetDeckId?: string) => {
@@ -5764,22 +5938,26 @@ function VJexaStudio() {
             { label: 'MIDI', icon: Sliders, onClick: () => setMidiDialogOpen(true), title: 'Configure MIDI controller & mappings' },
             {
               label:
-                scheduledCueArmed && scheduledCueTargetMs !== null
-                  ? `T-${formatRemainingTime(scheduledCueTargetMs - scheduledCueNowMs)}`
+                nextArmedCue && nextArmedCue.targetMs !== null
+                  ? `T-${formatRemainingTime(nextArmedCue.targetMs - scheduledCueNowMs)}${
+                      armedCueCount > 1 ? ` · ${armedCueCount}` : ''
+                    }`
                   : 'Timer',
               icon: Timer,
               onClick: handleOpenTimerDialog,
               title:
-                scheduledCueArmed && scheduledCueTargetMs !== null
-                  ? `Scheduled timer active — ${formatTriggerSummary(scheduledCueTargetMs, scheduledCueNowMs)}`
-                  : 'Schedule a clip to trigger by clock time or countdown',
+                nextArmedCue && nextArmedCue.targetMs !== null
+                  ? `${armedCueCount} scheduled ${
+                      armedCueCount === 1 ? 'timer' : 'timers'
+                    } active — next: ${formatTriggerSummary(nextArmedCue.targetMs, scheduledCueNowMs)}`
+                  : 'Schedule clips to trigger by clock time or countdown',
               isTimer: true,
             },
             { label: 'Settings', icon: Settings, onClick: () => setSettingsOpen(true), title: 'Settings, shortcuts & engine diagnostics' },
           ].map((btn) => {
             const Icon = btn.icon;
             const activeMidi = btn.label === 'MIDI' && midiConnected;
-            const activeTimer = Boolean('isTimer' in btn && btn.isTimer && scheduledCueArmed);
+            const activeTimer = Boolean('isTimer' in btn && btn.isTimer && armedCueCount > 0);
             return (
               <button
                 key={'isTimer' in btn && btn.isTimer ? 'Timer' : btn.label}
@@ -8260,14 +8438,20 @@ function VJexaStudio() {
         <ScheduledTimerDialog
           decks={decks}
           availabilityByPath={availabilityByPath}
-          config={scheduledCueConfig}
-          armed={scheduledCueArmed}
-          targetMs={scheduledCueTargetMs}
+          cues={scheduledCues}
+          draft={scheduledCueDraft}
+          editingCueId={editingCueId}
           nowMs={scheduledCueNowMs}
-          onChangeConfig={setScheduledCueConfig}
-          onStart={handleStartScheduledCue}
-          onCancel={handleCancelScheduledCue}
-          onTestNow={handleTestScheduledCue}
+          onChangeDraft={setScheduledCueDraft}
+          onAddAndArm={handleAddAndArmCue}
+          onSaveEdit={handleSaveEditCue}
+          onCancelEdit={handleCancelEditCue}
+          onTestDraft={handleTestDraftCue}
+          onToggleArmCue={handleToggleArmCue}
+          onDisarmAll={handleDisarmAllCues}
+          onTestCue={handleTestSavedCue}
+          onEditCue={handleEditCue}
+          onDeleteCue={handleDeleteCue}
           onClose={() => setTimerDialogOpen(false)}
         />
       )}

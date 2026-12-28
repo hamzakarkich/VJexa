@@ -172,3 +172,132 @@ export function formatTriggerSummary(targetMs: number, nowMs: number): string {
   const remaining = formatRemainingTime(safeTarget - safeNow);
   return `${day} ${clock} · in ${remaining}`;
 }
+
+export const MAX_SCHEDULED_CUES = 20;
+
+export const SCHEDULED_CUES_STORAGE_KEY = 'vjexa_scheduled_cues_v1';
+
+export interface ScheduledCueItem extends ScheduledCueConfig {
+  id: string;
+  armed: boolean;
+  targetMs: number | null;
+  fired: boolean;
+}
+
+/**
+ * Normalizes a raw clock string into zero-padded "HH:MM:SS".
+ */
+export function normalizeClockTimeString(raw: unknown): string {
+  if (typeof raw !== 'string') return '00:00:00';
+  const { hh, mm, ss } = parseClockTime(raw);
+  return `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`;
+}
+
+/**
+ * Resolves the next target timestamp for either clock or countdown cue settings.
+ */
+export function resolveCueTargetTimestamp(
+  config: Pick<ScheduledCueConfig, 'mode' | 'clockTime' | 'countdownMinutes' | 'countdownSeconds'>,
+  nowMs: number
+): number {
+  if (config.mode === 'clock') {
+    const { hh, mm, ss } = parseClockTime(config.clockTime);
+    return resolveNextClockTimestamp(hh, mm, ss, nowMs);
+  }
+  return resolveCountdownTimestamp(config.countdownMinutes, config.countdownSeconds, nowMs);
+}
+
+/**
+ * Returns the armed, unfired cue with the earliest valid finite target timestamp.
+ */
+export function getNextArmedCue(cues: ScheduledCueItem[]): ScheduledCueItem | null {
+  let best: ScheduledCueItem | null = null;
+  for (const cue of cues) {
+    if (!cue.armed || cue.fired || cue.targetMs === null || !Number.isFinite(cue.targetMs)) {
+      continue;
+    }
+    if (!best || cue.targetMs < (best.targetMs as number)) {
+      best = cue;
+    }
+  }
+  return best;
+}
+
+/**
+ * Returns all armed, unfired cues that are due at `nowMs`, sorted ascending by `targetMs`.
+ */
+export function collectDueScheduledCues(
+  cues: ScheduledCueItem[],
+  nowMs: number
+): ScheduledCueItem[] {
+  if (!Number.isFinite(nowMs)) return [];
+  return cues
+    .filter((cue) => shouldFireScheduledCue(cue.targetMs, cue.armed, cue.fired, nowMs))
+    .sort((a, b) => (a.targetMs as number) - (b.targetMs as number));
+}
+
+function cueSortRank(cue: ScheduledCueItem): number {
+  if (cue.armed && !cue.fired) return 0;
+  if (!cue.fired) return 1;
+  return 2;
+}
+
+/**
+ * Non-mutating sort: armed upcoming (soonest to latest), then idle/disarmed, then fired/done.
+ */
+export function sortScheduledCues(cues: ScheduledCueItem[]): ScheduledCueItem[] {
+  return [...cues].sort((a, b) => {
+    const rankDiff = cueSortRank(a) - cueSortRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    if (cueSortRank(a) === 0) {
+      const ta = a.targetMs !== null && Number.isFinite(a.targetMs) ? a.targetMs : Number.POSITIVE_INFINITY;
+      const tb = b.targetMs !== null && Number.isFinite(b.targetMs) ? b.targetMs : Number.POSITIVE_INFINITY;
+      return ta - tb;
+    }
+    return 0;
+  });
+}
+
+/**
+ * Safely validates persisted scheduled cues and ALWAYS forces `armed: false`,
+ * `targetMs: null`, and `fired: false` on load so nothing auto-fires after restart.
+ */
+export function sanitizeLoadedCues(raw: unknown): ScheduledCueItem[] {
+  if (!Array.isArray(raw)) return [];
+  const seenIds = new Set<string>();
+  const result: ScheduledCueItem[] = [];
+
+  for (const entry of raw) {
+    if (result.length >= MAX_SCHEDULED_CUES) break;
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const clipId = typeof obj.clipId === 'string' ? obj.clipId.trim() : '';
+    if (!id || !clipId || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const mode: ScheduledCueMode = obj.mode === 'countdown' ? 'countdown' : 'clock';
+    const action: ScheduledCueAction = obj.action === 'fade' ? 'fade' : 'cut';
+    const clockTime = normalizeClockTimeString(obj.clockTime);
+    const countdownMinutes = clampInt(Number(obj.countdownMinutes ?? 5), 0, 1440);
+    const countdownSeconds = clampInt(Number(obj.countdownSeconds ?? 0), 0, 59);
+    const loop = Boolean(obj.loop);
+
+    result.push({
+      id,
+      clipId,
+      mode,
+      clockTime,
+      countdownMinutes,
+      countdownSeconds,
+      action,
+      loop,
+      armed: false,
+      targetMs: null,
+      fired: false,
+    });
+  }
+
+  return result;
+}

@@ -1,14 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_SCHEDULED_CUES,
+  collectDueScheduledCues,
   formatClockTime,
   formatRemainingTime,
   formatTriggerDayLabel,
   formatTriggerSummary,
+  getNextArmedCue,
   isTomorrowLocal,
   parseClockTime,
   resolveCountdownTimestamp,
   resolveNextClockTimestamp,
+  sanitizeLoadedCues,
   shouldFireScheduledCue,
+  sortScheduledCues,
+  type ScheduledCueItem,
 } from '../src/lib/scheduledCue';
 
 describe('scheduledCue', () => {
@@ -152,6 +158,122 @@ describe('scheduledCue', () => {
       const now = new Date(2026, 5, 15, 14, 0, 0, 0).getTime();
       const target = resolveCountdownTimestamp(5, 0, now);
       expect(formatTriggerSummary(target, now)).toBe('Today 14:05:00 · in 05:00');
+    });
+  });
+
+  describe('multi-cue helpers', () => {
+    const makeCue = (overrides: Partial<ScheduledCueItem>): ScheduledCueItem => ({
+      id: 'cue-1',
+      clipId: 'clip-1',
+      mode: 'clock',
+      clockTime: '22:00:00',
+      countdownMinutes: 5,
+      countdownSeconds: 0,
+      action: 'cut',
+      loop: false,
+      armed: false,
+      targetMs: null,
+      fired: false,
+      ...overrides,
+    });
+
+    it('getNextArmedCue returns earliest armed unfired cue and skips invalid/fired entries', () => {
+      expect(getNextArmedCue([])).toBeNull();
+      expect(
+        getNextArmedCue([
+          makeCue({ id: 'a', armed: false, targetMs: 1000 }),
+          makeCue({ id: 'b', armed: true, fired: true, targetMs: 500 }),
+          makeCue({ id: 'c', armed: true, targetMs: null }),
+        ])
+      ).toBeNull();
+
+      const next = getNextArmedCue([
+        makeCue({ id: 'late', armed: true, targetMs: 5000 }),
+        makeCue({ id: 'fired-early', armed: true, fired: true, targetMs: 100 }),
+        makeCue({ id: 'soonest', armed: true, targetMs: 2000 }),
+        makeCue({ id: 'idle-early', armed: false, targetMs: 500 }),
+      ]);
+      expect(next?.id).toBe('soonest');
+    });
+
+    it('collectDueScheduledCues returns due cues sorted ascending by targetMs', () => {
+      const cues = [
+        makeCue({ id: 'future', armed: true, targetMs: 5000 }),
+        makeCue({ id: 'due-late', armed: true, targetMs: 3000 }),
+        makeCue({ id: 'due-early', armed: true, targetMs: 1000 }),
+        makeCue({ id: 'idle-due', armed: false, targetMs: 500 }),
+        makeCue({ id: 'already-fired', armed: true, fired: true, targetMs: 500 }),
+      ];
+
+      expect(collectDueScheduledCues(cues, 999)).toEqual([]);
+      expect(collectDueScheduledCues(cues, 1500).map((c) => c.id)).toEqual(['due-early']);
+      expect(collectDueScheduledCues(cues, 4000).map((c) => c.id)).toEqual([
+        'due-early',
+        'due-late',
+      ]);
+    });
+
+    it('sortScheduledCues orders armed upcoming first, then idle, then done without mutating input', () => {
+      const cues = [
+        makeCue({ id: 'done-1', fired: true }),
+        makeCue({ id: 'idle-1', armed: false, fired: false }),
+        makeCue({ id: 'armed-late', armed: true, fired: false, targetMs: 9000 }),
+        makeCue({ id: 'armed-soon', armed: true, fired: false, targetMs: 2000 }),
+        makeCue({ id: 'idle-2', armed: false, fired: false }),
+      ];
+      const snapshot = cues.map((c) => c.id);
+      const sorted = sortScheduledCues(cues);
+
+      expect(cues.map((c) => c.id)).toEqual(snapshot);
+      expect(sorted.map((c) => c.id)).toEqual([
+        'armed-soon',
+        'armed-late',
+        'idle-1',
+        'idle-2',
+        'done-1',
+      ]);
+    });
+
+    it('sanitizeLoadedCues always forces disarmed/unfired state, deduplicates ids, validates fields, and caps at MAX_SCHEDULED_CUES', () => {
+      expect(sanitizeLoadedCues(null)).toEqual([]);
+      expect(sanitizeLoadedCues('bad')).toEqual([]);
+
+      const many = Array.from({ length: MAX_SCHEDULED_CUES + 10 }, (_, idx) => ({
+        id: idx === 1 ? 'cue-0' : `cue-${idx}`,
+        clipId: `clip-${idx}`,
+        mode: idx % 2 === 0 ? 'clock' : 'countdown',
+        clockTime: '29:99:05',
+        countdownMinutes: 9999,
+        countdownSeconds: -5,
+        action: idx % 3 === 0 ? 'fade' : 'invalid',
+        loop: idx % 2 === 0,
+        armed: true,
+        targetMs: Date.now() + 60_000,
+        fired: true,
+      }));
+
+      // Include malformed entries that must be dropped
+      const loaded = sanitizeLoadedCues([null, { id: '', clipId: 'x' }, { id: 'ok', clipId: '' }, ...many]);
+      expect(loaded).toHaveLength(MAX_SCHEDULED_CUES);
+      expect(loaded[0]).toEqual({
+        id: 'cue-0',
+        clipId: 'clip-0',
+        mode: 'clock',
+        clockTime: '23:59:05',
+        countdownMinutes: 1440,
+        countdownSeconds: 0,
+        action: 'fade',
+        loop: true,
+        armed: false,
+        targetMs: null,
+        fired: false,
+      });
+      for (const cue of loaded) {
+        expect(cue.armed).toBe(false);
+        expect(cue.targetMs).toBeNull();
+        expect(cue.fired).toBe(false);
+      }
+      expect(new Set(loaded.map((c) => c.id)).size).toBe(loaded.length);
     });
   });
 });

@@ -1,14 +1,27 @@
 import { useEffect, useMemo } from 'react';
-import { AlertTriangle, Clock, Hourglass, Play, Timer } from 'lucide-react';
+import {
+  AlarmClock,
+  AlertTriangle,
+  Clock,
+  Hourglass,
+  Pencil,
+  Play,
+  Plus,
+  Square,
+  Timer,
+  Trash2,
+} from 'lucide-react';
 import type { Clip, Deck } from '../types';
 import {
+  MAX_SCHEDULED_CUES,
   formatRemainingTime,
   formatTriggerSummary,
-  parseClockTime,
-  resolveCountdownTimestamp,
-  resolveNextClockTimestamp,
+  getNextArmedCue,
+  resolveCueTargetTimestamp,
+  sortScheduledCues,
   type ScheduledCueAction,
   type ScheduledCueConfig,
+  type ScheduledCueItem,
   type ScheduledCueMode,
 } from '../lib/scheduledCue';
 import { DialogFrame } from './ui/DialogFrame';
@@ -16,14 +29,20 @@ import { DialogFrame } from './ui/DialogFrame';
 interface ScheduledTimerDialogProps {
   decks: Deck[];
   availabilityByPath: Map<string, boolean>;
-  config: ScheduledCueConfig;
-  armed: boolean;
-  targetMs: number | null;
+  cues: ScheduledCueItem[];
+  draft: ScheduledCueConfig;
+  editingCueId: string | null;
   nowMs: number;
-  onChangeConfig: (next: ScheduledCueConfig) => void;
-  onStart: () => void;
-  onCancel: () => void;
-  onTestNow: () => void;
+  onChangeDraft: (next: ScheduledCueConfig) => void;
+  onAddAndArm: () => void;
+  onSaveEdit: () => void;
+  onCancelEdit: () => void;
+  onTestDraft: () => void;
+  onToggleArmCue: (cueId: string) => void;
+  onDisarmAll: () => void;
+  onTestCue: (cueId: string) => void;
+  onEditCue: (cueId: string) => void;
+  onDeleteCue: (cueId: string) => void;
   onClose: () => void;
 }
 
@@ -34,14 +53,20 @@ function isSchedulableClip(clip: Clip): boolean {
 export function ScheduledTimerDialog({
   decks,
   availabilityByPath,
-  config,
-  armed,
-  targetMs,
+  cues,
+  draft,
+  editingCueId,
   nowMs,
-  onChangeConfig,
-  onStart,
-  onCancel,
-  onTestNow,
+  onChangeDraft,
+  onAddAndArm,
+  onSaveEdit,
+  onCancelEdit,
+  onTestDraft,
+  onToggleArmCue,
+  onDisarmAll,
+  onTestCue,
+  onEditCue,
+  onDeleteCue,
   onClose,
 }: ScheduledTimerDialogProps) {
   useEffect(() => {
@@ -73,30 +98,36 @@ export function ScheduledTimerDialog({
     [deckGroups]
   );
 
-  const selectedClip = useMemo(
-    () => allClips.find((clip) => clip.id === config.clipId) ?? null,
-    [allClips, config.clipId]
-  );
+  const clipById = useMemo(() => {
+    const map = new Map<string, Clip>();
+    for (const clip of allClips) map.set(clip.id, clip);
+    return map;
+  }, [allClips]);
 
+  const selectedClip = clipById.get(draft.clipId) ?? null;
   const selectedClipAvailable =
     selectedClip !== null && availabilityByPath.get(selectedClip.path) === true;
 
   const hasClips = allClips.length > 0;
+  const isEditing = editingCueId !== null;
+  const atLimit = !isEditing && cues.length >= MAX_SCHEDULED_CUES;
   const canTrigger = selectedClip !== null && selectedClipAvailable;
+  const canSubmit = canTrigger && !atLimit;
 
-  const previewTargetMs = useMemo(() => {
-    if (armed && targetMs !== null) return targetMs;
-    if (config.mode === 'clock') {
-      const { hh, mm, ss } = parseClockTime(config.clockTime);
-      return resolveNextClockTimestamp(hh, mm, ss, nowMs);
-    }
-    return resolveCountdownTimestamp(config.countdownMinutes, config.countdownSeconds, nowMs);
-  }, [armed, targetMs, config.mode, config.clockTime, config.countdownMinutes, config.countdownSeconds, nowMs]);
+  const previewTargetMs = useMemo(
+    () => resolveCueTargetTimestamp(draft, nowMs),
+    [draft, nowMs]
+  );
 
-  const remainingMs = Math.max(0, previewTargetMs - nowMs);
+  const sortedCues = useMemo(() => sortScheduledCues(cues), [cues]);
+  const armedCount = useMemo(
+    () => cues.filter((cue) => cue.armed && !cue.fired).length,
+    [cues]
+  );
+  const nextArmedCue = useMemo(() => getNextArmedCue(cues), [cues]);
 
   const update = (patch: Partial<ScheduledCueConfig>) => {
-    onChangeConfig({ ...config, ...patch });
+    onChangeDraft({ ...draft, ...patch });
   };
 
   const setMode = (mode: ScheduledCueMode) => {
@@ -109,232 +140,433 @@ export function ScheduledTimerDialog({
 
   return (
     <DialogFrame
-      title="Scheduled Timer"
+      title="Scheduled Timers"
       titleId="scheduled-timer-title"
-      subtitle={armed && targetMs !== null ? `T-${formatRemainingTime(remainingMs)}` : undefined}
-      icon={<Timer className={`h-4 w-4 ${armed ? 'text-vj-primary' : 'text-vj-text-muted'}`} />}
-      widthClass="w-[460px]"
+      subtitle={
+        nextArmedCue && nextArmedCue.targetMs !== null
+          ? `${armedCount} armed · T-${formatRemainingTime(nextArmedCue.targetMs - nowMs)}`
+          : undefined
+      }
+      icon={
+        <Timer
+          className={`h-4 w-4 ${armedCount > 0 ? 'text-vj-primary' : 'text-vj-text-muted'}`}
+        />
+      }
+      widthClass="w-[540px] max-w-[95vw]"
       onClose={onClose}
       footer={
         <>
           <div className="truncate font-mono text-[11px] tabular-nums text-vj-text-muted">
-            {armed && targetMs !== null ? (
+            {nextArmedCue && nextArmedCue.targetMs !== null ? (
               <span className="text-vj-primary-text">
-                {formatTriggerSummary(targetMs, nowMs)}
+                {armedCount} armed · {formatTriggerSummary(nextArmedCue.targetMs, nowMs)}
               </span>
-            ) : hasClips ? (
-              <span>{formatTriggerSummary(previewTargetMs, nowMs)}</span>
             ) : (
-              <span>Add a clip to a deck to schedule</span>
+              <span>No active timers</span>
             )}
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={!canTrigger}
-              onClick={onTestNow}
-              className="vj-btn vj-btn-ghost vj-btn-sm"
-              title={
-                selectedClip && !selectedClipAvailable
-                  ? "This clip's file is missing or unavailable"
-                  : 'Trigger the selected clip immediately with these settings'
-              }
-            >
-              <Play className="h-3 w-3" />
-              <span>Test now</span>
-            </button>
-            {armed ? (
-              <button
-                type="button"
-                onClick={onCancel}
-                className="vj-btn vj-btn-danger vj-btn-sm"
-              >
-                Cancel Timer
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!canTrigger}
-                onClick={onStart}
-                title={
-                  selectedClip && !selectedClipAvailable
-                    ? "This clip's file is missing or unavailable"
-                    : undefined
-                }
-                className="vj-btn vj-btn-primary vj-btn-sm"
-              >
-                Start Timer
-              </button>
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="vj-btn vj-btn-ghost vj-btn-sm"
+          >
+            Close
+          </button>
         </>
       }
     >
       <div className="space-y-4">
-        {/* 1. Clip selector */}
-        <div className="space-y-1.5">
-          <label
-            htmlFor="scheduled-cue-clip"
-            className="block text-[11px] font-medium uppercase tracking-wider text-vj-text-muted"
-          >
-            Clip
-          </label>
-          {hasClips ? (
-            <>
-              <select
-                id="scheduled-cue-clip"
-                value={selectedClip ? config.clipId : ''}
-                disabled={armed}
-                onChange={(e) => update({ clipId: e.target.value })}
-                className="vj-select w-full"
+        {/* Cue Editor Form */}
+        <section className="space-y-3">
+          {isEditing && (
+            <div className="flex items-center justify-between rounded-md border border-vj-primary-border bg-vj-primary-soft px-3 py-1.5 text-[11px] text-vj-primary-text">
+              <span>Editing scheduled cue</span>
+              <button
+                type="button"
+                onClick={onCancelEdit}
+                className="underline hover:opacity-80"
               >
-                {!selectedClip && <option value="">Select a clip...</option>}
-                {deckGroups.map((group) => (
-                  <optgroup key={group.id} label={group.name}>
-                    {group.clips.map((clip) => {
-                      const available = availabilityByPath.get(clip.path) === true;
-                      return (
-                        <option key={clip.id} value={clip.id}>
-                          {clip.name} ({clip.mediaType}
-                          {available ? '' : ' · missing'})
-                        </option>
-                      );
-                    })}
-                  </optgroup>
-                ))}
-              </select>
-              {selectedClip && !selectedClipAvailable && (
-                <p
-                  role="alert"
-                  className="flex items-center gap-1.5 text-[11px] text-vj-warning-text"
-                >
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-vj-warning" />
-                  <span>This clip&apos;s file is missing or unavailable.</span>
-                </p>
-              )}
-            </>
-          ) : (
-            <div className="rounded-md border border-dashed border-vj-border bg-vj-surface-dim px-3 py-2.5 text-[12px] text-vj-text-muted">
-              No video, image, or audio clips are loaded in your decks yet.
+                Cancel
+              </button>
             </div>
           )}
-        </div>
 
-        {/* 2. When (Exact Time / Countdown) */}
-        <div className="space-y-2">
-          <span className="block text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
-            When
-          </span>
-          <div className="grid grid-cols-2 gap-1.5 rounded-md border border-vj-border bg-vj-surface-dim p-1">
-            <button
-              type="button"
-              disabled={armed}
-              aria-pressed={config.mode === 'clock'}
-              onClick={() => setMode('clock')}
-              className={`vj-btn vj-btn-sm justify-center ${
-                config.mode === 'clock'
-                  ? 'border border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
-                  : 'vj-btn-ghost'
-              }`}
+          {/* 1. Clip selector */}
+          <div className="space-y-1.5">
+            <label
+              htmlFor="scheduled-cue-clip"
+              className="block text-[11px] font-medium uppercase tracking-wider text-vj-text-muted"
             >
-              <Clock className="h-3.5 w-3.5" />
-              <span>Exact Time</span>
-            </button>
-            <button
-              type="button"
-              disabled={armed}
-              aria-pressed={config.mode === 'countdown'}
-              onClick={() => setMode('countdown')}
-              className={`vj-btn vj-btn-sm justify-center ${
-                config.mode === 'countdown'
-                  ? 'border border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
-                  : 'vj-btn-ghost'
-              }`}
-            >
-              <Hourglass className="h-3.5 w-3.5" />
-              <span>Countdown</span>
-            </button>
+              Clip
+            </label>
+            {hasClips ? (
+              <>
+                <select
+                  id="scheduled-cue-clip"
+                  value={selectedClip ? draft.clipId : ''}
+                  onChange={(e) => update({ clipId: e.target.value })}
+                  className="vj-select w-full"
+                >
+                  {!selectedClip && <option value="">Select a clip...</option>}
+                  {deckGroups.map((group) => (
+                    <optgroup key={group.id} label={group.name}>
+                      {group.clips.map((clip) => {
+                        const available = availabilityByPath.get(clip.path) === true;
+                        return (
+                          <option key={clip.id} value={clip.id}>
+                            {clip.name} ({clip.mediaType}
+                            {available ? '' : ' · missing'})
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                  ))}
+                </select>
+                {selectedClip && !selectedClipAvailable && (
+                  <p
+                    role="alert"
+                    className="flex items-center gap-1.5 text-[11px] text-vj-warning-text"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-vj-warning" />
+                    <span>This clip&apos;s file is missing or unavailable.</span>
+                  </p>
+                )}
+              </>
+            ) : (
+              <div className="rounded-md border border-dashed border-vj-border bg-vj-surface-dim px-3 py-2.5 text-[12px] text-vj-text-muted">
+                No video, image, or audio clips are loaded in your decks yet.
+              </div>
+            )}
           </div>
 
-          {config.mode === 'clock' ? (
-            <input
-              type="time"
-              step={1}
-              disabled={armed}
-              aria-label="Exact trigger time"
-              value={config.clockTime}
-              onChange={(e) => update({ clockTime: e.target.value || '00:00:00' })}
-              className="vj-input w-full font-mono tabular-nums"
-            />
-          ) : (
-            <div className="grid grid-cols-2 gap-3">
-              <label className="space-y-1">
-                <span className="block text-[11px] text-vj-text-muted">Minutes</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={1440}
-                  step={1}
-                  disabled={armed}
-                  value={config.countdownMinutes}
-                  onChange={(e) => {
-                    const next = Math.max(0, Math.min(1440, Math.trunc(Number(e.target.value) || 0)));
-                    update({ countdownMinutes: next });
-                  }}
-                  className="vj-input w-full font-mono tabular-nums"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="block text-[11px] text-vj-text-muted">Seconds</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={59}
-                  step={1}
-                  disabled={armed}
-                  value={config.countdownSeconds}
-                  onChange={(e) => {
-                    const next = Math.max(0, Math.min(59, Math.trunc(Number(e.target.value) || 0)));
-                    update({ countdownSeconds: next });
-                  }}
-                  className="vj-input w-full font-mono tabular-nums"
-                />
-              </label>
+          {/* 2. When (Exact Time / Countdown) */}
+          <div className="space-y-2">
+            <span className="block text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
+              When
+            </span>
+            <div className="grid grid-cols-2 gap-1.5 rounded-md border border-vj-border bg-vj-surface-dim p-1">
+              <button
+                type="button"
+                aria-pressed={draft.mode === 'clock'}
+                onClick={() => setMode('clock')}
+                className={`vj-btn vj-btn-sm justify-center ${
+                  draft.mode === 'clock'
+                    ? 'border border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
+                    : 'vj-btn-ghost'
+                }`}
+              >
+                <Clock className="h-3.5 w-3.5" />
+                <span>Exact Time</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={draft.mode === 'countdown'}
+                onClick={() => setMode('countdown')}
+                className={`vj-btn vj-btn-sm justify-center ${
+                  draft.mode === 'countdown'
+                    ? 'border border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
+                    : 'vj-btn-ghost'
+                }`}
+              >
+                <Hourglass className="h-3.5 w-3.5" />
+                <span>Countdown</span>
+              </button>
             </div>
+
+            {draft.mode === 'clock' ? (
+              <input
+                type="time"
+                step={1}
+                aria-label="Exact trigger time"
+                value={draft.clockTime}
+                onChange={(e) => update({ clockTime: e.target.value || '00:00:00' })}
+                className="vj-input w-full font-mono tabular-nums"
+              />
+            ) : (
+              <div className="grid grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <span className="block text-[11px] text-vj-text-muted">Minutes</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1440}
+                    step={1}
+                    value={draft.countdownMinutes}
+                    onChange={(e) => {
+                      const next = Math.max(0, Math.min(1440, Math.trunc(Number(e.target.value) || 0)));
+                      update({ countdownMinutes: next });
+                    }}
+                    className="vj-input w-full font-mono tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="block text-[11px] text-vj-text-muted">Seconds</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={59}
+                    step={1}
+                    value={draft.countdownSeconds}
+                    onChange={(e) => {
+                      const next = Math.max(0, Math.min(59, Math.trunc(Number(e.target.value) || 0)));
+                      update({ countdownSeconds: next });
+                    }}
+                    className="vj-input w-full font-mono tabular-nums"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* 3. On trigger + 4. Loop clip */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="scheduled-cue-action"
+                className="block text-[11px] font-medium uppercase tracking-wider text-vj-text-muted"
+              >
+                On trigger
+              </label>
+              <select
+                id="scheduled-cue-action"
+                value={draft.action}
+                onChange={(e) => setAction(e.target.value === 'fade' ? 'fade' : 'cut')}
+                className="vj-select w-full"
+              >
+                <option value="cut">Stop all &amp; Play</option>
+                <option value="fade">Fade &amp; Play (1s)</option>
+              </select>
+            </div>
+
+            <label className="flex h-[34px] cursor-pointer items-center gap-2 rounded-md border border-vj-border bg-vj-surface-dim px-3 text-[12px] text-vj-text select-none">
+              <input
+                type="checkbox"
+                checked={draft.loop}
+                onChange={(e) => update({ loop: e.target.checked })}
+                className="h-3.5 w-3.5 accent-vj-primary"
+              />
+              <span>Loop clip</span>
+            </label>
+          </div>
+
+          {/* Preview + form actions */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="truncate font-mono text-[11px] tabular-nums text-vj-text-muted">
+              {hasClips ? (
+                <span>Next trigger: {formatTriggerSummary(previewTargetMs, nowMs)}</span>
+              ) : (
+                <span>Add a clip to a deck to schedule</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={!canTrigger}
+                onClick={onTestDraft}
+                className="vj-btn vj-btn-ghost vj-btn-sm"
+                title={
+                  selectedClip && !selectedClipAvailable
+                    ? "This clip's file is missing or unavailable"
+                    : 'Trigger the selected clip immediately with these settings'
+                }
+              >
+                <Play className="h-3 w-3" />
+                <span>Test now</span>
+              </button>
+              {isEditing ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={onCancelEdit}
+                    className="vj-btn vj-btn-ghost vj-btn-sm"
+                  >
+                    Cancel Edit
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canTrigger}
+                    onClick={onSaveEdit}
+                    title={
+                      selectedClip && !selectedClipAvailable
+                        ? "This clip's file is missing or unavailable"
+                        : undefined
+                    }
+                    className="vj-btn vj-btn-primary vj-btn-sm"
+                  >
+                    Save Cue
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canSubmit}
+                  onClick={onAddAndArm}
+                  title={
+                    atLimit
+                      ? `Maximum of ${MAX_SCHEDULED_CUES} scheduled cues reached`
+                      : selectedClip && !selectedClipAvailable
+                        ? "This clip's file is missing or unavailable"
+                        : undefined
+                  }
+                  className="vj-btn vj-btn-primary vj-btn-sm"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add &amp; Arm</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Cue List */}
+        <section className="space-y-2 border-t border-vj-border pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
+              Scheduled Cues ({cues.length})
+              {cues.length >= MAX_SCHEDULED_CUES && (
+                <span className="ml-1.5 font-normal normal-case text-vj-warning-text">
+                  · max {MAX_SCHEDULED_CUES}
+                </span>
+              )}
+            </h3>
+            {armedCount >= 2 && (
+              <button
+                type="button"
+                onClick={onDisarmAll}
+                className="vj-btn vj-btn-ghost vj-btn-sm text-[11px] text-vj-danger-text hover:text-vj-danger"
+              >
+                Disarm all
+              </button>
+            )}
+          </div>
+
+          {sortedCues.length === 0 ? (
+            <div className="rounded-md border border-dashed border-vj-border bg-vj-surface-dim px-3 py-4 text-center text-[12px] text-vj-text-muted">
+              No scheduled cues yet.
+            </div>
+          ) : (
+            <ul className="max-h-[240px] space-y-1.5 overflow-y-auto pr-0.5">
+              {sortedCues.map((cue) => {
+                const clip = clipById.get(cue.clipId) ?? null;
+                const available = clip !== null && availabilityByPath.get(clip.path) === true;
+                const status = cue.armed && !cue.fired ? 'ARMED' : cue.fired ? 'DONE' : 'IDLE';
+                const isRowEditing = editingCueId === cue.id;
+                const timingLabel =
+                  cue.armed && !cue.fired && cue.targetMs !== null
+                    ? formatTriggerSummary(cue.targetMs, nowMs)
+                    : cue.mode === 'clock'
+                      ? `Clock ${cue.clockTime}`
+                      : `Countdown ${formatRemainingTime(
+                          (cue.countdownMinutes * 60 + cue.countdownSeconds) * 1000
+                        )}`;
+
+                return (
+                  <li
+                    key={cue.id}
+                    className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 ${
+                      isRowEditing
+                        ? 'border-vj-primary-border bg-vj-primary-soft/50'
+                        : cue.armed && !cue.fired
+                          ? 'border-vj-primary-border/60 bg-vj-surface-dim'
+                          : 'border-vj-border bg-vj-surface-dim'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider ${
+                            status === 'ARMED'
+                              ? 'border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
+                              : status === 'DONE'
+                                ? 'border-vj-border bg-vj-surface text-vj-text-muted opacity-75'
+                                : 'border-vj-border bg-vj-surface text-vj-text-muted'
+                          }`}
+                        >
+                          {status}
+                        </span>
+                        <span className="truncate text-[12px] font-medium text-vj-text">
+                          {clip ? clip.name : 'Deleted clip'}
+                        </span>
+                        {!available && (
+                          <span className="rounded border border-vj-warning-border bg-vj-warning-soft px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-vj-warning-text">
+                            missing
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-vj-text-muted">
+                        <span className={status === 'ARMED' ? 'text-vj-primary-text' : ''}>
+                          {timingLabel}
+                        </span>
+                        <span>· {cue.action === 'fade' ? 'Fade' : 'Cut'}</span>
+                        {cue.loop && <span>· Loop</span>}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={!cue.armed && !available}
+                        onClick={() => onToggleArmCue(cue.id)}
+                        className={`vj-icon-btn vj-icon-btn-sm ${
+                          cue.armed && !cue.fired
+                            ? 'text-vj-danger-text hover:text-vj-danger'
+                            : 'text-vj-primary-text'
+                        }`}
+                        title={
+                          cue.armed && !cue.fired
+                            ? 'Cancel this timer'
+                            : !available
+                              ? "Cannot arm: this clip's file is missing or unavailable"
+                              : 'Arm this timer'
+                        }
+                        aria-label={cue.armed && !cue.fired ? 'Cancel cue timer' : 'Arm cue timer'}
+                      >
+                        {cue.armed && !cue.fired ? (
+                          <Square className="h-3 w-3" />
+                        ) : (
+                          <AlarmClock className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!available}
+                        onClick={() => onTestCue(cue.id)}
+                        className="vj-icon-btn vj-icon-btn-sm"
+                        title={
+                          available
+                            ? 'Test this cue now'
+                            : "Cannot test: this clip's file is missing or unavailable"
+                        }
+                        aria-label="Test cue now"
+                      >
+                        <Play className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onEditCue(cue.id)}
+                        className="vj-icon-btn vj-icon-btn-sm"
+                        title="Edit cue"
+                        aria-label="Edit cue"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteCue(cue.id)}
+                        className="vj-icon-btn vj-icon-btn-sm hover:text-vj-danger"
+                        title="Delete cue"
+                        aria-label="Delete cue"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
           )}
-        </div>
-
-        {/* 3. On trigger action */}
-        <div className="space-y-1.5">
-          <label
-            htmlFor="scheduled-cue-action"
-            className="block text-[11px] font-medium uppercase tracking-wider text-vj-text-muted"
-          >
-            On trigger
-          </label>
-          <select
-            id="scheduled-cue-action"
-            value={config.action}
-            disabled={armed}
-            onChange={(e) => setAction(e.target.value === 'fade' ? 'fade' : 'cut')}
-            className="vj-select w-full"
-          >
-            <option value="cut">Stop all &amp; Play</option>
-            <option value="fade">Fade &amp; Play (1s)</option>
-          </select>
-        </div>
-
-        {/* 4. Loop clip toggle */}
-        <label className="flex cursor-pointer items-center gap-2.5 rounded-md border border-vj-border bg-vj-surface-dim px-3 py-2 text-[12px] text-vj-text select-none">
-          <input
-            type="checkbox"
-            checked={config.loop}
-            disabled={armed}
-            onChange={(e) => update({ loop: e.target.checked })}
-            className="h-3.5 w-3.5 accent-vj-primary"
-          />
-          <span>Loop clip</span>
-        </label>
+        </section>
       </div>
     </DialogFrame>
   );
