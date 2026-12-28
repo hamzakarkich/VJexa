@@ -426,7 +426,7 @@ impl RemoteServerState {
         let fresh = detect_lan_ips();
         if let Ok(mut slot) = host_ips_arc.lock() {
             *slot = (fresh, Instant::now());
-        }
+        };
     }
 
     pub fn status(&self) -> RemoteServerStatus {
