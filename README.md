@@ -4,13 +4,14 @@
 
 <h1 align="center">VJexa</h1>
 
-**Current version:** `0.2.2` (Pre-1.0 development release)
+**Current version:** `1.0.0` (Stable release · rolling CI builds `1.0.<build_number>`)
 
 VJexa is a free, open-source multi-layer live visual performance (VJ) application for Windows built with **React 19**, **TypeScript**, **Vite 6**, **Tailwind CSS v4**, **Tauri v2**, and a **native Rust + Direct3D 11 engine**.
 
 <p align="center">
   <strong><a href="https://apps.microsoft.com/detail/9NS7X97V882P">Microsoft Store</a></strong> ·
-  <strong><a href="https://github.com/hamzakarkich/VJexa/releases">GitHub Releases (Setup / MSI / Portable)</a></strong> ·
+  <strong><a href="https://play.google.com/store/apps/details?id=com.vjexa.app">Android Remote (Google Play)</a></strong> ·
+  <strong><a href="https://github.com/hamzakarkich/VJexa/releases/tag/stable">GitHub Releases (Setup / MSI / Portable)</a></strong> ·
   <a href="./LICENSE">MIT License</a> ·
   <a href="https://ko-fi.com/hamzakarkich">Support on Ko-fi</a>
 </p>
@@ -19,7 +20,7 @@ VJexa is a free, open-source multi-layer live visual performance (VJ) applicatio
   <img src="./public/store-screenshots/01-studio-workspace.png" alt="VJexa Windows Desktop studio workspace" width="100%" />
 </p>
 
-> **Media Engine Status:** VJexa `0.2.2` defaults to the **always-on Native Direct3D 11 engine** on Windows (`d3d11va-mf` zero-copy GPU video decoding with per-file FFmpeg fallback, pure-Rust `hap`/`image` decoding, WASAPI native audio via `cpal` + `symphonia`, DirectWrite text, instanced GPU visualizers, live rolling FPS/draw-time telemetry, and multi-slice mapping). Output Screen 2 parks cleanly for instant Show/Hide reuse, and Screen 1 supports a native DXGI child HWND preview surface with automatic JPEG Preview Mirror fallback and live `Output Mapping` parity. Unsupported layers (camera, animated `.gif`, URL-only streams) or non-Windows/browser builds transparently fall back to **WebView2 WebGL / Canvas2D**. See [Known Limitations](#known-limitations).
+> **Media Engine Status:** VJexa `1.0.0` defaults to the **always-on Native Direct3D 11 engine** on Windows (`d3d11va-mf` zero-copy GPU video decoding with per-file FFmpeg fallback, pure-Rust `hap`/`image` decoding, WASAPI native audio via `cpal` + `symphonia`, DirectWrite text, instanced GPU visualizers, live rolling FPS/draw-time telemetry, and 8-slice projection mapping). Output Screen 2 parks cleanly for instant Show/Hide reuse, and Screen 1 supports a native DXGI child HWND preview surface with automatic JPEG Preview Mirror fallback and live `Output Mapping` parity. Unsupported layers (camera, animated `.gif`, URL-only streams) or non-Windows/browser builds transparently fall back to **WebView2 WebGL / Canvas2D**. See [Known Limitations](#known-limitations).
 
 ---
 
@@ -32,7 +33,8 @@ VJexa is a free, open-source multi-layer live visual performance (VJ) applicatio
 - **Native WASAPI audio & A/V lip-sync**: `cpal` + `symphonia` playback with low-latency (~180 ms) ring-buffer prefill, speed-aware resampling, accurate played-out position tracking across seek/loop wrap, and hysteresis-guarded A/V drift correction.
 - **Pro output & mapping**: Secondary display picker, borderless fullscreen, Always on Top toggle, `Fit`/`Fill` scaling, resolution presets (720p–4K, square, portrait), up to **8 projection-mapping slices** with 4-corner warp, soft-edge gamma, flip, bypass, built-in **Test Grid**, and live **Preview Monitor** mapping parity (with zero double-warp on post-warp D3D11 Preview Mirror frames), plus **Blackout**, **Flash**, and **Stop & Blackout**.
 - **Diagnostics & performance controls**: Live rolling `d3d11va-mf` decoder/presented FPS and composite draw-time diagnostics with consistent Hardware decode status, `Cut` / `0.25 s`–`3.0 s` transitions (`crossfade`, `dip-to-black`, `wipe`, `additive`), `Auto` / `GPU` / `CPU (WARP)` compute modes, `Auto` / `Low-End PC` / `High Quality` profiles, and **Eco Preview while Output is open**.
-- **Decks, projects & control**: Unlimited decks, drag-and-drop reordering, project templates, recent projects, JSON v2 save/load (with legacy v1 import), atomic disk saves, autosave & crash recovery, missing-media relinking, remappable shortcuts (reserved `1–9` triggers), MIDI learn, custom dark permission dialogs (Camera/Mic/MIDI), and optional **Mobile Remote** control.
+- **Scheduled Timers / Cue List**: Schedule up to **20** exact-time (`HH:MM:SS`) or countdown cues for any video, image, or audio clip with `Stop all & Play` (Cut) or `Fade & Play (1s)`, `Loop` off by default, missing-clip safety guards, and safe disarmed persistence across restarts. On Windows, exact-time cues read the PC clock directly via Win32 `GetLocalTime` to stay accurate across time zones and DST changes.
+- **Decks, projects & control**: Unlimited decks, drag-and-drop reordering, project templates, recent projects, JSON v2 save/load (with legacy v1 import), atomic disk saves, autosave & crash recovery, missing-media relinking, remappable shortcuts (reserved `1–9` triggers), MIDI learn, custom dark permission dialogs (Camera/Mic/MIDI), and **Mobile Remote** control via the companion [Android app on Google Play](https://play.google.com/store/apps/details?id=com.vjexa.app).
 - **External video I/O (off by default)**: Optional **Spout2** DXGI sender and **NDI** sender (dynamic load of user-installed NDI runtime DLL; no proprietary NDI binaries bundled).
 - **Auto-updates & remote policy**: Settings → **Updates** Update Center powered by Tauri v2 updater (`tauri-plugin-updater` + `tauri-plugin-process`) and strictly validated HTTPS config (`remote-config/vjexa-config.json`).
 
@@ -43,8 +45,8 @@ VJexa is a free, open-source multi-layer live visual performance (VJ) applicatio
 - **Frontend:** React 19, TypeScript 5.7, Vite 6, Tailwind CSS 4, Lucide icons, WebGL/Canvas2D fallback
 - **Desktop & Native Engine:** Tauri v2 (Rust), Direct3D 11 / DXGI / Direct2D / DirectWrite (`windows` crate), `d3d11va-mf` Media Foundation HW decode, `cpal` + `symphonia` (WASAPI audio), `image` (still images), pure-Rust `hap` decoder, `webview2-com`, `reqwest` (`rustls-tls`), `sha2`, `zip`, `walkdir`
 - **Bundled Media Tools (Windows installers):** Static LGPL v2.1+ `ffmpeg.exe` and `ffprobe.exe` from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) (Portable builds can download SHA-256 verified binaries via Settings)
-- **Mobile Remote:** Capacitor Android wrapper + local WebSocket/HTTP server (`src-tauri/src/remote_server.rs`)
-- **Testing:** Vitest + jsdom (`28` frontend suites), `cargo test` (Rust backend on Windows CI)
+- **Mobile Remote:** Capacitor Android wrapper ([Google Play](https://play.google.com/store/apps/details?id=com.vjexa.app)) + local WebSocket/HTTP server (`src-tauri/src/remote_server.rs`, port `8787`, QR/PIN pairing)
+- **Testing:** Vitest + jsdom (`29` frontend suites), `cargo test` (Rust backend on Windows CI)
 
 ---
 
@@ -76,7 +78,7 @@ Individual commands:
 npm run check:version         # Ensures package.json, Cargo.toml, tauri.conf.json & APP_VERSION match
 npm run check:remote-config   # Validates remote-config/vjexa-config.json schema & URL allowlist
 npm run lint                  # TypeScript check (tsc --noEmit)
-npm test                      # Automated Vitest suite (28 files)
+npm test                      # Automated Vitest suite (29 files)
 npm run build                 # Production Vite bundle in dist/
 ```
 

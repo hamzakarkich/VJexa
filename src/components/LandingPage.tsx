@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Coffee,
   Cpu,
   Download,
@@ -17,6 +18,7 @@ import {
   Play,
   RefreshCw,
   Sliders,
+  Smartphone,
   X,
 } from 'lucide-react';
 import {
@@ -34,6 +36,7 @@ const REPO_URL = 'https://github.com/hamzakarkich/VJexa';
 const ISSUES_URL = 'https://github.com/hamzakarkich/VJexa/issues';
 const MS_STORE_URL = 'https://apps.microsoft.com/detail/9NS7X97V882P';
 const MS_STORE_ID = '9NS7X97V882P';
+const PLAY_STORE_URL = 'https://play.google.com/store/apps/details?id=com.vjexa.app';
 const PRIVACY_URL = '/privacy';
 const LLMS_URL = '/llms.txt';
 const AUTHOR_URL = 'https://hamzakarkich.com';
@@ -88,12 +91,12 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
   {
     question: 'Is VJexa a free alternative to Resolume for Windows?',
     answer:
-      'Yes. VJexa is free, open-source live VJ software for Windows 10/11 (x64) with no watermark, subscription, or account. It covers multi-layer decks, blend modes, effects, MIDI Learn, and dual-monitor output.',
+      'Yes. VJexa is free, open-source live VJ software for Windows 10/11 (x64) with no watermark, subscription, or account. It covers multi-layer decks, native Direct3D 11 output, 8-slice projection mapping, scheduled timers, MIDI Learn, and Android mobile remote control.',
   },
   {
     question: 'What are the Windows Direct3D 11 and GPU requirements?',
     answer:
-      '64-bit Windows 10 or 11, Edge WebView2 Runtime (preinstalled on Windows 11), and any Direct3D 11 GPU including Intel Integrated Graphics. Automatic WebView2 fallback and Adaptive Performance Mode keep older laptops smooth.',
+      '64-bit Windows 10 or 11, Edge WebView2 Runtime (preinstalled on Windows 11), and any Direct3D 11 GPU including Intel Integrated Graphics. Hardware d3d11va-mf decoding accelerates HD video, with automatic FFmpeg/WebView2 fallback for older laptops.',
   },
   {
     question: 'Do I need to install FFmpeg separately?',
@@ -101,9 +104,19 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
       'No. Setup (.exe), MSI, and Microsoft Store (.msix) bundle static LGPL v2.1+ ffmpeg.exe and ffprobe.exe from BtbN/FFmpeg-Builds with zero PATH setup. Portable EXE downloads them in one click from Settings.',
   },
   {
-    question: 'How do dual-monitor projector and LED wall outputs work?',
+    question: 'How do dual-monitor projector output and projection mapping work?',
     answer:
-      'Pick any connected display in Output Controls to open a borderless, Always-on-Top fullscreen window on Screen 2 without stealing focus from Screen 1. Hover to reveal Exit Output (Esc), or press B for blackout.',
+      'Pick any connected display in Output Controls to open a borderless, Always-on-Top fullscreen window on Screen 2 without stealing focus from Screen 1. Configure up to 8 mapping slices with 4-corner warp, soft-edge gamma, and Test Grid with live Preview Monitor parity.',
+  },
+  {
+    question: 'Can I schedule countdown videos or timed cues automatically?',
+    answer:
+      'Yes. Open Scheduled Timers in the top bar to queue up to 20 exact-time or countdown cues for any video, image, or audio clip with Cut or Fade transitions and Loop off by default. On Windows, exact-time triggers read your PC clock directly via GetLocalTime to stay accurate across time zones.',
+  },
+  {
+    question: 'Can I control VJexa remotely from my Android phone?',
+    answer:
+      'Yes. Install VJexa Remote from Google Play, open Settings > Mobile Remote on Windows, and scan the QR code or enter the LAN address and 6-digit PIN over the same Wi-Fi network (port 8787).',
   },
   {
     question: 'Can I use MIDI controllers with VJexa?',
@@ -113,7 +126,7 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
   {
     question: 'Does VJexa work offline and respect my privacy?',
     answer:
-      'Yes. It runs fully offline with no accounts, ads, or personal telemetry. Media, projects, and MIDI mappings stay on your PC; camera and mic inputs are processed strictly on-device.',
+      'Yes. It runs fully offline with no accounts, ads, or personal telemetry. Media, projects, schedules, and MIDI mappings stay on your PC; camera and mic inputs are processed strictly on-device.',
   },
   {
     question: 'What is the difference between the Microsoft Store version and the Setup installer?',
@@ -123,32 +136,36 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
   {
     question: 'Which video, image, and audio formats are supported?',
     answer:
-      '19 formats: video (MP4, MOV, AVI, MKV, WebM, WMV, M4V), images (JPG, JPEG, PNG with alpha, WebP, BMP, GIF), and audio (MP3, WAV, FLAC, OGG, M4A, AAC). H.264/AAC MP4 and VP8/VP9 WebM perform best.',
+      '19 formats: video (MP4, MOV, AVI, MKV, WebM, WMV, M4V), images (JPG, JPEG, PNG with alpha, WebP, BMP, GIF), and audio (MP3, WAV, FLAC, OGG, M4A, AAC). H.264/AAC MP4, HAP MOV, and VP8/VP9 WebM perform best.',
   },
   {
     question: 'How do music clips and live audio visualizers work?',
     answer:
-      'Drop any supported audio clip onto a deck for real-time visualizers (waveform, bars, circle, mirror-bars) with no mic needed. You can also select a Mic, Line-In, or Stereo Mix input with level meter and Tap BPM.',
+      'Drop any supported audio clip onto a deck for real-time calibrated visualizers (waveform, bars, circle, mirror-bars) with native WASAPI playback and no mic needed. You can also select a Mic, Line-In, or Stereo Mix input with level meter and Tap BPM.',
   },
 ];
 
 const SPECS: Array<{ label: string; value: string }> = [
   { label: 'Operating system', value: 'Windows 10 / 11 (x64)' },
   { label: 'Current release', value: `v${APP_DISPLAY_VERSION} (Stable)` },
-  { label: 'Output engine', value: 'Native Direct3D 11 (x64) · WebView2 fallback' },
+  { label: 'Output engine', value: 'Native Direct3D 11 · d3d11va-mf · HAP · WebView2 fallback' },
+  { label: 'Projection mapping', value: 'Up to 8 slices · 4-corner warp · Soft-edge · Test Grid' },
+  { label: 'Audio engine', value: 'Native WASAPI (cpal + symphonia) · A/V lip-sync' },
+  { label: 'Scheduled Timers', value: 'Up to 20 cues · Exact PC time (GetLocalTime) & Countdown' },
+  { label: 'Mobile Remote', value: 'Android app (Google Play · com.vjexa.app) · QR / PIN LAN' },
   { label: 'Video formats', value: 'MP4, MOV, AVI, MKV, WebM, WMV, M4V' },
   { label: 'Image formats', value: 'JPG, JPEG, PNG (alpha), WebP, BMP, GIF' },
   { label: 'Audio formats', value: 'MP3, WAV, FLAC, OGG, M4A, AAC' },
-  { label: 'Layer types', value: 'Video, Image, Text, Camera, Audio Visualizer' },
+  { label: 'Layer types', value: 'Video, Image, DirectWrite Text, Camera, Audio Visualizer' },
   { label: 'Simultaneous layers', value: '8 default (up to 16)' },
   { label: 'Blend & transitions', value: 'Normal, Screen, Add, Multiply · Cut, Crossfade, Dip, Additive, Wipe' },
-  { label: 'Effects & playback', value: 'Color, blur, invert, mirror · 0.25x–2.0x · In/Out loop' },
-  { label: 'Audio visualizers', value: 'Waveform, Bars, Circle, Mirror-Bars · Meter & Tap BPM' },
-  { label: 'MIDI & safety', value: 'Web MIDI Learn (Note/CC) · B, F6, Emergency Stop' },
+  { label: 'Effects & playback', value: 'Color, vignette, RGB split, blur, invert, mirror · 0.25x–2.0x' },
+  { label: 'Audio visualizers', value: 'Calibrated log-band Rust FFT · Waveform, Bars, Circle, Mirror-Bars' },
+  { label: 'MIDI & external I/O', value: 'Web MIDI Learn · Optional Spout2 & NDI senders (off by default)' },
   { label: 'Distribution', value: `Setup (.exe), MSI, Portable (.exe), Store (MSIX · ${MS_STORE_ID})` },
   { label: 'FFmpeg & ffprobe', value: 'LGPL v2.1+ bundled (Setup/MSI/MSIX) · 1-click in Portable' },
   { label: 'Privacy & offline', value: 'Offline-first · On-device camera & audio' },
-  { label: 'License & price', value: 'Open source · $0' },
+  { label: 'License & price', value: 'Open source (MIT) · $0' },
 ];
 
 function MicrosoftIcon({ className = 'h-4 w-4' }: { className?: string }) {
@@ -343,8 +360,8 @@ export function LandingPage({ onLaunchStudio, onOpenPrivacy }: LandingPageProps)
 
               <p className="mt-5 max-w-[56ch] text-[16px] leading-[1.65] text-vj-text-secondary">
                 Made for DJs, stage operators, churches, clubs, and live events. Run multi-layer
-                video, image, text, camera, and audio-visualizer decks with MIDI Learn and
-                dual-monitor Screen 2 output.
+                decks with 8-slice projection mapping, scheduled countdown timers, MIDI Learn,
+                dual-monitor Screen 2 output, and wireless Android remote control.
               </p>
 
               <div className="mt-8 flex flex-wrap items-center gap-3.5">
@@ -647,6 +664,56 @@ export function LandingPage({ onLaunchStudio, onOpenPrivacy }: LandingPageProps)
                 <div>
                   <div className="flex items-center justify-between">
                     <p className="font-mono text-[12px] tabular-nums text-vj-primary-text">07</p>
+                    <Clock className="h-4 w-4 text-vj-primary" aria-hidden="true" />
+                  </div>
+                  <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
+                    Scheduled timers &amp; cue list
+                  </h3>
+                  <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
+                    Queue up to 20 exact-time or countdown cues for any video, image, or audio clip
+                    with Cut or Fade transitions and Loop off by default. Syncs directly with your
+                    Windows PC clock via GetLocalTime.
+                  </p>
+                </div>
+                <p className="mt-6 text-[13px] text-vj-text-muted">
+                  Exact-time &amp; countdown · Safe disarmed persistence
+                </p>
+              </article>
+
+              {/* 08 */}
+              <article className="flex flex-col justify-between rounded-lg border border-vj-border bg-vj-surface p-6 sm:p-8">
+                <div>
+                  <div className="flex items-center justify-between">
+                    <p className="font-mono text-[12px] tabular-nums text-vj-primary-text">08</p>
+                    <Smartphone className="h-4 w-4 text-vj-primary" aria-hidden="true" />
+                  </div>
+                  <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
+                    Android mobile remote
+                  </h3>
+                  <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
+                    Pair your phone over local Wi-Fi using a QR code and 6-digit PIN—zero cloud or
+                    accounts needed. Get{' '}
+                    <a
+                      href={PLAY_STORE_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-vj-primary-text underline decoration-vj-primary-border underline-offset-2 hover:text-vj-text"
+                    >
+                      VJexa Remote on Google Play
+                    </a>
+                    .
+                  </p>
+                </div>
+                <p className="mt-6 text-[13px] text-vj-text-muted">
+                  Local LAN WebSocket · Port 8787 · QR pairing
+                </p>
+              </article>
+
+              {/* 09 */}
+              <article className="flex flex-col justify-between rounded-lg border border-vj-border bg-vj-surface p-6 sm:p-8">
+                <div>
+                  <div className="flex items-center justify-between">
+                    <p className="font-mono text-[12px] tabular-nums text-vj-primary-text">09</p>
                     <FolderKanban className="h-4 w-4 text-vj-text-muted" aria-hidden="true" />
                   </div>
                   <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
@@ -918,6 +985,15 @@ export function LandingPage({ onLaunchStudio, onOpenPrivacy }: LandingPageProps)
                     Rolling stable releases on GitHub with signed updater metadata.
                   </span>
                   <div className="flex flex-wrap items-center gap-4">
+                    <a
+                      href={PLAY_STORE_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-medium text-vj-text-secondary transition-colors hover:text-vj-primary-text"
+                    >
+                      <Smartphone className="h-3.5 w-3.5 text-vj-primary" />
+                      Android Remote (Google Play)
+                    </a>
                     <a
                       href={KOFI_URL}
                       target="_blank"

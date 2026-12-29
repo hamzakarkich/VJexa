@@ -1,46 +1,51 @@
 # VJexa
 
-> Free, open-source live VJ software for Windows 10 and Windows 11 (x64) powered by native Direct3D 11, featuring multi-layer video, image, text, camera, and audio-visualizer decks, blend modes and effects, MIDI Learn, bundled LGPL FFmpeg, Always-on-Top Screen 2 output, and offline-first privacy.
+> Free, open-source live VJ software for Windows 10 and Windows 11 (x64) powered by native Direct3D 11, featuring hardware d3d11va-mf video decoding, pure-Rust HAP decoding, WASAPI audio, 8-slice projection mapping, scheduled timers/cue lists, Android mobile remote control, MIDI Learn, bundled LGPL FFmpeg, Always-on-Top Screen 2 output, and offline-first privacy.
 
 - Official Website: https://vjexa.pages.dev/
 - Interactive Web Preview: https://vjexa.pages.dev/?app=1
 - Microsoft Store (MSIX): https://apps.microsoft.com/detail/9NS7X97V882P (Store ID: `9NS7X97V882P`)
-- Latest Stable Release (Setup, MSI, Portable, MSIX): https://github.com/hamzakarkich/VJexa/releases/tag/stable
+- Android Companion App (Google Play): https://play.google.com/store/apps/details?id=com.vjexa.app (`com.vjexa.app`)
+- Latest Stable Release (Setup, MSI, Portable): https://github.com/hamzakarkich/VJexa/releases/tag/stable
 - All Releases & SHA-256 Checksums: https://github.com/hamzakarkich/VJexa/releases
 - Source Code: https://github.com/hamzakarkich/VJexa
 - Issue Tracker: https://github.com/hamzakarkich/VJexa/issues
 - Privacy Policy: https://vjexa.pages.dev/privacy
 - Creator: Hamza Karkich (https://hamzakarkich.com)
-- Current Rolling Release: 0.2.88 (Pre-1.0 development; `package.json` base version 0.2.2)
+- Current Stable Release: 1.0.0 (rolling CI builds `1.0.<build_number>`, Store MSIX `1.0.<build_number>.0`)
 - Price: Free ($0)
 
 ## What is VJexa?
 
-VJexa is a free, open-source Windows desktop application built with Tauri v2, Rust, React, and TypeScript for DJs, VJs, stage operators, churches, clubs, and live event crews. It combines native Direct3D 11 dual-monitor output, multi-layer live compositing, real-time audio visualizers, Web MIDI controller mapping, zero-setup bundled FFmpeg/ffprobe, and offline-first privacy with zero accounts, ads, or personal telemetry.
+VJexa is a free, open-source Windows desktop application built with Tauri v2, Rust, React, and TypeScript for DJs, VJs, stage operators, churches, clubs, and live event crews. It combines always-on native Direct3D 11 dual-monitor output, hardware `d3d11va-mf` video decoding, native WASAPI audio with lip-sync, 8-slice projection mapping, scheduled cue timers, Android mobile remote control, Web MIDI controller mapping, zero-setup bundled FFmpeg/ffprobe, and offline-first privacy with zero accounts, ads, or personal telemetry.
 
 ## Core Features
 
-- **Native Direct3D 11 Output (Windows x64 Default)**: Native Direct3D 11 output renderer for low-latency video, image, text, and audio-visualizer output to a secondary monitor, projector, or LED processor. Automatically falls back to WebView2 Output if an active layer type or GPU driver requires it.
+- **Native Direct3D 11 Output & Hardware Decode (Windows x64 Default)**: Always-on offscreen Direct3D 11 compositor with `d3d11va-mf` zero-copy GPU video decoding, pure-Rust HAP decoding, DirectWrite text overlays, live rolling FPS/draw-time diagnostics, and automatic FFmpeg / WebView2 fallback.
+- **8-Slice Projection Mapping**: Configure up to 8 output slices with 4-corner homography warp, soft-edge gamma blending, flip, bypass, built-in Test Grid, and live Preview Monitor mapping parity (zero double-warp on post-warp D3D11 Preview Mirror frames).
+- **Scheduled Timers / Cue List**: Queue up to 20 exact-time (`HH:MM:SS`) or countdown cues for any video, image, or audio clip with `Stop all & Play` (Cut) or `Fade & Play (1s)`, `Loop` off by default, missing-clip safety guards, and safe disarmed persistence across restarts. On Windows, exact-time cues read the PC wall clock directly via Win32 `GetLocalTime` to stay accurate across time zones and DST changes.
+- **Mobile Remote (Android Companion App)**: Local LAN WebSocket/HTTP server (`port 8787`) with QR code and 6-digit PIN pairing, 2-column desktop setup tab with manual address and quick-setup guide, and the VJexa Remote app on Google Play (`https://play.google.com/store/apps/details?id=com.vjexa.app`).
+- **Native WASAPI Audio & Calibrated Visualizers**: `cpal` + `symphonia` playback with low-latency (~180 ms) ring-buffer prefill, speed-aware resampling, and hysteresis-guarded A/V drift correction. Pure-Rust zero-allocation FFT (`-78 dB` to `-6 dB`, 64 log-spaced musical bands `30 Hz–18 kHz`) drives instanced D3D11 visualizers (`waveform`, `bars`, `circle`, `mirror-bars`) and per-layer Audio Mod matrix (`bass`, `mid`, `high`, `energy`, `beat`). Live mic/line-in/stereo-mix input runs strictly locally on-device.
 - **Zero-Setup Bundled FFmpeg & ffprobe**: Windows `Setup.exe`, `.msi`, and Microsoft Store `.msix` packages bundle static LGPL v2.1+ `ffmpeg.exe` and `ffprobe.exe` from BtbN/FFmpeg-Builds with no manual `PATH` setup required. Portable EXE builds support SHA-256 verified one-click runtime download directly from Settings.
-- **Multi-Layer Live Compositing**: Stack 8–16 simultaneous layers across video, image (alpha transparency supported), text overlays, live camera feeds, and audio visualizers with independent opacity, visibility, z-order, blend modes (`Normal`, `Screen`, `Add`, `Multiply`), transitions (`Cut`, `Crossfade`, `Dip to Black`, `Additive Fade`, `Horizontal Wipe`), per-layer effects (brightness, contrast, saturation, hue, blur, invert, mirror), playback speed (`0.25x`–`2.0x`), and in/out loop points.
-- **Real-Time Audio Visualizers**: Play audio tracks directly on decks with built-in visualizers (`waveform`, `bars`, `circle`, `mirror-bars`) — no microphone required. Optionally react to live Microphone, Line-In, or Stereo Mix input with device selection, sensitivity slider, live level meter, and Tap BPM. All audio analysis runs strictly locally on-device.
-- **Always-on-Top Dual-Monitor Fullscreen Output**: Open a borderless fullscreen output window on Screen 2 / projector pinned reliably above the taskbar and notifications without stealing keyboard focus from Screen 1, with hover-only `Exit Output (Esc)`.
-- **Adaptive Performance Mode**: Selectable `Auto` / `Low-End` / `High` Performance Mode tuned for Intel Integrated Graphics and older laptops, including Eco Preview throttling while Screen 2 output is open and a bounded pre-scaled LRU image cache.
-- **Deck Control, Web MIDI & Live Safety**: Searchable clip decks with drag-and-drop ordering and keyboard triggers (`1`–`9`), Web MIDI API Learn (Note/CC) controller mapping, instant Blackout (`B`), Master Mute (`F6`), and Emergency Stop.
+- **Multi-Layer Live Compositing & Effects**: Stack 8–16 simultaneous layers across video, image (alpha transparency supported), DirectWrite text overlays, live camera feeds, and audio visualizers with opacity, z-order, blend modes (`Normal`, `Screen`, `Add`, `Multiply`), transitions (`Cut`, `Crossfade`, `Dip to Black`, `Additive Fade`, `Horizontal Wipe`), GPU effects (brightness, contrast, saturation, hue shift, vignette, RGB split, blur, invert, mirror), playback speed (`0.25x`–`2.0x`), and in/out loop points.
+- **Optional External Video I/O (Off by Default)**: Spout2 DXGI sender and dynamic-load NDI sender (requires user-installed NDI Runtime DLL; no proprietary NDI binaries bundled).
+- **Always-on-Top Dual-Monitor Fullscreen Output**: Open a borderless fullscreen output window on Screen 2 / projector pinned above the taskbar and notifications without stealing keyboard focus from Screen 1, with hover-only `Exit Output (Esc)`.
+- **Deck Control, Web MIDI & Live Safety**: Unlimited searchable clip decks with drag-and-drop ordering and keyboard triggers (`1`–`9`), Web MIDI API Learn (Note/CC) controller mapping, instant Blackout (`B`), Flash, Master Mute (`F6`), and Emergency Stop.
 - **Offline-First Privacy & Reliability**: No user accounts, no ads, no tracking cookies, and no personal telemetry. Optional camera and microphone access requires explicit Accept/Deny consent and is processed strictly on-device. Includes atomic `.json` v2 project saves, missing-file relinking, autosave recovery, and Error Boundary crash protection.
 
 ## Supported Media Formats (19 Total)
 
-- **Video (7)**: `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.wmv`, `.m4v` (recommended: H.264/AAC MP4 or VP8/VP9 WebM)
+- **Video (7)**: `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.wmv`, `.m4v` (recommended: H.264/AAC MP4, HAP MOV, or VP8/VP9 WebM)
 - **Images (6)**: `.jpg`, `.jpeg`, `.png` (alpha transparency supported), `.webp`, `.bmp`, `.gif`
 - **Audio (6)**: `.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.aac`
 
-## Distribution & Windows Packages (x64)
+## Distribution & Packages
 
-- **Setup Installer (`VJexa-*-Setup.exe`, NSIS)**: Recommended direct installer with bundled LGPL FFmpeg & ffprobe and optional signed HTTPS auto-updates.
-- **Microsoft Store (`VJexa-*-x64.msix`, ID `9NS7X97V882P`)**: Signed MSIX package with bundled LGPL FFmpeg & ffprobe; updates are managed automatically by Microsoft Store (in-app self-updater disabled per Store policy). Link: https://apps.microsoft.com/detail/9NS7X97V882P
+- **Setup Installer (`VJexa-*-Setup.exe`, NSIS)**: Recommended direct Windows installer with bundled LGPL FFmpeg & ffprobe and optional signed HTTPS auto-updates.
+- **Microsoft Store (`VJexa-*-x64.msix`, ID `9NS7X97V882P`)**: Signed Store package with bundled LGPL FFmpeg & ffprobe; updates are managed automatically by Microsoft Store (in-app self-updater disabled per Store policy). Link: https://apps.microsoft.com/detail/9NS7X97V882P
 - **MSI Package (`VJexa-*.msi`)**: Native Windows Installer package with bundled FFmpeg & ffprobe for managed venue or church PCs.
 - **Portable Executable (`VJexa-*-Portable.exe`)**: No-install standalone executable for USB drives; supports SHA-256 verified FFmpeg download in Settings.
+- **Android Companion App (`com.vjexa.app`)**: Wireless LAN remote controller on Google Play. Link: https://play.google.com/store/apps/details?id=com.vjexa.app
 
 ## System Requirements
 
@@ -49,7 +54,7 @@ VJexa is a free, open-source Windows desktop application built with Tauri v2, Ru
 - **Runtime**: Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and updated Windows 10)
 - **FFmpeg & ffprobe**: Bundled (LGPL v2.1+ static builds from BtbN/FFmpeg-Builds) in Setup, MSI, and MSIX packages
 
-## Screenshots (v0.2.88, 1920×1080 PNG)
+## Screenshots (v1.0, 1920×1080 PNG)
 
 - Live Multi-Layer VJ Studio: https://vjexa.pages.dev/store-screenshots/01-studio-workspace.png
 - Native Direct3D 11 Output: https://vjexa.pages.dev/store-screenshots/02-direct3d11-output.png
@@ -58,10 +63,14 @@ VJexa is a free, open-source Windows desktop application built with Tauri v2, Ru
 
 ## Frequently Asked Questions
 
-- **Is VJexa a free alternative to Resolume for Windows?** Yes. VJexa is completely free and open source with no watermark, subscription, or account required.
-- **What are the Windows Direct3D 11 and GPU requirements?** 64-bit Windows 10 or 11 with Microsoft Edge WebView2 Runtime and any Direct3D 11 GPU (including Intel Integrated Graphics). Native Direct3D 11 Output is the default renderer with automatic WebView2 fallback.
-- **Do I need to install FFmpeg separately?** No. Setup (`.exe`), MSI, and Microsoft Store (`.msix`) packages bundle static LGPL v2.1+ `ffmpeg.exe` and `ffprobe.exe`. Portable users can download SHA-256 verified binaries in one click from Settings.
-- **How do dual-monitor projector and LED wall outputs work?** Pick any connected monitor or projector in Output Controls to open borderless Always-on-Top fullscreen output on Screen 2 without stealing focus from Screen 1.
-- **Can I use MIDI controllers with VJexa?** Yes. Map Note pads, knobs, and CC faders with built-in Web MIDI Learn; mappings stay local.
-- **Does VJexa work offline and respect my privacy?** Yes. No accounts, no ads, and no personal telemetry. Optional camera and microphone inputs are processed strictly on-device. See https://vjexa.pages.dev/privacy.
-- **What is the difference between the Microsoft Store version and the Setup installer?** Both include bundled LGPL FFmpeg/ffprobe. The Microsoft Store (MSIX) edition is updated automatically by Microsoft Store (no in-app self-updater), while GitHub Setup/MSI builds include optional signed HTTPS updates.
+- **Is VJexa a free alternative to Resolume for Windows?** Yes. VJexa is free, open-source live VJ software for Windows 10/11 (x64) with no watermark, subscription, or account. It covers multi-layer decks, native Direct3D 11 output, 8-slice projection mapping, scheduled timers, MIDI Learn, and Android mobile remote control.
+- **What are the Windows Direct3D 11 and GPU requirements?** 64-bit Windows 10 or 11, Edge WebView2 Runtime (preinstalled on Windows 11), and any Direct3D 11 GPU including Intel Integrated Graphics. Hardware d3d11va-mf decoding accelerates HD video, with automatic FFmpeg/WebView2 fallback for older laptops.
+- **Do I need to install FFmpeg separately?** No. Setup (.exe), MSI, and Microsoft Store (.msix) bundle static LGPL v2.1+ ffmpeg.exe and ffprobe.exe from BtbN/FFmpeg-Builds with zero PATH setup. Portable EXE downloads them in one click from Settings.
+- **How do dual-monitor projector output and projection mapping work?** Pick any connected display in Output Controls to open a borderless, Always-on-Top fullscreen window on Screen 2 without stealing focus from Screen 1. Configure up to 8 mapping slices with 4-corner warp, soft-edge gamma, and Test Grid with live Preview Monitor parity.
+- **Can I schedule countdown videos or timed cues automatically?** Yes. Open Scheduled Timers in the top bar to queue up to 20 exact-time or countdown cues for any video, image, or audio clip with Cut or Fade transitions and Loop off by default. On Windows, exact-time triggers read your PC clock directly via GetLocalTime to stay accurate across time zones.
+- **Can I control VJexa remotely from my Android phone?** Yes. Install VJexa Remote from Google Play, open Settings > Mobile Remote on Windows, and scan the QR code or enter the LAN address and 6-digit PIN over the same Wi-Fi network (port 8787).
+- **Can I use MIDI controllers with VJexa?** Yes. Use built-in Web MIDI Learn with any class-compliant USB MIDI controller to map Note pads and CC faders to clips, opacity, blend modes, mute, and blackout. Mappings save locally.
+- **Does VJexa work offline and respect my privacy?** Yes. It runs fully offline with no accounts, ads, or personal telemetry. Media, projects, schedules, and MIDI mappings stay on your PC; camera and mic inputs are processed strictly on-device.
+- **What is the difference between the Microsoft Store version and the Setup installer?** Both include the full app and bundled FFmpeg. Microsoft Store (MSIX) updates automatically through the Store with no in-app updater; GitHub Setup (.exe) and MSI support optional signed updates for offline or managed PCs.
+- **Which video, image, and audio formats are supported?** 19 formats: video (MP4, MOV, AVI, MKV, WebM, WMV, M4V), images (JPG, JPEG, PNG with alpha, WebP, BMP, GIF), and audio (MP3, WAV, FLAC, OGG, M4A, AAC). H.264/AAC MP4, HAP MOV, and VP8/VP9 WebM perform best.
+- **How do music clips and live audio visualizers work?** Drop any supported audio clip onto a deck for real-time calibrated visualizers (waveform, bars, circle, mirror-bars) with native WASAPI playback and no mic needed. You can also select a Mic, Line-In, or Stereo Mix input with level meter and Tap BPM.

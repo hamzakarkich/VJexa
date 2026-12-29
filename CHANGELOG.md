@@ -3,6 +3,17 @@
 All notable changes to VJexa are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-29 (Stable Release)
+
+Base version promoted to `1.0.0` (rolling CI builds publish as `1.0.<build_number>`, Microsoft Store MSIX as `1.0.<build_number>.0`).
+
+### Highlights
+- **Scheduled Timers / Cue List**: Queue up to 20 exact-time (`HH:MM:SS`) or countdown cues for any video, image, or audio clip with `Stop all & Play` (Cut) or `Fade & Play (1s)`, `Loop` off by default, missing-clip safety guards, live `Now` clock readout, `Today`/`Tomorrow` trigger summaries, and safe disarmed `localStorage` persistence across restarts.
+- **Native Windows Clock Sync (`GetLocalTime`)**: Added zero-dependency Win32 `kernel32` `GetLocalTime` Tauri command (`get_system_local_time_offset_minutes`) so exact-time cues match the Windows taskbar clock directly and bypass WebView2 `tzdata`/DST mismatches (including `Africa/Casablanca`).
+- **Redesigned Mobile Remote Tab**: Upgraded `Settings → Mobile Remote` to a clean 2-column layout with crisp QR code, copyable 6-digit PIN and LAN `ws://` address, 3-step quick setup (Wi-Fi Private / port `8787` Firewall guide), and direct Google Play link (`com.vjexa.app`).
+- **Live Visualizer Parity & Diagnostics Polish**: Wired live `Smoothing` updates and logarithmic band resampling for mic/line-in visualizers, shortened top `Hardware decode accel` labels (`Verified (D3D11VA · N active)`) to prevent truncation, added the `GPU` badge for Direct3D 11 compositor, and updated SEO, `llms.txt`, `sitemap.xml`, `README.md`, and `LandingPage.tsx` for v1.0.0.
+- **Stable Native Direct3D 11 Stack**: Ships with always-on Direct3D 11 compositing, `d3d11va-mf` zero-copy GPU video decoding, pure-Rust `hap`/`image` decoding, WASAPI audio (`cpal` + `symphonia`) with A/V lip-sync, calibrated `-78 dB` to `-6 dB` Rust FFT visualizers, DirectWrite text, 8-slice projection mapping with Preview Monitor parity, bundled LGPL FFmpeg/ffprobe, optional Spout2/NDI senders, and signed auto-updates (GitHub builds) alongside Microsoft Store MSIX (`9NS7X97V882P`).
+
 ## [0.2.2] - 2026-12-27 (Pre-1.0 Development Release)
 
 ### New Features
