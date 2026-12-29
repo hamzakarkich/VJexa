@@ -1624,6 +1624,62 @@ export async function nativeGetRemoteServerStatus(): Promise<
   }
 }
 
+export async function nativeRefreshRemoteHostIps(): Promise<
+  import('./remoteProtocol').RemoteServerStatus | null
+> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<import('./remoteProtocol').RemoteServerStatus>(
+      'refresh_remote_host_ips'
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeCheckRemoteFirewallStatus(
+  port?: number
+): Promise<import('./remoteProtocol').RemoteFirewallStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<import('./remoteProtocol').RemoteFirewallStatus>(
+      'check_remote_firewall_status',
+      { port: port ?? null }
+    );
+  } catch (err) {
+    return {
+      supported: true,
+      rulePresent: false,
+      allowedPrivate: false,
+      allowedPublic: false,
+      portMatches: false,
+      needsFix: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function nativeAllowRemoteFirewallPort(
+  port?: number
+): Promise<{ status: import('./remoteProtocol').RemoteFirewallStatus | null; error: string | null }> {
+  const internals = getTauriInternals();
+  if (!internals) return { status: null, error: 'Desktop runtime unavailable.' };
+  try {
+    const status = await internals.invoke<import('./remoteProtocol').RemoteFirewallStatus>(
+      'allow_remote_firewall_port',
+      { port: port ?? null }
+    );
+    return { status, error: null };
+  } catch (err) {
+    return {
+      status: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function nativeBroadcastRemoteState(
   state: import('./remoteProtocol').RemoteStateSnapshot
 ): Promise<void> {

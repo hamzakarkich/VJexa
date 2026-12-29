@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Play,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Square,
@@ -13,38 +14,56 @@ import {
 } from 'lucide-react';
 import {
   isTauriRuntime,
+  nativeAllowRemoteFirewallPort,
+  nativeCheckRemoteFirewallStatus,
   nativeGetRemoteServerStatus,
+  nativeRefreshRemoteHostIps,
   nativeStartRemoteServer,
   nativeStopRemoteServer,
 } from '../lib/tauriBridge';
 import {
   buildRemoteConnectionUrl,
+  formatLanIpLabel,
   REMOTE_DEFAULT_PORT,
+  type RemoteFirewallStatus,
   type RemoteServerStatus,
 } from '../lib/remoteProtocol';
 
 const ANDROID_PLAY_STORE_URL =
   'https://play.google.com/store/apps/details?id=com.vjexa.app';
 
-type CopiedField = 'pin' | 'url' | 'android' | string | null;
+type CopiedField = 'pin' | 'url' | 'ping' | 'android' | string | null;
 
 export function MobileRemoteTab() {
   const isTauri = isTauriRuntime();
   const [localError, setLocalError] = useState<string | null>(null);
   const [status, setStatus] = useState<RemoteServerStatus | null>(null);
+  const [selectedIp, setSelectedIp] = useState<string | null>(null);
+  const [firewall, setFirewall] = useState<RemoteFirewallStatus | null>(null);
+  const [firewallBusy, setFirewallBusy] = useState(false);
+  const [refreshingIps, setRefreshingIps] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copiedField, setCopiedField] = useState<CopiedField>(null);
   const autoStartedRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const activeIp = status?.primaryIp ?? status?.hostIps?.[0] ?? '127.0.0.1';
-  const orderedHostIps = status?.hostIps?.length
-    ? [activeIp, ...status.hostIps.filter((ip) => ip !== activeIp)]
-    : [activeIp];
+  const rawHostIps = status?.hostIps?.length
+    ? status.hostIps
+    : status?.primaryIp
+      ? [status.primaryIp]
+      : ['127.0.0.1'];
+
+  const activeIp =
+    selectedIp && rawHostIps.includes(selectedIp)
+      ? selectedIp
+      : (status?.primaryIp ?? rawHostIps[0] ?? '127.0.0.1');
+
+  const orderedHostIps = [activeIp, ...rawHostIps.filter((ip) => ip !== activeIp)];
   const extraHostIps = orderedHostIps.slice(1);
   const displayPort = status?.port ?? REMOTE_DEFAULT_PORT;
   const displayServerAddress = `ws://${activeIp}:${displayPort}`;
+  const displayPingUrl = `http://${activeIp}:${displayPort}/ping`;
 
   const activeWsUrl = status?.running
     ? buildRemoteConnectionUrl(activeIp, status.port, status.pin, extraHostIps)
@@ -57,6 +76,45 @@ export function MobileRemoteTab() {
     return next;
   }, [isTauri]);
 
+  const checkFirewall = useCallback(
+    async (port = REMOTE_DEFAULT_PORT) => {
+      if (!isTauri) return null;
+      const next = await nativeCheckRemoteFirewallStatus(port);
+      if (next) setFirewall(next);
+      return next;
+    },
+    [isTauri]
+  );
+
+  const handleRefreshIps = useCallback(async () => {
+    if (!isTauri) return;
+    setRefreshingIps(true);
+    try {
+      const next = await nativeRefreshRemoteHostIps();
+      if (next) setStatus(next);
+      await checkFirewall(next?.port ?? displayPort);
+    } finally {
+      setRefreshingIps(false);
+    }
+  }, [isTauri, checkFirewall, displayPort]);
+
+  const handleAllowFirewall = useCallback(async () => {
+    if (!isTauri) return;
+    setLocalError(null);
+    setFirewallBusy(true);
+    try {
+      const result = await nativeAllowRemoteFirewallPort(displayPort);
+      if (result.status) {
+        setFirewall(result.status);
+      }
+      if (result.error) {
+        setLocalError(result.error);
+      }
+    } finally {
+      setFirewallBusy(false);
+    }
+  }, [isTauri, displayPort]);
+
   const handleStart = useCallback(
     async (targetPort = REMOTE_DEFAULT_PORT) => {
       setLocalError(null);
@@ -66,6 +124,7 @@ export function MobileRemoteTab() {
         if (next) {
           setStatus(next);
           if (next.error) setLocalError(next.error);
+          void checkFirewall(next.port);
         } else {
           setLocalError('Could not reach the desktop remote server service.');
         }
@@ -73,7 +132,7 @@ export function MobileRemoteTab() {
         setBusy(false);
       }
     },
-    []
+    [checkFirewall]
   );
 
   const handleStop = useCallback(async () => {
@@ -108,6 +167,8 @@ export function MobileRemoteTab() {
       autoStartedRef.current = true;
       if (!initial?.running) {
         void handleStart(REMOTE_DEFAULT_PORT);
+      } else {
+        void checkFirewall(initial.port);
       }
     });
     const timer = window.setInterval(() => {
@@ -117,7 +178,7 @@ export function MobileRemoteTab() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [isTauri, refreshStatus, handleStart]);
+  }, [isTauri, refreshStatus, handleStart, checkFirewall]);
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
@@ -148,6 +209,14 @@ export function MobileRemoteTab() {
       })
       .catch(() => {});
   };
+
+  const missingProfilesLabel = firewall
+    ? !firewall.allowedPrivate && !firewall.allowedPublic
+      ? 'Private & Public'
+      : !firewall.allowedPublic
+        ? 'Public (Hotspot)'
+        : 'Private'
+    : '';
 
   return (
     <div className="space-y-4 rounded-lg border border-vj-border bg-vj-canvas p-5">
@@ -212,7 +281,7 @@ export function MobileRemoteTab() {
                 </div>
               </div>
 
-              {/* Right column: PIN, Server Address, Quick Setup, Android App */}
+              {/* Right column: PIN, Server Address + IP switcher, Firewall, Quick Setup, Android App */}
               <div className="flex min-w-0 flex-col gap-3">
                 {/* Copyable PIN */}
                 <div className="rounded-lg border border-vj-border bg-vj-surface p-3">
@@ -238,22 +307,26 @@ export function MobileRemoteTab() {
                   </button>
                 </div>
 
-                {/* Copyable Server Address + extra adapters */}
+                {/* Copyable Server Address + Clickable Adapter Switcher */}
                 <div className="rounded-lg border border-vj-border bg-vj-surface p-3">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
                       Server Address
                     </span>
-                    {extraHostIps.length > 0 && (
-                      <span
-                        title="Multiple network adapters detected. Choose the LAN IP on the same Wi-Fi as your phone."
-                        className="text-[10px] text-vj-text-faint"
-                      >
-                        Pick Wi-Fi LAN IP
-                      </span>
-                    )}
+                    <button
+                      type="button"
+                      disabled={refreshingIps}
+                      onClick={() => void handleRefreshIps()}
+                      title="Detect newly enabled Wi-Fi, Hotspot, or USB Tethering networks without changing PIN"
+                      className="inline-flex items-center gap-1 text-[10px] font-medium text-vj-text-muted transition-colors hover:text-vj-text cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${refreshingIps ? 'animate-spin' : ''}`}
+                      />
+                      <span>Refresh IPs</span>
+                    </button>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
                     <code className="min-w-0 flex-1 truncate rounded-md border border-vj-border bg-vj-canvas px-2.5 py-1.5 font-mono text-[11px] text-vj-text select-all">
                       {displayServerAddress}
                     </code>
@@ -274,31 +347,45 @@ export function MobileRemoteTab() {
                         </>
                       )}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => copyText('ping', displayPingUrl)}
+                      title={`Copy browser test link: ${displayPingUrl}`}
+                      className="vj-btn vj-btn-secondary h-7 shrink-0 px-2.5 text-[11px]"
+                    >
+                      {copiedField === 'ping' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-vj-success-text" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <span>Test link</span>
+                      )}
+                    </button>
                   </div>
 
-                  {extraHostIps.length > 0 && (
-                    <div className="mt-2 space-y-1.5 border-t border-vj-border/70 pt-2">
+                  {rawHostIps.length > 1 && (
+                    <div className="mt-2.5 space-y-1.5 border-t border-vj-border/70 pt-2">
                       <p className="text-[10px] text-vj-text-muted">
-                        Other detected network adapters (if the QR address does not connect, try your Wi-Fi LAN IP):
+                        Multiple networks detected. QR includes all IPs automatically; tap one to set it as primary:
                       </p>
                       <div className="flex flex-wrap gap-1.5">
-                        {extraHostIps.map((ip) => {
-                          const altUrl = `ws://${ip}:${displayPort}`;
-                          const isCopied = copiedField === altUrl;
+                        {rawHostIps.map((ip) => {
+                          const isActive = ip === activeIp;
+                          const label = formatLanIpLabel(ip);
                           return (
                             <button
                               key={ip}
                               type="button"
-                              onClick={() => copyText(altUrl, altUrl)}
-                              title={`Copy ${altUrl}`}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-vj-border bg-vj-canvas px-2 py-1 font-mono text-[10px] text-vj-text-secondary transition-colors hover:border-vj-border-strong hover:text-vj-text cursor-pointer"
+                              onClick={() => setSelectedIp(ip)}
+                              className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] transition-colors cursor-pointer ${
+                                isActive
+                                  ? 'border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
+                                  : 'border-vj-border bg-vj-canvas text-vj-text-secondary hover:border-vj-border-strong hover:text-vj-text'
+                              }`}
                             >
-                              <span>{altUrl}</span>
-                              {isCopied ? (
-                                <Check className="h-3 w-3 text-vj-success-text" />
-                              ) : (
-                                <Copy className="h-3 w-3 opacity-65" />
-                              )}
+                              <span className="font-medium">{label}</span>
+                              <span className="font-mono opacity-85">{ip}</span>
                             </button>
                           );
                         })}
@@ -307,6 +394,71 @@ export function MobileRemoteTab() {
                   )}
                 </div>
 
+                {/* Windows Firewall Status & One-Click Fix */}
+                {firewall?.supported && (
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-2.5 rounded-lg border p-3 ${
+                      firewall.needsFix
+                        ? 'border-vj-secondary-border bg-vj-secondary-soft'
+                        : 'border-vj-success-border bg-vj-success-soft'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-start gap-2">
+                      {firewall.needsFix ? (
+                        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-vj-secondary-pale" />
+                      ) : (
+                        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-vj-success-text" />
+                      )}
+                      <div className="min-w-0 text-[11px] leading-snug">
+                        {firewall.needsFix ? (
+                          <>
+                            <div className="font-medium text-vj-text">
+                              Firewall missing: {missingProfilesLabel} (port {displayPort})
+                            </div>
+                            <div className="text-[10px] text-vj-text-muted">
+                              Allow port {displayPort} on both Private and Public profiles so Wi-Fi, Hotspot, and USB Tethering connect reliably.
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="font-medium text-vj-success-text">
+                              Firewall ready (Private &amp; Public · port {displayPort})
+                            </div>
+                            <div className="text-[10px] text-vj-text-muted">
+                              Wi-Fi, Hotspot, and USB Tethering can reach VJexa.
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {firewall.needsFix ? (
+                        <button
+                          type="button"
+                          disabled={firewallBusy}
+                          onClick={() => void handleAllowFirewall()}
+                          className="vj-btn vj-btn-primary h-7 px-2.5 text-[11px]"
+                        >
+                          {firewallBusy ? (
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                          )}
+                          <span>{firewallBusy ? 'Updating…' : 'Allow Firewall'}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void checkFirewall(displayPort)}
+                          className="vj-btn vj-btn-secondary h-7 px-2 text-[10px]"
+                        >
+                          Re-check
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* Quick Setup 3-step guide */}
                 <div className="rounded-lg border border-vj-border bg-vj-surface p-3">
                   <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
@@ -314,16 +466,15 @@ export function MobileRemoteTab() {
                     <span>Quick Setup</span>
                   </div>
                   <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-vj-text-secondary">
-                    <li>Connect your phone and PC to the same Wi-Fi network.</li>
                     <li>
-                      Open the VJexa Remote app and scan the QR code (or enter IP + PIN manually).
+                      Connect phone and PC via the same Wi-Fi, Hotspot, or USB Tethering (no internet required).
                     </li>
                     <li>
-                      If it fails to connect, allow port{' '}
-                      <span className="font-mono text-vj-text">{displayPort}</span> in Windows
-                      Firewall (<strong className="font-medium text-vj-text">Private networks</strong>
-                      ) and ensure Wi-Fi profile is set to{' '}
-                      <strong className="font-medium text-vj-text">Private</strong>.
+                      Open the VJexa Remote app and scan the QR code — it tries all detected PC IPs automatically.
+                    </li>
+                    <li>
+                      If still blocked, click <strong className="font-medium text-vj-text">Allow Firewall</strong> above or open{' '}
+                      <span className="font-mono text-vj-text">{displayPingUrl}</span> on your phone browser.
                     </li>
                   </ol>
                 </div>

@@ -2022,6 +2022,31 @@ fn get_remote_server_status(
 }
 
 #[tauri::command]
+fn refresh_remote_host_ips(
+    state: tauri::State<'_, remote_server::RemoteServerState>,
+) -> remote_server::RemoteServerStatus {
+    state.refresh_host_ips()
+}
+
+#[tauri::command]
+async fn check_remote_firewall_status(
+    port: Option<u16>,
+) -> Result<remote_server::RemoteFirewallStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || remote_server::check_remote_firewall_status(port))
+        .await
+        .map_err(|err| format!("Firewall check task failed: {err}"))
+}
+
+#[tauri::command]
+async fn allow_remote_firewall_port(
+    port: Option<u16>,
+) -> Result<remote_server::RemoteFirewallStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || remote_server::allow_remote_firewall_port(port))
+        .await
+        .map_err(|err| format!("Firewall update task failed: {err}"))?
+}
+
+#[tauri::command]
 fn broadcast_remote_state(
     state: tauri::State<'_, remote_server::RemoteServerState>,
     payload_json: String,
@@ -2290,6 +2315,9 @@ pub fn run() {
             start_remote_server,
             stop_remote_server,
             get_remote_server_status,
+            refresh_remote_host_ips,
+            check_remote_firewall_status,
+            allow_remote_firewall_port,
             broadcast_remote_state,
             broadcast_remote_preview,
             get_system_local_time_offset_minutes,

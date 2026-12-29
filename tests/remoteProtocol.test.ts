@@ -4,6 +4,7 @@ import {
   buildRemoteWsUrl,
   classifyLanHostKind,
   computeRemoteDeckThumbSignature,
+  formatLanIpLabel,
   formatRemoteRejectedMessage,
   formatRemoteUnreachableMessage,
   isValidRemotePreviewDataUrl,
@@ -217,5 +218,14 @@ describe('remoteProtocol', () => {
     expect(rejected).toContain('PIN');
     expect(rejected).toContain('rate-limited');
     expect(rejected).toContain('max connected remotes');
+  });
+
+  it('labels detected LAN, hotspot, and USB adapter IPs cleanly', () => {
+    expect(formatLanIpLabel('192.168.1.42')).toBe('Wi-Fi / LAN');
+    expect(formatLanIpLabel('10.0.0.15')).toBe('Wi-Fi / LAN');
+    expect(formatLanIpLabel('192.168.137.1')).toBe('Hotspot');
+    expect(formatLanIpLabel('192.168.43.10')).toBe('Hotspot');
+    expect(formatLanIpLabel('172.20.10.2')).toBe('Hotspot');
+    expect(formatLanIpLabel('203.0.113.10')).toBe('USB / Other');
   });
 });

@@ -25,6 +25,23 @@ export interface RemoteServerStatus {
   error: string | null;
 }
 
+export interface RemoteFirewallStatus {
+  supported: boolean;
+  rulePresent: boolean;
+  allowedPrivate: boolean;
+  allowedPublic: boolean;
+  portMatches: boolean;
+  needsFix: boolean;
+  error: string | null;
+}
+
+export function formatLanIpLabel(ip: string): string {
+  const kind = classifyLanHostKind(ip);
+  if (kind === 'hotspot') return 'Hotspot';
+  if (kind === 'lan') return 'Wi-Fi / LAN';
+  return 'USB / Other';
+}
+
 export interface RemoteLayerSummary {
   id: string;
   name: string;

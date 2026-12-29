@@ -58,6 +58,20 @@ pub struct RemoteServerStatus {
     pub error: Option<String>,
 }
 
+pub const REMOTE_FIREWALL_RULE_NAME: &str = "VJexa Mobile Remote";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFirewallStatus {
+    pub supported: bool,
+    pub rule_present: bool,
+    pub allowed_private: bool,
+    pub allowed_public: bool,
+    pub port_matches: bool,
+    pub needs_fix: bool,
+    pub error: Option<String>,
+}
+
 enum OutboundAction {
     Frame(Vec<u8>),
     Close(Vec<u8>),
@@ -407,18 +421,20 @@ impl RemoteServerState {
         }
     }
 
-    fn maybe_refresh_host_ips(&self) {
+    fn maybe_refresh_host_ips(&self, force: bool) {
         let host_ips_arc = {
             let Ok(guard) = self.inner.lock() else { return };
             let Some(srv) = guard.as_ref() else { return };
-            let stale = srv
-                .host_ips
-                .lock()
-                .ok()
-                .map(|guard| guard.1.elapsed() >= HOST_IP_REFRESH_INTERVAL)
-                .unwrap_or(false);
-            if !stale {
-                return;
+            if !force {
+                let stale = srv
+                    .host_ips
+                    .lock()
+                    .ok()
+                    .map(|guard| guard.1.elapsed() >= HOST_IP_REFRESH_INTERVAL)
+                    .unwrap_or(false);
+                if !stale {
+                    return;
+                }
             }
             Arc::clone(&srv.host_ips)
         };
@@ -429,8 +445,12 @@ impl RemoteServerState {
         };
     }
 
-    pub fn status(&self) -> RemoteServerStatus {
-        self.maybe_refresh_host_ips();
+    pub fn refresh_host_ips(&self) -> RemoteServerStatus {
+        self.maybe_refresh_host_ips(true);
+        self.status_snapshot_only()
+    }
+
+    fn status_snapshot_only(&self) -> RemoteServerStatus {
         let guard = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -459,6 +479,11 @@ impl RemoteServerState {
             };
         };
         Self::snapshot_status_from_server(srv)
+    }
+
+    pub fn status(&self) -> RemoteServerStatus {
+        self.maybe_refresh_host_ips(false);
+        self.status_snapshot_only()
     }
 
     pub fn start(&self, app: AppHandle, requested_port: Option<u16>) -> Result<RemoteServerStatus, String> {
@@ -1996,6 +2021,355 @@ fn handle_connection(
     let _ = reader.get_ref().shutdown(Shutdown::Both);
 }
 
+#[cfg(any(windows, test))]
+fn validate_firewall_port(requested_port: Option<u16>) -> Result<u16, String> {
+    let port = requested_port.unwrap_or(DEFAULT_REMOTE_PORT);
+    if port < 1024 {
+        return Err(format!(
+            "Remote port must be between 1024 and 65535 (got {port})."
+        ));
+    }
+    Ok(port)
+}
+
+#[cfg(any(windows, test))]
+fn port_filter_matches(ports_field: &str, expected_port: u16) -> bool {
+    for raw in ports_field.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token.eq_ignore_ascii_case("any") {
+            return true;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            if let (Ok(start), Ok(end)) = (
+                start_s.trim().parse::<u16>(),
+                end_s.trim().parse::<u16>(),
+            ) {
+                if start <= expected_port && expected_port <= end {
+                    return true;
+                }
+            }
+        } else if let Ok(single) = token.parse::<u16>() {
+            if single == expected_port {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn parse_firewall_check_output(output: &str, expected_port: u16) -> RemoteFirewallStatus {
+    let mut rule_present = false;
+    let mut allowed_private = false;
+    let mut allowed_public = false;
+    let mut port_matches = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(6, '|').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let enabled = parts[0].trim();
+        let direction = parts[1].trim();
+        let action = parts[2].trim();
+        let profiles = parts[3].trim().to_ascii_lowercase();
+        let proto = parts[4].trim();
+        let ports = parts[5].trim();
+
+        if !direction.eq_ignore_ascii_case("inbound") {
+            continue;
+        }
+        rule_present = true;
+
+        if !enabled.eq_ignore_ascii_case("true") || !action.eq_ignore_ascii_case("allow") {
+            continue;
+        }
+        if !proto.eq_ignore_ascii_case("tcp") && !proto.eq_ignore_ascii_case("any") {
+            continue;
+        }
+        if !port_filter_matches(ports, expected_port) {
+            continue;
+        }
+        port_matches = true;
+
+        if profiles.contains("any") {
+            allowed_private = true;
+            allowed_public = true;
+        } else {
+            if profiles.contains("private") {
+                allowed_private = true;
+            }
+            if profiles.contains("public") {
+                allowed_public = true;
+            }
+        }
+    }
+
+    let needs_fix = !allowed_private || !allowed_public || !port_matches;
+    RemoteFirewallStatus {
+        supported: true,
+        rule_present,
+        allowed_private,
+        allowed_public,
+        port_matches,
+        needs_fix,
+        error: None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn ps_single_quote_escape(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Executable path contains unsupported control characters.".to_string());
+    }
+    Ok(raw.replace('\'', "''"))
+}
+
+#[cfg(any(windows, test))]
+fn build_allow_firewall_script(port: u16, exe_path: Option<&str>) -> Result<String, String> {
+    let name_escaped = ps_single_quote_escape(REMOTE_FIREWALL_RULE_NAME)?;
+    let program_arg = match exe_path {
+        Some(path) if !path.trim().is_empty() => {
+            let escaped = ps_single_quote_escape(path.trim())?;
+            format!(" -Program '{escaped}'")
+        }
+        _ => String::new(),
+    };
+    Ok(format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Get-NetFirewallRule -DisplayName '{name_escaped}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; \
+         New-NetFirewallRule -DisplayName '{name_escaped}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Profile Private,Public -Enabled True{program_arg} | Out-Null"
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn encode_powershell_utf16_base64(script: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(utf16_bytes)
+}
+
+#[cfg(windows)]
+pub fn check_remote_firewall_status(requested_port: Option<u16>) -> RemoteFirewallStatus {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let port = match validate_firewall_port(requested_port) {
+        Ok(p) => p,
+        Err(err) => {
+            return RemoteFirewallStatus {
+                supported: true,
+                rule_present: false,
+                allowed_private: false,
+                allowed_public: false,
+                port_matches: false,
+                needs_fix: true,
+                error: Some(err),
+            };
+        }
+    };
+
+    let script = "$ErrorActionPreference = 'Stop'; \
+                  $rules = Get-NetFirewallRule -DisplayName 'VJexa Mobile Remote' -ErrorAction SilentlyContinue; \
+                  foreach ($r in @($rules)) { \
+                    $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; \
+                    $ports = if ($pf -and $pf.LocalPort) { (@($pf.LocalPort) -join ',') } else { '' }; \
+                    $proto = if ($pf -and $pf.Protocol) { \"$($pf.Protocol)\" } else { '' }; \
+                    Write-Output \"$($r.Enabled)|$($r.Direction)|$($r.Action)|$($r.Profile)|$proto|$ports\" \
+                  }";
+    let encoded = encode_powershell_utf16_base64(script);
+
+    let output = match std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            return RemoteFirewallStatus {
+                supported: true,
+                rule_present: false,
+                allowed_private: false,
+                allowed_public: false,
+                port_matches: false,
+                needs_fix: true,
+                error: Some(format!("Could not inspect Windows Firewall: {err}")),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return RemoteFirewallStatus {
+            supported: true,
+            rule_present: false,
+            allowed_private: false,
+            allowed_public: false,
+            port_matches: false,
+            needs_fix: true,
+            error: Some(if stderr.is_empty() {
+                "Windows Firewall status check failed.".to_string()
+            } else {
+                stderr
+            }),
+        };
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_firewall_check_output(&stdout, port)
+}
+
+#[cfg(not(windows))]
+pub fn check_remote_firewall_status(_requested_port: Option<u16>) -> RemoteFirewallStatus {
+    RemoteFirewallStatus {
+        supported: false,
+        rule_present: false,
+        allowed_private: false,
+        allowed_public: false,
+        port_matches: false,
+        needs_fix: false,
+        error: None,
+    }
+}
+
+#[cfg(windows)]
+pub fn allow_remote_firewall_port(requested_port: Option<u16>) -> Result<RemoteFirewallStatus, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SW_HIDE: i32 = 0;
+    const ERROR_CANCELLED: u32 = 1223;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let port = validate_firewall_port(requested_port)?;
+    let exe_owned = std::env::current_exe()
+        .ok()
+        .filter(|p| p.is_file())
+        .and_then(|p| p.to_str().map(|s| s.to_string()));
+    let script = build_allow_firewall_script(port, exe_owned.as_deref())?;
+    let encoded = encode_powershell_utf16_base64(&script);
+    let params = format!(
+        "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+    );
+
+    let verb_w = to_wide_null("runas");
+    let file_w = to_wide_null("powershell.exe");
+    let params_w = to_wide_null(&params);
+
+    let mut info = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: std::ptr::null_mut(),
+        lp_verb: verb_w.as_ptr(),
+        lp_file: file_w.as_ptr(),
+        lp_parameters: params_w.as_ptr(),
+        lp_directory: std::ptr::null(),
+        n_show: SW_HIDE,
+        h_inst_app: std::ptr::null_mut(),
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: std::ptr::null_mut(),
+        dw_hot_key: 0,
+        h_icon_or_monitor: std::ptr::null_mut(),
+        h_process: std::ptr::null_mut(),
+    };
+
+    // SAFETY: All wide string buffers live for the duration of ShellExecuteExW and info.cb_size matches the C layout.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_CANCELLED {
+            return Err("Firewall permission was canceled.".to_string());
+        }
+        return Err(format!("Could not launch firewall prompt (Windows error {code})."));
+    }
+
+    if !info.h_process.is_null() {
+        let wait_res = unsafe { WaitForSingleObject(info.h_process, 20_000) };
+        let mut exit_code: u32 = 1;
+        let got_exit = if wait_res == WAIT_OBJECT_0 {
+            unsafe { GetExitCodeProcess(info.h_process, &mut exit_code) != 0 }
+        } else {
+            false
+        };
+        unsafe { CloseHandle(info.h_process) };
+
+        if wait_res != WAIT_OBJECT_0 {
+            return Err("Timed out waiting for Windows Firewall update.".to_string());
+        }
+        if !got_exit || exit_code != 0 {
+            return Err(format!(
+                "Windows Firewall rule update failed (exit code {exit_code})."
+            ));
+        }
+    }
+
+    Ok(check_remote_firewall_status(Some(port)))
+}
+
+#[cfg(not(windows))]
+pub fn allow_remote_firewall_port(_requested_port: Option<u16>) -> Result<RemoteFirewallStatus, String> {
+    Err("Automatic firewall setup is only available on Windows.".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2386,5 +2760,57 @@ Carte réseau sans fil Wi-Fi:
         let (preferred, virtual_ips) = parse_windows_ipconfig_output(sample);
         assert_eq!(preferred, vec!["192.168.1.101".to_string()]);
         assert!(virtual_ips.is_empty());
+    }
+
+    #[test]
+    fn firewall_output_parser_handles_private_public_any_and_port_ranges() {
+        let none = parse_firewall_check_output("", 8787);
+        assert!(!none.rule_present);
+        assert!(none.needs_fix);
+
+        let private_only = "True|Inbound|Allow|Private|TCP|8787\n";
+        let st_priv = parse_firewall_check_output(private_only, 8787);
+        assert!(st_priv.rule_present);
+        assert!(st_priv.allowed_private);
+        assert!(!st_priv.allowed_public);
+        assert!(st_priv.port_matches);
+        assert!(st_priv.needs_fix);
+
+        let both = "True|Inbound|Allow|Private, Public|TCP|8787\n";
+        let st_both = parse_firewall_check_output(both, 8787);
+        assert!(st_both.allowed_private);
+        assert!(st_both.allowed_public);
+        assert!(st_both.port_matches);
+        assert!(!st_both.needs_fix);
+
+        let any_prof = "True|Inbound|Allow|Any|TCP|8780-8790\n";
+        let st_any = parse_firewall_check_output(any_prof, 8787);
+        assert!(st_any.allowed_private);
+        assert!(st_any.allowed_public);
+        assert!(st_any.port_matches);
+        assert!(!st_any.needs_fix);
+
+        let disabled = "False|Inbound|Allow|Private, Public|TCP|8787\n";
+        assert!(parse_firewall_check_output(disabled, 8787).needs_fix);
+
+        let wrong_port = "True|Inbound|Allow|Private, Public|TCP|9999\n";
+        assert!(parse_firewall_check_output(wrong_port, 8787).needs_fix);
+    }
+
+    #[test]
+    fn firewall_script_builder_validates_port_and_escapes_quotes() {
+        assert!(validate_firewall_port(Some(80)).is_err());
+        assert_eq!(validate_firewall_port(Some(8787)), Ok(8787));
+        let script = build_allow_firewall_script(
+            8787,
+            Some("C:\\Program Files\\VJexa's App\\vjexa.exe"),
+        )
+        .expect("valid script");
+        assert!(script.contains("-Profile Private,Public"));
+        assert!(script.contains("-LocalPort 8787"));
+        assert!(script.contains("VJexa''s App"));
+        assert!(build_allow_firewall_script(8787, Some("bad\npath.exe")).is_err());
+        let encoded = encode_powershell_utf16_base64("ok");
+        assert_eq!(encoded, "bwBrAA==");
     }
 }
