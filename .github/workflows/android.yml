@@ -251,7 +251,7 @@ jobs:
           serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
           packageName: com.vjexa.app
           releaseFiles: release-builds/vjexa.aab
-          track: ${{ github.event_name == 'workflow_dispatch' && inputs.play_track || 'alpha' }}
+          tracks: ${{ github.event_name == 'workflow_dispatch' && inputs.play_track || 'alpha' }}
           status: completed
 
       - name: Attach APK to Release

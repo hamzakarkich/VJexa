@@ -18,7 +18,16 @@ export interface NativeWsCloseEvent {
   reason?: string;
 }
 
+export interface LocalNetworkPermissionResult {
+  granted: boolean;
+  error: string | null;
+}
+
+const DEFAULT_LOCAL_NETWORK_DENIED_MSG =
+  'Local network permission denied. Allow Nearby devices / Local network access in Android Settings for VJexa to connect to Desktop.';
+
 interface VjexaNativeRemotePluginInterface {
+  requestLocalNetworkPermission(): Promise<{ granted: boolean; message?: string }>;
   ping(options: { url: string; timeoutMs?: number }): Promise<NativePingResult>;
   connect(options: { url: string; timeoutMs?: number }): Promise<{ started: boolean }>;
   send(options: { text: string }): Promise<{ ok: boolean }>;
@@ -121,6 +130,35 @@ export function isNativeRemoteAvailable(): boolean {
     return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
   } catch {
     return false;
+  }
+}
+
+/**
+ * Ensures Android 17 (API 37+) ACCESS_LOCAL_NETWORK runtime permission is granted
+ * before firing parallel LAN `/ping` probes or opening the native WebSocket.
+ * Resolves `{ granted: true, error: null }` immediately on non-Android platforms.
+ */
+export async function ensureNativeLocalNetworkPermission(): Promise<LocalNetworkPermissionResult> {
+  if (!isNativeRemoteAvailable()) {
+    return { granted: true, error: null };
+  }
+  try {
+    const res = await nativePlugin.requestLocalNetworkPermission();
+    if (res?.granted) {
+      return { granted: true, error: null };
+    }
+    const msg =
+      typeof res?.message === 'string' && res.message.trim()
+        ? sanitizeDiagnosticText(res.message)
+        : DEFAULT_LOCAL_NETWORK_DENIED_MSG;
+    return { granted: false, error: msg };
+  } catch (err) {
+    const raw =
+      err instanceof Error ? `${err.name}: ${err.message}` : String(err || 'permission failed');
+    return {
+      granted: false,
+      error: `${DEFAULT_LOCAL_NETWORK_DENIED_MSG} (${sanitizeDiagnosticText(raw)})`,
+    };
   }
 }
 

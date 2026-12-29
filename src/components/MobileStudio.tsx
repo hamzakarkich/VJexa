@@ -75,6 +75,7 @@ import {
   type RemoteStateSnapshot,
 } from '../lib/remoteProtocol';
 import {
+  ensureNativeLocalNetworkPermission,
   isNativeRemoteAvailable,
   nativeRemotePing,
   openRemoteSocket,
@@ -956,67 +957,98 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         attemptHost(0);
       };
 
-      // Parallel Happy-Eyeballs race when multiple LAN candidates exist:
-      // probe /ping in parallel so the fastest reachable IP wins in <500ms.
-      if (
-        candidates.length > 1 &&
-        (usingNative || typeof fetch === 'function') &&
-        typeof AbortController === 'function'
-      ) {
-        const ctrl = new AbortController();
-        probeAbortRef.current = ctrl;
-        const probeTimeoutId = window.setTimeout(
-          () => ctrl.abort(),
-          REMOTE_PING_PROBE_TIMEOUT_MS
-        );
-        setConnectingLabel('Finding VJexa Desktop…');
+      const beginNetworkConnect = () => {
+        if (
+          manualDisconnectRef.current ||
+          authRejected ||
+          activeAttemptIdRef.current !== attemptId
+        ) {
+          return;
+        }
+        // Parallel Happy-Eyeballs race when multiple LAN candidates exist:
+        // probe /ping in parallel so the fastest reachable IP wins in <500ms.
+        if (
+          candidates.length > 1 &&
+          (usingNative || typeof fetch === 'function') &&
+          typeof AbortController === 'function'
+        ) {
+          const ctrl = new AbortController();
+          probeAbortRef.current = ctrl;
+          const probeTimeoutId = window.setTimeout(
+            () => ctrl.abort(),
+            REMOTE_PING_PROBE_TIMEOUT_MS
+          );
+          setConnectingLabel('Finding VJexa Desktop…');
 
-        let winnerFound = false;
-        let finishedCount = 0;
+          let winnerFound = false;
+          let finishedCount = 0;
 
-        candidates.forEach((candidate) => {
-          const probeHost = formatRemoteHostPort(candidate, targetPort);
-          nativeRemotePing(
-            `http://${probeHost}/ping`,
-            REMOTE_PING_PROBE_TIMEOUT_MS,
-            ctrl.signal
-          )
-            .then((res) => {
-              if (
-                winnerFound ||
-                manualDisconnectRef.current ||
-                activeAttemptIdRef.current !== attemptId
-              ) {
-                return;
-              }
-              if (res.ok) {
-                winnerFound = true;
-                window.clearTimeout(probeTimeoutId);
-                ctrl.abort();
-                probeAbortRef.current = null;
-                const reordered = [candidate, ...candidates.filter((h) => h !== candidate)];
-                startWebSocketSequence(reordered);
-              }
-            })
-            .catch(() => {
-              // ignore individual probe failure or abort
-            })
-            .finally(() => {
-              finishedCount += 1;
-              if (
-                finishedCount === candidates.length &&
-                !winnerFound &&
-                !manualDisconnectRef.current &&
-                activeAttemptIdRef.current === attemptId
-              ) {
-                window.clearTimeout(probeTimeoutId);
-                probeAbortRef.current = null;
-                startWebSocketSequence(candidates);
-              }
-            });
+          candidates.forEach((candidate) => {
+            const probeHost = formatRemoteHostPort(candidate, targetPort);
+            nativeRemotePing(
+              `http://${probeHost}/ping`,
+              REMOTE_PING_PROBE_TIMEOUT_MS,
+              ctrl.signal
+            )
+              .then((res) => {
+                if (
+                  winnerFound ||
+                  manualDisconnectRef.current ||
+                  activeAttemptIdRef.current !== attemptId
+                ) {
+                  return;
+                }
+                if (res.ok) {
+                  winnerFound = true;
+                  window.clearTimeout(probeTimeoutId);
+                  ctrl.abort();
+                  probeAbortRef.current = null;
+                  const reordered = [candidate, ...candidates.filter((h) => h !== candidate)];
+                  startWebSocketSequence(reordered);
+                }
+              })
+              .catch(() => {
+                // ignore individual probe failure or abort
+              })
+              .finally(() => {
+                finishedCount += 1;
+                if (
+                  finishedCount === candidates.length &&
+                  !winnerFound &&
+                  !manualDisconnectRef.current &&
+                  activeAttemptIdRef.current === attemptId
+                ) {
+                  window.clearTimeout(probeTimeoutId);
+                  probeAbortRef.current = null;
+                  startWebSocketSequence(candidates);
+                }
+              });
+          });
+        } else {
+          startWebSocketSequence(candidates);
+        }
+      };
+
+      if (usingNative) {
+        setConnectingLabel('Checking local network access…');
+        void ensureNativeLocalNetworkPermission().then((perm) => {
+          if (manualDisconnectRef.current || activeAttemptIdRef.current !== attemptId) {
+            return;
+          }
+          if (!perm.granted) {
+            manualDisconnectRef.current = true;
+            setConnectingLabel(null);
+            setConnStatus('error');
+            setConnError(
+              perm.error ||
+                'Local network permission denied. Allow Nearby devices / Local network access in Android Settings for VJexa to connect to Desktop.'
+            );
+            return;
+          }
+          beginNetworkConnect();
         });
       } else {
-        startWebSocketSequence(candidates);
+        beginNetworkConnect();
       }
     },
     [autoReconnect, remoteHost, remoteHosts, remotePin, remotePort, sendRemote, showNotice]

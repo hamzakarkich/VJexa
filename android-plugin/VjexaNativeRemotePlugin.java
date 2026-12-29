@@ -1,14 +1,19 @@
 package com.vjexa.app;
 
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.os.Build;
+import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -35,8 +40,22 @@ import okhttp3.WebSocketListener;
  * Bypasses Android WebView cleartext/PNA networking restrictions while enforcing
  * strict LAN-only URL validation, no redirects, and token redaction on all errors.
  */
-@CapacitorPlugin(name = "VjexaNativeRemote")
+@CapacitorPlugin(
+    name = "VjexaNativeRemote",
+    permissions = {
+        @Permission(
+            alias = "localNetwork",
+            strings = { "android.permission.ACCESS_LOCAL_NETWORK" }
+        )
+    }
+)
 public class VjexaNativeRemotePlugin extends Plugin {
+
+    // Use string literal so this compiles cleanly on both compileSdk 36 and compileSdk 37+.
+    private static final String LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK";
+    private static final int LOCAL_NETWORK_MIN_SDK = 37;
+    private static final String LOCAL_NETWORK_DENIED_MSG =
+        "Local network permission denied. Allow Nearby devices / Local network access in Android Settings for VJexa to connect to Desktop.";
 
     private static final int DEFAULT_TIMEOUT_MS = 4500;
     private static final int MIN_TIMEOUT_MS = 500;
@@ -389,8 +408,109 @@ public class VjexaNativeRemotePlugin extends Plugin {
         }
     }
 
+    private boolean hasLocalNetworkPermission() {
+        if (Build.VERSION.SDK_INT < LOCAL_NETWORK_MIN_SDK) {
+            return true;
+        }
+        Context ctx = getContext();
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            return ContextCompat.checkSelfPermission(ctx, LOCAL_NETWORK_PERMISSION)
+                == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void resolveLocalNetworkStatus(PluginCall call, boolean granted) {
+        JSObject res = new JSObject();
+        res.put("granted", granted);
+        if (!granted) {
+            res.put("message", LOCAL_NETWORK_DENIED_MSG);
+        }
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void requestLocalNetworkPermission(PluginCall call) {
+        if (hasLocalNetworkPermission()) {
+            resolveLocalNetworkStatus(call, true);
+            return;
+        }
+        try {
+            requestPermissionForAlias("localNetwork", call, "localNetworkPermissionCallback");
+        } catch (Throwable ignored) {
+            resolveLocalNetworkStatus(call, false);
+        }
+    }
+
+    @PermissionCallback
+    private void localNetworkPermissionCallback(PluginCall call) {
+        resolveLocalNetworkStatus(call, hasLocalNetworkPermission());
+    }
+
+    @PermissionCallback
+    private void localNetworkPingCallback(PluginCall call) {
+        if (!hasLocalNetworkPermission()) {
+            JSObject denied = new JSObject();
+            denied.put("ok", false);
+            denied.put("status", JSObject.NULL);
+            denied.put("body", "");
+            denied.put("error", LOCAL_NETWORK_DENIED_MSG);
+            call.resolve(denied);
+            return;
+        }
+        executePingCall(call);
+    }
+
+    @PermissionCallback
+    private void localNetworkConnectCallback(PluginCall call) {
+        if (!hasLocalNetworkPermission()) {
+            JSObject errEvent = new JSObject();
+            errEvent.put("message", LOCAL_NETWORK_DENIED_MSG);
+            errEvent.put("httpStatus", JSObject.NULL);
+            notifyListeners("error", errEvent);
+            call.reject(LOCAL_NETWORK_DENIED_MSG);
+            return;
+        }
+        executeConnectCall(call);
+    }
+
     @PluginMethod
     public void ping(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        ValidatedPingTarget target = validatePingUrl(rawUrl);
+
+        if (target == null) {
+            JSObject bad = new JSObject();
+            bad.put("ok", false);
+            bad.put("status", JSObject.NULL);
+            bad.put("body", "");
+            bad.put("error", "Invalid LAN ping URL");
+            call.resolve(bad);
+            return;
+        }
+
+        if (!hasLocalNetworkPermission()) {
+            try {
+                requestPermissionForAlias("localNetwork", call, "localNetworkPingCallback");
+            } catch (Throwable ignored) {
+                JSObject denied = new JSObject();
+                denied.put("ok", false);
+                denied.put("status", JSObject.NULL);
+                denied.put("body", "");
+                denied.put("error", LOCAL_NETWORK_DENIED_MSG);
+                call.resolve(denied);
+            }
+            return;
+        }
+
+        executePingCall(call);
+    }
+
+    private void executePingCall(PluginCall call) {
         String rawUrl = call.getString("url", "");
         final int timeoutMs = clampTimeout(call.getInt("timeoutMs", DEFAULT_TIMEOUT_MS));
         final ValidatedPingTarget target = validatePingUrl(rawUrl);
@@ -463,6 +583,35 @@ public class VjexaNativeRemotePlugin extends Plugin {
 
     @PluginMethod
     public void connect(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        ValidatedWsTarget target = validateWsUrl(rawUrl);
+
+        if (target == null) {
+            JSObject errEvent = new JSObject();
+            errEvent.put("message", "Invalid LAN WebSocket URL");
+            errEvent.put("httpStatus", JSObject.NULL);
+            notifyListeners("error", errEvent);
+            call.reject("Invalid LAN WebSocket URL");
+            return;
+        }
+
+        if (!hasLocalNetworkPermission()) {
+            try {
+                requestPermissionForAlias("localNetwork", call, "localNetworkConnectCallback");
+            } catch (Throwable ignored) {
+                JSObject errEvent = new JSObject();
+                errEvent.put("message", LOCAL_NETWORK_DENIED_MSG);
+                errEvent.put("httpStatus", JSObject.NULL);
+                notifyListeners("error", errEvent);
+                call.reject(LOCAL_NETWORK_DENIED_MSG);
+            }
+            return;
+        }
+
+        executeConnectCall(call);
+    }
+
+    private void executeConnectCall(PluginCall call) {
         String rawUrl = call.getString("url", "");
         int timeoutMs = clampTimeout(call.getInt("timeoutMs", DEFAULT_TIMEOUT_MS));
         ValidatedWsTarget target = validateWsUrl(rawUrl);

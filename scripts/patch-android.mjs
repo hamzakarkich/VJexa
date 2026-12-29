@@ -79,6 +79,7 @@ const permissions = [
   'android.permission.INTERNET',
   'android.permission.ACCESS_NETWORK_STATE',
   'android.permission.ACCESS_WIFI_STATE',
+  'android.permission.ACCESS_LOCAL_NETWORK',
   'android.permission.CAMERA',
   'android.permission.RECORD_AUDIO',
   'android.permission.READ_MEDIA_VIDEO',
@@ -110,6 +111,10 @@ if (!manifest.includes('android.hardware.camera')) {
 
 if (!manifest.includes('android.permission.INTERNET')) {
   console.error('AndroidManifest.xml is missing android.permission.INTERNET after patching.');
+  process.exit(1);
+}
+if (!manifest.includes('android.permission.ACCESS_LOCAL_NETWORK')) {
+  console.error('AndroidManifest.xml is missing android.permission.ACCESS_LOCAL_NETWORK after patching.');
   process.exit(1);
 }
 const nscContent = fs.readFileSync(nscPath, 'utf8');
