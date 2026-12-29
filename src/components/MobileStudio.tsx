@@ -68,6 +68,7 @@ import {
   sanitizeRemoteHosts,
   type RemoteCommand,
   type RemoteConnectionStatus,
+  type RemoteDiagnosticsInfo,
   type RemoteServerMessage,
   type RemoteStateSnapshot,
 } from '../lib/remoteProtocol';
@@ -473,6 +474,30 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       let diagnosticStarted = false;
       let opened = false;
       let authRejected = false;
+      let rejectedProbeHost: string | null = null;
+      let unreachableInfo: { label: string; timedOut: boolean } | null = null;
+      const diag: RemoteDiagnosticsInfo = {
+        wsCloseCode: null,
+        wsCloseReason: '',
+        pingError: '',
+        pingStatus: null,
+        origin: typeof window !== 'undefined' ? window.location.origin : 'n/a',
+      };
+
+      const renderCurrentFailureDiagnostic = () => {
+        if (rejectedProbeHost) {
+          setConnError(formatRemoteRejectedMessage(rejectedProbeHost, diag, targetPin));
+        } else if (unreachableInfo) {
+          setConnError(
+            formatRemoteUnreachableMessage(
+              unreachableInfo.label,
+              unreachableInfo.timedOut,
+              diag,
+              targetPin
+            )
+          );
+        }
+      };
 
       const clearConnectTimer = () => {
         if (connectTimerRef.current) {
@@ -525,7 +550,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             : primaryTargetLabel;
 
         if (typeof fetch !== 'function') {
-          setConnError(formatRemoteUnreachableMessage(unreachableLabel, timedOut));
+          diag.pingError = 'fetch unavailable';
+          unreachableInfo = { label: unreachableLabel, timedOut };
+          renderCurrentFailureDiagnostic();
           return;
         }
 
@@ -553,8 +580,11 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               ) {
                 return;
               }
+              diag.pingStatus = res.status;
               if (res.ok) {
+                diag.pingError = '';
                 reachableFound = true;
+                rejectedProbeHost = probeHost;
                 if (abortId) window.clearTimeout(abortId);
                 ctrl?.abort();
                 // Desktop answered /ping but rejected the WebSocket upgrade (e.g. 401/403/429/503).
@@ -566,11 +596,16 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                   reconnectTimerRef.current = null;
                 }
                 setConnStatus('auth-error');
-                setConnError(formatRemoteRejectedMessage(probeHost));
+                renderCurrentFailureDiagnostic();
               }
             })
-            .catch(() => {
-              // Handled once all candidate reachability probes finish.
+            .catch((err: unknown) => {
+              if (reachableFound) return;
+              if (err instanceof Error) {
+                diag.pingError = `${err.name}: ${err.message}`;
+              } else {
+                diag.pingError = String(err || 'fetch failed');
+              }
             })
             .finally(() => {
               finishedCount += 1;
@@ -585,7 +620,8 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               ) {
                 return;
               }
-              setConnError(formatRemoteUnreachableMessage(unreachableLabel, timedOut));
+              unreachableInfo = { label: unreachableLabel, timedOut };
+              renderCurrentFailureDiagnostic();
             });
         });
       };
@@ -797,6 +833,13 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             clearHeartbeatTimer();
             if (activeAttemptIdRef.current !== attemptId) return;
             if (wsRef.current === ws) wsRef.current = null;
+            if (!opened) {
+              diag.wsCloseCode = ev.code;
+              diag.wsCloseReason = ev.reason || '';
+              if (unreachableInfo || rejectedProbeHost) {
+                renderCurrentFailureDiagnostic();
+              }
+            }
             if (ev.code === 4401) {
               authRejected = true;
               settled = true;
@@ -2164,7 +2207,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               )}
 
               {connError && (
-                <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
+                <div className="whitespace-pre-line break-words rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] leading-relaxed text-vj-danger-text">
                   {connError}
                 </div>
               )}
@@ -2199,6 +2242,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                     setRemoteHost(parsed.host);
                     setRemoteHosts(parsed.hosts);
                     setRemotePort(parsed.port);
+                    setManualAddress(`ws://${formatRemoteHostPort(parsed.host, parsed.port)}`);
                     if (parsed.pin) setRemotePin(parsed.pin);
                     connectRemote(parsed.host, parsed.port, nextPin, parsed.hosts);
                   }}

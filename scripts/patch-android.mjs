@@ -39,10 +39,19 @@ let manifest = fs.readFileSync(manifestPath, 'utf8');
 
 manifest = manifest.replace(/\s*android:usesCleartextTraffic="(?:true|false)"/g, '');
 if (!manifest.includes('android:networkSecurityConfig')) {
+  const before = manifest;
   manifest = manifest.replace(
-    '<application',
+    /<application(?=[\s>])/,
     '<application\n        android:networkSecurityConfig="@xml/network_security_config"'
   );
+  if (manifest === before) {
+    console.error('Failed to locate <application> tag in AndroidManifest.xml to apply networkSecurityConfig.');
+    process.exit(1);
+  }
+}
+if (!manifest.includes('android:networkSecurityConfig="@xml/network_security_config"')) {
+  console.error('AndroidManifest.xml is missing expected android:networkSecurityConfig="@xml/network_security_config".');
+  process.exit(1);
 }
 if (!manifest.includes('android:screenOrientation')) {
   manifest = manifest.replace(
@@ -82,6 +91,16 @@ if (!manifest.includes('android.hardware.camera')) {
     '</manifest>',
     '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>'
   );
+}
+
+if (!manifest.includes('android.permission.INTERNET')) {
+  console.error('AndroidManifest.xml is missing android.permission.INTERNET after patching.');
+  process.exit(1);
+}
+const nscContent = fs.readFileSync(nscPath, 'utf8');
+if (!nscContent.includes('cleartextTrafficPermitted="true"')) {
+  console.error('network_security_config.xml is missing cleartextTrafficPermitted="true".');
+  process.exit(1);
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');

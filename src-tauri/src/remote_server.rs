@@ -56,6 +56,7 @@ pub struct RemoteServerStatus {
     pub ws_url: Option<String>,
     pub client_count: usize,
     pub error: Option<String>,
+    pub last_rejection: Option<String>,
 }
 
 pub const REMOTE_FIREWALL_RULE_NAME: &str = "VJexa Mobile Remote";
@@ -384,6 +385,19 @@ struct RunningServer {
     clients: Arc<Mutex<Vec<ClientHandle>>>,
     client_count: Arc<AtomicUsize>,
     last_state_json: Arc<Mutex<Option<String>>>,
+    last_rejection: Arc<Mutex<Option<String>>>,
+}
+
+fn record_rejection(slot: &Arc<Mutex<Option<String>>>, reason: &str) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(reason.to_string());
+    }
+}
+
+fn clear_rejection(slot: &Arc<Mutex<Option<String>>>) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = None;
+    }
 }
 
 pub struct RemoteServerState {
@@ -409,6 +423,7 @@ impl RemoteServerState {
         let ws_url = primary_ip
             .as_ref()
             .map(|ip| format!("ws://{}:{}/ws?token={}", ip, srv.port, pin));
+        let last_rejection = srv.last_rejection.lock().ok().and_then(|r| r.clone());
         RemoteServerStatus {
             running: true,
             port: srv.port,
@@ -418,6 +433,7 @@ impl RemoteServerState {
             ws_url,
             client_count: srv.client_count.load(Ordering::Relaxed),
             error: None,
+            last_rejection,
         }
     }
 
@@ -463,6 +479,7 @@ impl RemoteServerState {
                     ws_url: None,
                     client_count: 0,
                     error: Some("Remote server lock poisoned".to_string()),
+                    last_rejection: None,
                 };
             }
         };
@@ -476,6 +493,7 @@ impl RemoteServerState {
                 ws_url: None,
                 client_count: 0,
                 error: None,
+                last_rejection: None,
             };
         };
         Self::snapshot_status_from_server(srv)
@@ -505,10 +523,11 @@ impl RemoteServerState {
                     Arc::clone(&srv.host_ips),
                     Arc::clone(&srv.clients),
                     Arc::clone(&srv.client_count),
+                    Arc::clone(&srv.last_rejection),
                 )
             })
         };
-        if let Some((pin_arc, host_ips_arc, clients_arc, count_arc)) = rotate_targets {
+        if let Some((pin_arc, host_ips_arc, clients_arc, count_arc, rejection_arc)) = rotate_targets {
             let new_pin = generate_session_pin()?;
             let fresh_ips = detect_lan_ips();
             if let Ok(mut p) = pin_arc.lock() {
@@ -517,6 +536,7 @@ impl RemoteServerState {
             if let Ok(mut ips) = host_ips_arc.lock() {
                 *ips = (fresh_ips, Instant::now());
             }
+            clear_rejection(&rejection_arc);
             // Send RFC 6455 close code 4401 so connected phones immediately know
             // the PIN changed and do not auto-reconnect into rate-limit lockout.
             disconnect_clients(&clients_arc, &count_arc, WS_CLOSE_PIN_CHANGED, "PIN changed");
@@ -539,6 +559,7 @@ impl RemoteServerState {
         let client_count = Arc::new(AtomicUsize::new(0));
         let in_flight_handshakes = Arc::new(AtomicUsize::new(0));
         let last_state_json: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let last_rejection: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let auth_limiter: Arc<Mutex<AuthRateLimiter>> =
             Arc::new(Mutex::new(AuthRateLimiter::new()));
 
@@ -548,6 +569,7 @@ impl RemoteServerState {
         let accept_in_flight = Arc::clone(&in_flight_handshakes);
         let accept_next_id = AtomicUsize::new(1);
         let accept_state = Arc::clone(&last_state_json);
+        let accept_rejection = Arc::clone(&last_rejection);
         let accept_limiter = auth_limiter;
         let accept_host_ips = Arc::clone(&host_ips);
         let accept_pin = Arc::clone(&pin);
@@ -562,6 +584,7 @@ impl RemoteServerState {
                         let _ = stream.set_nodelay(true);
 
                         if accept_count.load(Ordering::Relaxed) >= MAX_CLIENTS {
+                            record_rejection(&accept_rejection, "503 full");
                             write_http_503_nonblocking(
                                 &mut stream,
                                 r#"{"type":"AUTH_ERROR","message":"Maximum connected remotes reached"}"#,
@@ -576,6 +599,7 @@ impl RemoteServerState {
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
                             );
+                            record_rejection(&accept_rejection, "503 full");
                             write_http_503_nonblocking(
                                 &mut stream,
                                 r#"{"type":"AUTH_ERROR","message":"Server busy, try again"}"#,
@@ -589,6 +613,7 @@ impl RemoteServerState {
                         let count_copy = Arc::clone(&accept_count);
                         let shutdown_copy = Arc::clone(&accept_shutdown);
                         let state_copy = Arc::clone(&accept_state);
+                        let rejection_copy = Arc::clone(&accept_rejection);
                         let limiter_copy = Arc::clone(&accept_limiter);
                         let host_ips_copy = Arc::clone(&accept_host_ips);
                         let app_copy = app.clone();
@@ -604,6 +629,7 @@ impl RemoteServerState {
                                 handshake_guard,
                                 shutdown_copy,
                                 state_copy,
+                                rejection_copy,
                                 limiter_copy,
                                 app_copy,
                             );
@@ -632,6 +658,7 @@ impl RemoteServerState {
             clients,
             client_count,
             last_state_json,
+            last_rejection,
         });
         let status = guard
             .as_ref()
@@ -645,6 +672,7 @@ impl RemoteServerState {
                 ws_url: None,
                 client_count: 0,
                 error: None,
+                last_rejection: None,
             });
         Ok(status)
     }
@@ -1368,10 +1396,151 @@ fn validate_remote_command(raw: &serde_json::Value) -> Option<serde_json::Value>
 fn cors_header_line(origin: Option<&str>, server_ips: &[String]) -> String {
     if let Some(o) = origin {
         if is_allowed_origin(Some(o), server_ips) {
-            return format!("Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n", o.trim());
+            return format!(
+                "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n",
+                o.trim()
+            );
         }
     }
     String::new()
+}
+
+fn build_preflight_response(
+    origin: Option<&str>,
+    server_ips: &[String],
+    request_private_network: bool,
+) -> (&'static str, String) {
+    if let Some(o) = origin {
+        if !is_allowed_origin(Some(o), server_ips) {
+            return ("403 Forbidden", String::new());
+        }
+        let vary = if request_private_network {
+            "Vary: Origin, Access-Control-Request-Private-Network\r\n"
+        } else {
+            "Vary: Origin\r\n"
+        };
+        let extra = format!(
+            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Private-Network: true\r\n{}Access-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
+            o.trim(),
+            vary
+        );
+        return ("204 No Content", extra);
+    }
+
+    let mut extra = String::new();
+    if request_private_network {
+        extra.push_str(
+            "Access-Control-Allow-Private-Network: true\r\nVary: Origin, Access-Control-Request-Private-Network\r\n",
+        );
+    }
+    extra.push_str(
+        "Access-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
+    );
+    ("204 No Content", extra)
+}
+
+#[derive(Debug, Default)]
+struct ParsedHandshakeHeaders {
+    ws_key: Option<String>,
+    ws_version: Option<String>,
+    upgrade_hdr: Option<String>,
+    connection_hdr: Option<String>,
+    host_hdr: Option<String>,
+    origin_hdr: Option<String>,
+    request_private_network: bool,
+    header_ok: bool,
+    headers_terminated: bool,
+}
+
+fn parse_http_headers(reader: &mut impl BufRead) -> Result<ParsedHandshakeHeaders, ReadLineError> {
+    let mut parsed = ParsedHandshakeHeaders {
+        header_ok: true,
+        ..ParsedHandshakeHeaders::default()
+    };
+    let mut ac_req_pna_hdr: Option<String> = None;
+
+    for _ in 0..MAX_HTTP_HEADER_LINES {
+        let line = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(ReadLineError::Timeout) => return Err(ReadLineError::Timeout),
+            Err(ReadLineError::Invalid) => {
+                parsed.header_ok = false;
+                break;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            parsed.headers_terminated = true;
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let name = k.trim();
+            let value = v.trim();
+            // RFC 9110 §7.6.1: multiple Connection fields are equivalent to a comma-separated list.
+            if name.eq_ignore_ascii_case("connection") {
+                match parsed.connection_hdr.as_mut() {
+                    Some(existing) => {
+                        if existing.len().saturating_add(value.len()).saturating_add(2)
+                            > MAX_HTTP_LINE_BYTES
+                        {
+                            parsed.header_ok = false;
+                            break;
+                        }
+                        existing.push_str(", ");
+                        existing.push_str(value);
+                    }
+                    None => {
+                        parsed.connection_hdr = Some(value.to_string());
+                    }
+                }
+                continue;
+            }
+            let target = if name.eq_ignore_ascii_case("sec-websocket-key") {
+                Some(&mut parsed.ws_key)
+            } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+                Some(&mut parsed.ws_version)
+            } else if name.eq_ignore_ascii_case("upgrade") {
+                Some(&mut parsed.upgrade_hdr)
+            } else if name.eq_ignore_ascii_case("host") {
+                Some(&mut parsed.host_hdr)
+            } else if name.eq_ignore_ascii_case("origin") {
+                Some(&mut parsed.origin_hdr)
+            } else if name.eq_ignore_ascii_case("access-control-request-private-network") {
+                Some(&mut ac_req_pna_hdr)
+            } else {
+                // Allow modern WebView headers (Sec-Fetch-*, User-Agent, Accept-*, etc.) cleanly.
+                None
+            };
+            if let Some(slot) = target {
+                // Reject duplicate security-sensitive headers instead of silently overwriting.
+                if slot.is_some() {
+                    parsed.header_ok = false;
+                    break;
+                }
+                *slot = Some(value.to_string());
+            }
+        }
+    }
+
+    parsed.request_private_network = ac_req_pna_hdr
+        .as_deref()
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    Ok(parsed)
+}
+
+fn validate_ws_upgrade_headers(
+    req_method: &str,
+    headers: &ParsedHandshakeHeaders,
+    ws_key: &str,
+) -> bool {
+    req_method.eq_ignore_ascii_case("GET")
+        && is_valid_host_header(headers.host_hdr.as_deref())
+        && header_contains_token(headers.upgrade_hdr.as_deref(), "websocket")
+        && header_contains_token(headers.connection_hdr.as_deref(), "upgrade")
+        && headers.ws_version.as_deref().map(str::trim) == Some("13")
+        && is_valid_ws_key(ws_key)
 }
 
 fn write_http_response(
@@ -1651,6 +1820,7 @@ fn handle_connection(
     handshake_guard: HandshakeGuard,
     shutdown: Arc<AtomicBool>,
     last_state_json: Arc<Mutex<Option<String>>>,
+    last_rejection: Arc<Mutex<Option<String>>>,
     auth_limiter: Arc<Mutex<AuthRateLimiter>>,
     app: AppHandle,
 ) {
@@ -1672,73 +1842,27 @@ fn handle_connection(
             return;
         }
         _ => {
+            record_rejection(&last_rejection, "400 header");
             write_http_response(&mut stream, "400 Bad Request", None, "", "");
             return;
         }
     };
 
-    let mut ws_key: Option<String> = None;
-    let mut ws_version: Option<String> = None;
-    let mut upgrade_hdr: Option<String> = None;
-    let mut connection_hdr: Option<String> = None;
-    let mut host_hdr: Option<String> = None;
-    let mut origin_hdr: Option<String> = None;
-    let mut header_ok = true;
-    let mut header_timed_out = false;
-    let mut headers_terminated = false;
-
-    for _ in 0..MAX_HTTP_HEADER_LINES {
-        let line = match read_bounded_line(&mut reader, MAX_HTTP_LINE_BYTES) {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
-            Err(ReadLineError::Timeout) => {
-                header_timed_out = true;
-                break;
-            }
-            Err(ReadLineError::Invalid) => {
-                header_ok = false;
-                break;
-            }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            headers_terminated = true;
-            break;
+    let headers = match parse_http_headers(&mut reader) {
+        Ok(parsed) => parsed,
+        Err(ReadLineError::Timeout) => {
+            write_http_response(&mut stream, "408 Request Timeout", None, "", "");
+            return;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let name = k.trim();
-            let value = v.trim().to_string();
-            let target = if name.eq_ignore_ascii_case("sec-websocket-key") {
-                Some(&mut ws_key)
-            } else if name.eq_ignore_ascii_case("sec-websocket-version") {
-                Some(&mut ws_version)
-            } else if name.eq_ignore_ascii_case("upgrade") {
-                Some(&mut upgrade_hdr)
-            } else if name.eq_ignore_ascii_case("connection") {
-                Some(&mut connection_hdr)
-            } else if name.eq_ignore_ascii_case("host") {
-                Some(&mut host_hdr)
-            } else if name.eq_ignore_ascii_case("origin") {
-                Some(&mut origin_hdr)
-            } else {
-                None
-            };
-            if let Some(slot) = target {
-                // Reject duplicate security-sensitive headers instead of silently overwriting.
-                if slot.is_some() {
-                    header_ok = false;
-                    break;
-                }
-                *slot = Some(value);
-            }
+        Err(ReadLineError::Invalid) => {
+            record_rejection(&last_rejection, "400 header");
+            write_http_response(&mut stream, "400 Bad Request", None, "", "");
+            return;
         }
-    }
+    };
 
-    if header_timed_out {
-        write_http_response(&mut stream, "408 Request Timeout", None, "", "");
-        return;
-    }
-    if !header_ok || !headers_terminated {
+    if !headers.header_ok || !headers.headers_terminated {
+        record_rejection(&last_rejection, "400 header");
         write_http_response(&mut stream, "400 Bad Request", None, "", "");
         return;
     }
@@ -1756,22 +1880,26 @@ fn handle_connection(
         .ok()
         .map(|guard| guard.0.clone())
         .unwrap_or_default();
-    let cors_line = cors_header_line(origin_hdr.as_deref(), &server_ips);
+    let cors_line = cors_header_line(headers.origin_hdr.as_deref(), &server_ips);
 
     if req_method.eq_ignore_ascii_case("OPTIONS") {
         if req_path != "/ping" && req_path != "/health" {
             write_http_response(&mut stream, "404 Not Found", None, &cors_line, "");
             return;
         }
-        let extra = format!(
-            "{}Access-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
-            cors_line
+        let (status, extra) = build_preflight_response(
+            headers.origin_hdr.as_deref(),
+            &server_ips,
+            headers.request_private_network,
         );
-        write_http_response(&mut stream, "204 No Content", None, &extra, "");
+        if status == "403 Forbidden" {
+            record_rejection(&last_rejection, "403 origin");
+        }
+        write_http_response(&mut stream, status, None, &extra, "");
         return;
     }
 
-    let Some(key) = ws_key else {
+    let Some(ref key) = headers.ws_key else {
         if req_method.eq_ignore_ascii_case("GET") && (req_path == "/ping" || req_path == "/health") {
             let body = r#"{"ok":true,"app":"VJexa","protocol":1}"#;
             write_http_response(
@@ -1793,18 +1921,14 @@ fn handle_connection(
     }
 
     // Strict RFC 6455 & HTTP header checks BEFORE upgrading or authenticating.
-    if !req_method.eq_ignore_ascii_case("GET")
-        || !is_valid_host_header(host_hdr.as_deref())
-        || !header_contains_token(upgrade_hdr.as_deref(), "websocket")
-        || !header_contains_token(connection_hdr.as_deref(), "upgrade")
-        || ws_version.as_deref().map(str::trim) != Some("13")
-        || !is_valid_ws_key(&key)
-    {
+    if !validate_ws_upgrade_headers(req_method, &headers, key) {
+        record_rejection(&last_rejection, "400 header");
         write_http_response(&mut stream, "400 Bad Request", None, "", "");
         return;
     }
 
-    if !is_allowed_origin(origin_hdr.as_deref(), &server_ips) {
+    if !is_allowed_origin(headers.origin_hdr.as_deref(), &server_ips) {
+        record_rejection(&last_rejection, "403 origin");
         write_http_response(
             &mut stream,
             "403 Forbidden",
@@ -1818,6 +1942,7 @@ fn handle_connection(
     let now = Instant::now();
     if let Ok(mut limiter) = auth_limiter.lock() {
         if limiter.is_locked(peer_ip, now) {
+            record_rejection(&last_rejection, "429 rate-limit");
             let retry_after = format!("Retry-After: {}\r\n", limiter.retry_after_secs(peer_ip, now));
             write_http_response(
                 &mut stream,
@@ -1844,6 +1969,7 @@ fn handle_connection(
                 }
             });
         if let Some(secs) = locked_retry {
+            record_rejection(&last_rejection, "429 rate-limit");
             let retry_after = format!("Retry-After: {}\r\n", secs);
             write_http_response(
                 &mut stream,
@@ -1853,6 +1979,7 @@ fn handle_connection(
                 r#"{"type":"AUTH_ERROR","message":"Too many failed attempts. Try again shortly."}"#,
             );
         } else {
+            record_rejection(&last_rejection, "401 pin");
             write_http_response(
                 &mut stream,
                 "401 Unauthorized",
@@ -1883,6 +2010,7 @@ fn handle_connection(
         }
     };
     if !reserved {
+        record_rejection(&last_rejection, "503 full");
         write_http_response(
             &mut stream,
             "503 Service Unavailable",
@@ -1893,7 +2021,7 @@ fn handle_connection(
         return;
     }
 
-    let accept = compute_ws_accept(&key);
+    let accept = compute_ws_accept(key);
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
         accept
@@ -1902,6 +2030,8 @@ fn handle_connection(
         atomic_saturating_dec(&client_count, Ordering::AcqRel, Ordering::Relaxed);
         return;
     }
+
+    clear_rejection(&last_rejection);
 
     // Handshake completed; release pre-auth handshake slot immediately.
     drop(handshake_guard);
@@ -2812,5 +2942,99 @@ Carte réseau sans fil Wi-Fi:
         assert!(build_allow_firewall_script(8787, Some("bad\npath.exe")).is_err());
         let encoded = encode_powershell_utf16_base64("ok");
         assert_eq!(encoded, "bwBrAA==");
+    }
+
+    #[test]
+    fn ping_and_preflight_emit_pna_headers_only_for_allowed_origins() {
+        let server_ips = vec!["192.168.1.101".to_string()];
+
+        // Allowed origins receive CORS + PNA + Vary headers on GET /ping.
+        for origin in ["http://localhost", "capacitor://localhost", "http://192.168.1.101:8787"] {
+            let cors = cors_header_line(Some(origin), &server_ips);
+            assert!(cors.contains(&format!("Access-Control-Allow-Origin: {origin}\r\n")));
+            assert!(cors.contains("Access-Control-Allow-Private-Network: true\r\n"));
+            assert!(cors.contains("Vary: Origin\r\n"));
+
+            let (status, preflight) = build_preflight_response(Some(origin), &server_ips, true);
+            assert_eq!(status, "204 No Content");
+            assert!(preflight.contains(&format!("Access-Control-Allow-Origin: {origin}\r\n")));
+            assert!(preflight.contains("Access-Control-Allow-Private-Network: true\r\n"));
+            assert!(preflight.contains("Vary: Origin, Access-Control-Request-Private-Network\r\n"));
+        }
+
+        // Disallowed origin NEVER receives CORS or PNA allow headers.
+        assert_eq!(
+            cors_header_line(Some("https://evil.example.com"), &server_ips),
+            ""
+        );
+        let (bad_status, bad_preflight) =
+            build_preflight_response(Some("https://evil.example.com"), &server_ips, true);
+        assert_eq!(bad_status, "403 Forbidden");
+        assert!(bad_preflight.is_empty());
+
+        // Non-browser OPTIONS with PNA request header and no Origin emits PNA without wildcard ACAO.
+        let (no_origin_status, no_origin_preflight) =
+            build_preflight_response(None, &server_ips, true);
+        assert_eq!(no_origin_status, "204 No Content");
+        assert!(no_origin_preflight.contains("Access-Control-Allow-Private-Network: true\r\n"));
+        assert!(!no_origin_preflight.contains("Access-Control-Allow-Origin"));
+    }
+
+    #[test]
+    fn webview_handshake_headers_with_keep_alive_upgrade_are_accepted() {
+        let raw = "\
+Host: 192.168.1.101:8787\r\n\
+Connection: keep-alive, Upgrade\r\n\
+Pragma: no-cache\r\n\
+Cache-Control: no-cache\r\n\
+User-Agent: Mozilla/5.0 (Linux; Android 15; SM-S928B) AppleWebKit/537.36 Version/4.0 Chrome/135.0.0.0 Mobile Safari/537.36\r\n\
+Upgrade: websocket\r\n\
+Origin: http://localhost\r\n\
+Sec-WebSocket-Version: 13\r\n\
+Sec-Fetch-Site: cross-site\r\n\
+Sec-Fetch-Mode: websocket\r\n\
+Sec-Fetch-Dest: empty\r\n\
+Access-Control-Request-Private-Network: true\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\
+\r\n";
+        let mut reader = std::io::Cursor::new(raw.as_bytes());
+        let parsed = parse_http_headers(&mut reader).expect("parse should succeed");
+        assert!(parsed.header_ok);
+        assert!(parsed.headers_terminated);
+        assert!(parsed.request_private_network);
+        assert_eq!(parsed.origin_hdr.as_deref(), Some("http://localhost"));
+        let key = parsed.ws_key.as_deref().expect("ws key present");
+        assert!(validate_ws_upgrade_headers("GET", &parsed, key));
+    }
+
+    #[test]
+    fn rejects_duplicate_security_headers_and_allows_joined_connection_headers() {
+        let joined_conn = "\
+Host: 192.168.1.101:8787\r\n\
+Connection: keep-alive\r\n\
+Connection: Upgrade\r\n\
+Upgrade: websocket\r\n\
+Origin: http://localhost\r\n\
+Sec-WebSocket-Version: 13\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+\r\n";
+        let parsed_ok =
+            parse_http_headers(&mut std::io::Cursor::new(joined_conn.as_bytes())).unwrap();
+        assert!(parsed_ok.header_ok);
+        assert!(validate_ws_upgrade_headers(
+            "GET",
+            &parsed_ok,
+            parsed_ok.ws_key.as_deref().unwrap()
+        ));
+
+        let dup_origin = "\
+Host: 192.168.1.101:8787\r\n\
+Origin: http://localhost\r\n\
+Origin: https://evil.example.com\r\n\
+\r\n";
+        let parsed_bad =
+            parse_http_headers(&mut std::io::Cursor::new(dup_origin.as_bytes())).unwrap();
+        assert!(!parsed_bad.header_ok);
     }
 }

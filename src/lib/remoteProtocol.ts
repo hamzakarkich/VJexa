@@ -23,6 +23,15 @@ export interface RemoteServerStatus {
   wsUrl: string | null;
   clientCount: number;
   error: string | null;
+  lastRejection?: string | null;
+}
+
+export interface RemoteDiagnosticsInfo {
+  wsCloseCode?: number | null;
+  wsCloseReason?: string;
+  pingError?: string;
+  pingStatus?: number | null;
+  origin?: string;
 }
 
 export interface RemoteFirewallStatus {
@@ -498,16 +507,76 @@ export function omitRemoteThumbnails(snapshot: RemoteStateSnapshot): RemoteState
     })),
   };
 }
+export function sanitizeDiagnosticText(text: string, secretPin?: string): string {
+  let clean = text
+    .replace(/([?&](?:token|pin)=)[^&\s)'"]+/gi, '$1[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const normalizedPin = secretPin?.replace(/[^0-9]/g, '') ?? '';
+  if (normalizedPin.length >= 4) {
+    clean = clean.split(normalizedPin).join('[redacted]');
+  }
+  if (clean.length > 120) {
+    clean = `${clean.slice(0, 117)}...`;
+  }
+  return clean;
+}
+
+export function formatRemoteDiagnosticLine(
+  diag: RemoteDiagnosticsInfo,
+  secretPin?: string
+): string {
+  const wsPart =
+    typeof diag.wsCloseCode === 'number'
+      ? diag.wsCloseReason
+        ? `ws close ${diag.wsCloseCode} (${sanitizeDiagnosticText(diag.wsCloseReason, secretPin)})`
+        : `ws close ${diag.wsCloseCode}`
+      : 'ws close n/a';
+  const pingPart = diag.pingError
+    ? `ping: ${sanitizeDiagnosticText(diag.pingError, secretPin)}`
+    : typeof diag.pingStatus === 'number'
+      ? `ping: HTTP ${diag.pingStatus}`
+      : 'ping: n/a';
+  const originPart = `origin: ${sanitizeDiagnosticText(diag.origin || 'n/a', secretPin)}`;
+  const httpPart = typeof diag.pingStatus === 'number' ? `http: ${diag.pingStatus}` : 'http: n/a';
+  return `Details: ${wsPart} · ${pingPart} · ${originPart} · ${httpPart}`;
+}
+
 export function formatRemoteUnreachableMessage(
   targetHostPort: string,
-  timedOut: boolean
+  timedOut: boolean,
+  diag?: RemoteDiagnosticsInfo,
+  secretPin?: string
 ): string {
+  const hasFetchBlock =
+    Boolean(diag?.pingError) &&
+    !/abort|timeout/i.test(diag?.pingError ?? '') &&
+    /failed to fetch|networkerror|load failed|cors|private/i.test(diag?.pingError ?? '');
   const prefix = timedOut
     ? `Timed out reaching VJexa Desktop at ${targetHostPort}.`
     : `Could not reach VJexa Desktop at ${targetHostPort}.`;
-  return `${prefix} Check that both devices are on the same Wi-Fi, allow port in Windows Firewall (Private), and disable router AP/client isolation.`;
+  let body: string;
+  if (typeof diag?.pingStatus === 'number' && diag.pingStatus >= 400) {
+    body = `VJexa Desktop at ${targetHostPort} responded to /ping with HTTP ${diag.pingStatus} instead of OK.`;
+  } else if (hasFetchBlock) {
+    body = `${prefix} The app WebView blocked or failed the local network request. If the phone browser test link works, make sure VJexa Desktop is updated and allows local network requests.`;
+  } else {
+    body = `${prefix} Check that both devices are on the same Wi-Fi, allow port in Windows Firewall (Private), and disable router AP/client isolation.`;
+  }
+  if (!diag) {
+    return body;
+  }
+  return `${body}\n${formatRemoteDiagnosticLine(diag, secretPin)}`;
 }
 
-export function formatRemoteRejectedMessage(targetHostPort: string): string {
-  return `VJexa Desktop at ${targetHostPort} is reachable, but rejected the WebSocket connection. Check your 6-digit PIN, scan a fresh QR code, or wait briefly if rate-limited or at max connected remotes.`;
+export function formatRemoteRejectedMessage(
+  targetHostPort: string,
+  diag?: RemoteDiagnosticsInfo,
+  secretPin?: string
+): string {
+  const base = `VJexa Desktop at ${targetHostPort} is reachable, but rejected the WebSocket connection. Check your 6-digit PIN, scan a fresh QR code, or wait briefly if rate-limited or at max connected remotes.`;
+  if (!diag) {
+    return base;
+  }
+  return `${base}\n${formatRemoteDiagnosticLine(diag, secretPin)}`;
 }

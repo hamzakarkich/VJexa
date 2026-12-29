@@ -5,6 +5,7 @@ import {
   classifyLanHostKind,
   computeRemoteDeckThumbSignature,
   formatLanIpLabel,
+  formatRemoteDiagnosticLine,
   formatRemoteRejectedMessage,
   formatRemoteUnreachableMessage,
   isValidRemotePreviewDataUrl,
@@ -17,6 +18,7 @@ import {
   REMOTE_PING_PROBE_TIMEOUT_MS,
   REMOTE_WS_MULTI_TIMEOUT_MS,
   REMOTE_WS_SINGLE_TIMEOUT_MS,
+  sanitizeDiagnosticText,
   sanitizeRemoteCommand,
   type RemoteStateSnapshot,
 } from '../src/lib/remoteProtocol';
@@ -227,5 +229,85 @@ describe('remoteProtocol', () => {
     expect(formatLanIpLabel('192.168.43.10')).toBe('Hotspot');
     expect(formatLanIpLabel('172.20.10.2')).toBe('Hotspot');
     expect(formatLanIpLabel('203.0.113.10')).toBe('USB / Other');
+  });
+
+  it('normalizes manual ws:// and pasted http:// input edge cases', () => {
+    expect(parseRemoteConnectionString('  WS://192.168.1.101:8787/  ')).toEqual({
+      host: '192.168.1.101',
+      hosts: ['192.168.1.101'],
+      port: 8787,
+      pin: '',
+    });
+    expect(parseRemoteConnectionString('http://192.168.1.101:8787/ping')).toEqual({
+      host: '192.168.1.101',
+      hosts: ['192.168.1.101'],
+      port: 8787,
+      pin: '',
+    });
+    expect(parseRemoteConnectionString('HTTP://192.168.1.101/')).toEqual({
+      host: '192.168.1.101',
+      hosts: ['192.168.1.101'],
+      port: 8787,
+      pin: '',
+    });
+    expect(parseRemoteConnectionString('ws://192.168.1.101:8787/ws/?pin=482913')).toEqual({
+      host: '192.168.1.101',
+      hosts: ['192.168.1.101'],
+      port: 8787,
+      pin: '482913',
+    });
+  });
+
+  it('formats non-sensitive diagnostics without ever leaking the PIN or query token', () => {
+    expect(sanitizeDiagnosticText('ws://192.168.1.101:8787/ws?token=482913 failed', '482913')).toBe(
+      'ws://192.168.1.101:8787/ws?token=[redacted] failed'
+    );
+    expect(sanitizeDiagnosticText('bad pin 482913', '482913')).toBe('bad pin [redacted]');
+
+    const line = formatRemoteDiagnosticLine(
+      {
+        wsCloseCode: 1006,
+        wsCloseReason: 'rejected token=482913',
+        pingError: 'TypeError: Failed to fetch',
+        pingStatus: null,
+        origin: 'http://localhost',
+      },
+      '482913'
+    );
+    expect(line).toBe(
+      'Details: ws close 1006 (rejected token=[redacted]) · ping: TypeError: Failed to fetch · origin: http://localhost · http: n/a'
+    );
+    expect(line).not.toContain('482913');
+
+    const pnaMsg = formatRemoteUnreachableMessage(
+      '192.168.1.101:8787',
+      false,
+      {
+        wsCloseCode: 1006,
+        pingError: 'TypeError: Failed to fetch',
+        pingStatus: null,
+        origin: 'http://localhost',
+      },
+      '482913'
+    );
+    expect(pnaMsg).toContain('WebView blocked or failed the local network request');
+    expect(pnaMsg).toContain('Details: ws close 1006');
+    expect(pnaMsg).not.toContain('482913');
+
+    const http403Msg = formatRemoteUnreachableMessage(
+      '192.168.1.101:8787',
+      false,
+      { wsCloseCode: 1006, pingStatus: 403, origin: 'http://localhost' },
+      '482913'
+    );
+    expect(http403Msg).toContain('HTTP 403');
+    expect(http403Msg).toContain('http: 403');
+
+    const rejMsg = formatRemoteRejectedMessage(
+      '192.168.1.101:8787',
+      { wsCloseCode: 1006, pingStatus: 200, origin: 'http://localhost' },
+      '482913'
+    );
+    expect(rejMsg).toContain('Details: ws close 1006 · ping: HTTP 200 · origin: http://localhost · http: 200');
   });
 });

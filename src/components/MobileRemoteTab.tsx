@@ -546,6 +546,12 @@ export function MobileRemoteTab() {
             </div>
           )}
 
+          {status?.running && status.lastRejection && (
+            <div className="w-full rounded-md border border-vj-secondary-border bg-vj-secondary-soft px-3 py-1.5 text-center font-mono text-[10px] text-vj-secondary-pale">
+              Last rejected handshake: {status.lastRejection}
+            </div>
+          )}
+
           {(localError || status?.error) && (
             <div
               role="alert"
