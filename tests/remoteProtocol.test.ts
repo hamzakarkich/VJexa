@@ -203,7 +203,7 @@ describe('remoteProtocol', () => {
   });
 
   it('keeps mobile Wi-Fi wake timeouts generous and formats accurate reachability errors', () => {
-    expect(REMOTE_PING_PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(2500);
+    expect(REMOTE_PING_PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(4500);
     expect(REMOTE_DIAG_PING_TIMEOUT_MS).toBeGreaterThanOrEqual(2000);
     expect(REMOTE_WS_MULTI_TIMEOUT_MS).toBeGreaterThanOrEqual(3000);
     expect(REMOTE_WS_SINGLE_TIMEOUT_MS).toBeGreaterThanOrEqual(5000);

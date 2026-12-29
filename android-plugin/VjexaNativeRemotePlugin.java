@@ -38,7 +38,7 @@ import okhttp3.WebSocketListener;
 @CapacitorPlugin(name = "VjexaNativeRemote")
 public class VjexaNativeRemotePlugin extends Plugin {
 
-    private static final int DEFAULT_TIMEOUT_MS = 4000;
+    private static final int DEFAULT_TIMEOUT_MS = 4500;
     private static final int MIN_TIMEOUT_MS = 500;
     private static final int MAX_TIMEOUT_MS = 15000;
     private static final int MIN_PORT = 1024;

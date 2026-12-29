@@ -109,6 +109,10 @@ export function MobileRemoteTab() {
       }
       if (result.error) {
         setLocalError(result.error);
+      } else if (result.status?.needsFix && !result.status.error) {
+        setLocalError(
+          `Firewall update finished, but Windows did not confirm Private & Public access for port ${displayPort}. Click Re-check or allow VJexa in Windows Defender Firewall.`
+        );
       }
     } finally {
       setFirewallBusy(false);
@@ -418,6 +422,11 @@ export function MobileRemoteTab() {
                             <div className="text-[10px] text-vj-text-muted">
                               Allow port {displayPort} on both Private and Public profiles so Wi-Fi, Hotspot, and USB Tethering connect reliably.
                             </div>
+                            {firewall.error && (
+                              <div className="mt-1 break-words font-mono text-[10px] text-vj-danger-text">
+                                Check error: {firewall.error}
+                              </div>
+                            )}
                           </>
                         ) : (
                           <>

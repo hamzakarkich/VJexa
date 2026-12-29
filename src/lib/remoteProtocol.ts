@@ -2,7 +2,7 @@ import type { BlendMode, FitMode, TransitionType } from '../types';
 
 export const REMOTE_DEFAULT_PORT = 8787;
 export const REMOTE_PROTOCOL_VERSION = 1;
-export const REMOTE_PING_PROBE_TIMEOUT_MS = 2800;
+export const REMOTE_PING_PROBE_TIMEOUT_MS = 4500;
 export const REMOTE_DIAG_PING_TIMEOUT_MS = 2500;
 export const REMOTE_WS_SINGLE_TIMEOUT_MS = 5000;
 export const REMOTE_WS_MULTI_TIMEOUT_MS = 3500;

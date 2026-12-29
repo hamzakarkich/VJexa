@@ -2213,15 +2213,25 @@ fn parse_firewall_check_output(output: &str, expected_port: u16) -> RemoteFirewa
         let proto = parts[4].trim();
         let ports = parts[5].trim();
 
-        if !direction.eq_ignore_ascii_case("inbound") {
+        let is_inbound = direction.eq_ignore_ascii_case("inbound")
+            || direction.eq_ignore_ascii_case("in")
+            || direction == "1";
+        if !is_inbound {
             continue;
         }
         rule_present = true;
 
-        if !enabled.eq_ignore_ascii_case("true") || !action.eq_ignore_ascii_case("allow") {
+        let is_enabled = enabled.eq_ignore_ascii_case("true")
+            || enabled.eq_ignore_ascii_case("yes")
+            || enabled == "1";
+        let is_allow = action.eq_ignore_ascii_case("allow") || action == "2";
+        if !is_enabled || !is_allow {
             continue;
         }
-        if !proto.eq_ignore_ascii_case("tcp") && !proto.eq_ignore_ascii_case("any") {
+        let is_tcp_or_any = proto.eq_ignore_ascii_case("tcp")
+            || proto.eq_ignore_ascii_case("any")
+            || proto == "6";
+        if !is_tcp_or_any {
             continue;
         }
         if !port_filter_matches(ports, expected_port) {
@@ -2232,6 +2242,19 @@ fn parse_firewall_check_output(output: &str, expected_port: u16) -> RemoteFirewa
         if profiles.contains("any") {
             allowed_private = true;
             allowed_public = true;
+        } else if let Ok(mask) = profiles.parse::<u32>() {
+            // NetSecurity Profile flags: Any=0, Domain=1, Private=2, Public=4.
+            if mask == 0 {
+                allowed_private = true;
+                allowed_public = true;
+            } else {
+                if (mask & 2) != 0 {
+                    allowed_private = true;
+                }
+                if (mask & 4) != 0 {
+                    allowed_public = true;
+                }
+            }
         } else {
             if profiles.contains("private") {
                 allowed_private = true;
@@ -2241,6 +2264,147 @@ fn parse_firewall_check_output(output: &str, expected_port: u16) -> RemoteFirewa
             }
         }
     }
+
+    let needs_fix = !allowed_private || !allowed_public || !port_matches;
+    RemoteFirewallStatus {
+        supported: true,
+        rule_present,
+        allowed_private,
+        allowed_public,
+        port_matches,
+        needs_fix,
+        error: None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_netsh_firewall_output(output: &str, expected_port: u16) -> RemoteFirewallStatus {
+    let mut rule_present = false;
+    let mut allowed_private = false;
+    let mut allowed_public = false;
+    let mut port_matches = false;
+
+    let mut cur_enabled: Option<bool> = None;
+    let mut cur_inbound: Option<bool> = None;
+    let mut cur_allow: Option<bool> = None;
+    let mut cur_profiles = String::new();
+    let mut cur_proto = String::new();
+    let mut cur_ports = String::new();
+    let mut saw_field = false;
+
+    let flush_rule = |saw: &mut bool,
+                      enabled: &mut Option<bool>,
+                      inbound: &mut Option<bool>,
+                      allow: &mut Option<bool>,
+                      profiles: &mut String,
+                      proto: &mut String,
+                      ports: &mut String,
+                      rule_present: &mut bool,
+                      allowed_private: &mut bool,
+                      allowed_public: &mut bool,
+                      port_matches: &mut bool| {
+        if !*saw {
+            return;
+        }
+        *saw = false;
+        let is_in = inbound.unwrap_or(false);
+        let is_en = enabled.unwrap_or(false);
+        let is_al = allow.unwrap_or(false);
+        if is_in {
+            *rule_present = true;
+            let p_lower = proto.trim().to_ascii_lowercase();
+            let proto_ok = p_lower == "tcp" || p_lower == "any" || p_lower == "6" || p_lower.contains("tous");
+            if is_en && is_al && proto_ok && port_filter_matches(ports, expected_port) {
+                *port_matches = true;
+                let prof = profiles.to_ascii_lowercase();
+                if prof.contains("any") || prof.contains("tous") {
+                    *allowed_private = true;
+                    *allowed_public = true;
+                } else {
+                    if prof.contains("private") || prof.contains("privé") || prof.contains("priv") {
+                        *allowed_private = true;
+                    }
+                    if prof.contains("public") {
+                        *allowed_public = true;
+                    }
+                }
+            }
+        }
+        *enabled = None;
+        *inbound = None;
+        *allow = None;
+        profiles.clear();
+        proto.clear();
+        ports.clear();
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("---") {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        let val_lower = val.to_ascii_lowercase();
+
+        if key == "rule name" || key == "nom de la règle" || key == "nom de la regle" {
+            flush_rule(
+                &mut saw_field,
+                &mut cur_enabled,
+                &mut cur_inbound,
+                &mut cur_allow,
+                &mut cur_profiles,
+                &mut cur_proto,
+                &mut cur_ports,
+                &mut rule_present,
+                &mut allowed_private,
+                &mut allowed_public,
+                &mut port_matches,
+            );
+            continue;
+        }
+
+        if key == "enabled" || key == "activé" || key == "active" {
+            saw_field = true;
+            cur_enabled = Some(
+                val_lower == "yes" || val_lower == "true" || val_lower == "oui" || val_lower == "1",
+            );
+        } else if key == "direction" {
+            saw_field = true;
+            cur_inbound = Some(
+                val_lower == "in" || val_lower == "inbound" || val_lower == "entrant" || val_lower == "1",
+            );
+        } else if key == "action" {
+            saw_field = true;
+            cur_allow = Some(val_lower == "allow" || val_lower == "autoriser" || val_lower == "2");
+        } else if key == "profiles" || key == "profils" {
+            saw_field = true;
+            cur_profiles = val.to_string();
+        } else if key == "protocol" || key == "protocole" {
+            saw_field = true;
+            cur_proto = val.to_string();
+        } else if key == "localport" || key == "port local" {
+            saw_field = true;
+            cur_ports = val.to_string();
+        }
+    }
+
+    flush_rule(
+        &mut saw_field,
+        &mut cur_enabled,
+        &mut cur_inbound,
+        &mut cur_allow,
+        &mut cur_profiles,
+        &mut cur_proto,
+        &mut cur_ports,
+        &mut rule_present,
+        &mut allowed_private,
+        &mut allowed_public,
+        &mut port_matches,
+    );
 
     let needs_fix = !allowed_private || !allowed_public || !port_matches;
     RemoteFirewallStatus {
@@ -2272,10 +2436,11 @@ fn build_allow_firewall_script(port: u16, exe_path: Option<&str>) -> Result<Stri
         }
         _ => String::new(),
     };
+    // Omit -Enabled because New-NetFirewallRule defaults to Enabled=True, avoiding string-to-enum quirks.
     Ok(format!(
         "$ErrorActionPreference = 'Stop'; \
          Get-NetFirewallRule -DisplayName '{name_escaped}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; \
-         New-NetFirewallRule -DisplayName '{name_escaped}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Profile Private,Public -Enabled True{program_arg} | Out-Null"
+         New-NetFirewallRule -DisplayName '{name_escaped}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Profile Private,Public{program_arg} | Out-Null"
     ))
 }
 
@@ -2302,34 +2467,76 @@ fn build_check_firewall_script(port: u16, exe_path: Option<&str>) -> Result<Stri
         "$ErrorActionPreference = 'Stop'; {exe_check}\
          $seen = @{{}}; \
          $candidates = @(); \
+         function Test-InAllow($r) {{ \
+           if (-not $r) {{ return $false }}; \
+           $d = \"$($r.Direction)\"; $a = \"$($r.Action)\"; $e = \"$($r.Enabled)\"; \
+           return (($d -ieq 'Inbound' -or $d -eq '1') -and ($a -ieq 'Allow' -or $a -eq '2') -and ($e -ieq 'True' -or $e -eq '1')) \
+         }}; \
          $named = Get-NetFirewallRule -DisplayName '{name_escaped}' -ErrorAction SilentlyContinue; \
-         foreach ($r in @($named)) {{ if ($r -and -not $seen.ContainsKey($r.Name)) {{ $seen[$r.Name] = $true; $candidates += $r }} }}; \
+         if ($named) {{ \
+           foreach ($r in @($named)) {{ \
+             if ($r -and $r.Name -and -not $seen.ContainsKey($r.Name)) {{ $seen[$r.Name] = $true; $candidates += $r }} \
+           }} \
+         }}; \
          if ($exe) {{ \
            $appFilters = Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue; \
-           foreach ($af in @($appFilters)) {{ \
-             $r = $af | Get-NetFirewallRule -ErrorAction SilentlyContinue; \
-             if ($r -and $r.Direction -eq 'Inbound' -and $r.Action -eq 'Allow' -and $r.Enabled -eq 'True' -and -not $seen.ContainsKey($r.Name)) {{ \
-               $seen[$r.Name] = $true; $candidates += $r \
+           if ($appFilters) {{ \
+             foreach ($af in @($appFilters)) {{ \
+               try {{ \
+                 $r = $af | Get-NetFirewallRule -ErrorAction SilentlyContinue; \
+                 if ($r -and $r.Name -and (Test-InAllow $r) -and -not $seen.ContainsKey($r.Name)) {{ \
+                   $seen[$r.Name] = $true; $candidates += $r \
+                 }} \
+               }} catch {{}} \
              }} \
            }} \
          }}; \
          $portFilters = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object {{ $_.LocalPort -eq '{port}' }}; \
-         foreach ($pf in @($portFilters)) {{ \
-           $r = $pf | Get-NetFirewallRule -ErrorAction SilentlyContinue; \
-           if ($r -and $r.Direction -eq 'Inbound' -and $r.Action -eq 'Allow' -and $r.Enabled -eq 'True' -and -not $seen.ContainsKey($r.Name)) {{ \
-             $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; \
-             if (-not $af -or -not $af.Program -or $af.Program -eq 'Any' -or ($exe -and $af.Program -ieq $exe)) {{ \
-               $seen[$r.Name] = $true; $candidates += $r \
-             }} \
+         if ($portFilters) {{ \
+           foreach ($pf in @($portFilters)) {{ \
+             try {{ \
+               $r = $pf | Get-NetFirewallRule -ErrorAction SilentlyContinue; \
+               if ($r -and $r.Name -and (Test-InAllow $r) -and -not $seen.ContainsKey($r.Name)) {{ \
+                 $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; \
+                 if (-not $af -or -not $af.Program -or $af.Program -eq 'Any' -or ($exe -and $af.Program -ieq $exe)) {{ \
+                   $seen[$r.Name] = $true; $candidates += $r \
+                 }} \
+               }} \
+             }} catch {{}} \
            }} \
          }}; \
          foreach ($r in @($candidates)) {{ \
-           $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; \
-           $ports = if ($pf -and $pf.LocalPort) {{ (@($pf.LocalPort) -join ',') }} else {{ 'Any' }}; \
-           $proto = if ($pf -and $pf.Protocol) {{ \"$($pf.Protocol)\" }} else {{ 'Any' }}; \
-           Write-Output \"$($r.Enabled)|$($r.Direction)|$($r.Action)|$($r.Profile)|$proto|$ports\" \
+           try {{ \
+             $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; \
+             $ports = if ($pf -and $pf.LocalPort) {{ (@($pf.LocalPort) -join ',') }} else {{ 'Any' }}; \
+             $proto = if ($pf -and $pf.Protocol) {{ \"$($pf.Protocol)\" }} else {{ 'Any' }}; \
+             Write-Output \"$($r.Enabled)|$($r.Direction)|$($r.Action)|$($r.Profile)|$proto|$ports\" \
+           }} catch {{}} \
          }}"
     ))
+}
+
+#[cfg(windows)]
+fn check_firewall_via_netsh(port: u16) -> Option<RemoteFirewallStatus> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let name_arg = format!("name={REMOTE_FIREWALL_RULE_NAME}");
+    let out = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", &name_arg])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_netsh_firewall_output(&stdout, port);
+    if parsed.rule_present {
+        Some(parsed)
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -2388,6 +2595,9 @@ pub fn check_remote_firewall_status(requested_port: Option<u16>) -> RemoteFirewa
     {
         Ok(out) => out,
         Err(err) => {
+            if let Some(netsh_status) = check_firewall_via_netsh(port) {
+                return netsh_status;
+            }
             return RemoteFirewallStatus {
                 supported: true,
                 rule_present: false,
@@ -2401,6 +2611,9 @@ pub fn check_remote_firewall_status(requested_port: Option<u16>) -> RemoteFirewa
     };
 
     if !output.status.success() {
+        if let Some(netsh_status) = check_firewall_via_netsh(port) {
+            return netsh_status;
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return RemoteFirewallStatus {
             supported: true,
@@ -2418,7 +2631,15 @@ pub fn check_remote_firewall_status(requested_port: Option<u16>) -> RemoteFirewa
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_firewall_check_output(&stdout, port)
+    let parsed = parse_firewall_check_output(&stdout, port);
+    if !parsed.rule_present || parsed.needs_fix {
+        if let Some(netsh_status) = check_firewall_via_netsh(port) {
+            if !netsh_status.needs_fix || (!parsed.rule_present && netsh_status.rule_present) {
+                return netsh_status;
+            }
+        }
+    }
+    parsed
 }
 
 #[cfg(not(windows))]
@@ -2979,6 +3200,73 @@ Carte réseau sans fil Wi-Fi:
 
         let wrong_port = "True|Inbound|Allow|Private, Public|TCP|9999\n";
         assert!(parse_firewall_check_output(wrong_port, 8787).needs_fix);
+
+        // Numeric enum and Profile bitmask variants (Any=0, Private=2, Public=4, TCP=6).
+        let bitmask_both = "1|1|2|6|6|8787\n";
+        let st_bm_both = parse_firewall_check_output(bitmask_both, 8787);
+        assert!(st_bm_both.rule_present);
+        assert!(st_bm_both.allowed_private);
+        assert!(st_bm_both.allowed_public);
+        assert!(!st_bm_both.needs_fix);
+
+        let bitmask_any = "1|1|2|0|TCP|8787\n";
+        assert!(!parse_firewall_check_output(bitmask_any, 8787).needs_fix);
+
+        let bitmask_priv_only = "1|1|2|2|TCP|8787\n";
+        let st_bm_priv = parse_firewall_check_output(bitmask_priv_only, 8787);
+        assert!(st_bm_priv.allowed_private);
+        assert!(!st_bm_priv.allowed_public);
+        assert!(st_bm_priv.needs_fix);
+
+        let bitmask_disabled = "2|1|2|6|TCP|8787\n";
+        assert!(parse_firewall_check_output(bitmask_disabled, 8787).needs_fix);
+    }
+
+    #[test]
+    fn netsh_firewall_output_parser_handles_english_and_localized_rules() {
+        let english = "\
+Rule Name:                            VJexa Mobile Remote
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Private,Public
+Action:                               Allow
+Protocol:                             TCP
+LocalPort:                            8787
+";
+        let st_en = parse_netsh_firewall_output(english, 8787);
+        assert!(st_en.rule_present);
+        assert!(st_en.allowed_private);
+        assert!(st_en.allowed_public);
+        assert!(st_en.port_matches);
+        assert!(!st_en.needs_fix);
+
+        let french_priv = "\
+Nom de la règle:                      VJexa Mobile Remote
+----------------------------------------------------------------------
+Activé:                               Oui
+Direction:                            Entrant
+Profils:                              Privé
+Action:                               Autoriser
+Protocole:                            TCP
+Port local:                           8787
+";
+        let st_fr = parse_netsh_firewall_output(french_priv, 8787);
+        assert!(st_fr.rule_present);
+        assert!(st_fr.allowed_private);
+        assert!(!st_fr.allowed_public);
+        assert!(st_fr.needs_fix);
+
+        let disabled = "\
+Rule Name:                            VJexa Mobile Remote
+Enabled:                              No
+Direction:                            In
+Profiles:                             Private,Public
+Action:                               Allow
+Protocol:                             TCP
+LocalPort:                            8787
+";
+        assert!(parse_netsh_firewall_output(disabled, 8787).needs_fix);
     }
 
     #[test]
@@ -2992,6 +3280,7 @@ Carte réseau sans fil Wi-Fi:
         .expect("valid script");
         assert!(script.contains("-Profile Private,Public"));
         assert!(script.contains("-LocalPort 8787"));
+        assert!(!script.contains("-Enabled True"));
         assert!(script.contains("VJexa''s App"));
         assert!(build_allow_firewall_script(8787, Some("bad\npath.exe")).is_err());
         let encoded = encode_powershell_utf16_base64("ok");
@@ -3100,6 +3389,7 @@ Origin: https://evil.example.com\r\n\
         )
         .expect("valid check script");
         assert!(script.contains("VJexa Mobile Remote"));
+        assert!(script.contains("if ($named)"));
         assert!(script.contains("Get-NetFirewallApplicationFilter -Program $exe"));
         assert!(script.contains("VJexa''s App"));
         assert!(script.contains("LocalPort -eq '8787'"));
