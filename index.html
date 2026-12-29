@@ -27,7 +27,7 @@
     <link rel="icon" type="image/png" href="/assets/logo.png" />
     <link rel="apple-touch-icon" href="/assets/logo.png" />
     <meta name="theme-color" content="#15171b" />
-    <style>html,body,#root{background:#0d0f12;margin:0;padding:0;}</style>
+    <style>html,body,#root{background:#15171b;margin:0;padding:0;}</style>
 
     <!-- OpenGraph Social Cards -->
     <meta property="og:type" content="website" />
@@ -264,8 +264,26 @@
       }
     </script>
   </head>
-  <body class="bg-[#0d0f12] text-[#edf0f3] antialiased">
+  <body class="bg-[#15171b] text-[#edf0f3] antialiased">
     <div id="root">
+      <div
+        role="status"
+        aria-label="Loading VJexa"
+        style="display:flex;min-height:100vh;align-items:center;justify-content:center;background:#15171b;color:#8a93a2;font-family:'Plus Jakarta Sans',system-ui,-apple-system,sans-serif;font-size:14px;font-weight:500;letter-spacing:0.025em;"
+      >
+        <div style="display:flex;align-items:center;gap:12px;">
+          <img
+            src="/assets/logo.png"
+            alt="VJexa"
+            width="28"
+            height="28"
+            style="width:28px;height:28px;border-radius:6px;opacity:0.9;display:block;"
+          />
+          <span>Loading VJexa…</span>
+        </div>
+      </div>
+    </div>
+    <noscript>
       <!-- Static semantic fallback for search engines and AI crawlers without JS execution -->
       <main style="max-width: 900px; margin: 0 auto; padding: 48px 24px; font-family: sans-serif; color: #edf0f3;">
         <h1>VJexa – Free Live VJ Software for Windows (Direct3D 11)</h1>
@@ -291,25 +309,23 @@
         </ul>
         <h2>Download &amp; Links</h2>
         <ul>
-          <li><a href="https://github.com/hamzakarkich/VJexa/releases/tag/stable">Direct Windows Download (Setup.exe, MSI &amp; Portable.exe)</a></li>
-          <li><a href="https://apps.microsoft.com/detail/9NS7X97V882P">VJexa on Microsoft Store (MSIX · ID 9NS7X97V882P)</a></li>
-          <li><a href="https://play.google.com/store/apps/details?id=com.vjexa.app">VJexa Remote on Google Play (Android Companion App)</a></li>
-          <li><a href="https://vjexa.pages.dev/?app=1">Open Interactive Web Preview</a></li>
-          <li><a href="https://vjexa.pages.dev/privacy">Privacy Policy</a></li>
-          <li><a href="https://github.com/hamzakarkich/VJexa">Source Code on GitHub</a></li>
-          <li><a href="https://github.com/hamzakarkich/VJexa/issues">Report Issues on GitHub</a></li>
-          <li><a href="https://vjexa.pages.dev/llms.txt">VJexa AI &amp; LLM Summary (llms.txt)</a></li>
+          <li><a href="https://github.com/hamzakarkich/VJexa/releases/tag/stable" style="color: #62d7e7;">Direct Windows Download (Setup.exe, MSI &amp; Portable.exe)</a></li>
+          <li><a href="https://apps.microsoft.com/detail/9NS7X97V882P" style="color: #62d7e7;">VJexa on Microsoft Store (MSIX · ID 9NS7X97V882P)</a></li>
+          <li><a href="https://play.google.com/store/apps/details?id=com.vjexa.app" style="color: #62d7e7;">VJexa Remote on Google Play (Android Companion App)</a></li>
+          <li><a href="https://vjexa.pages.dev/?app=1" style="color: #62d7e7;">Open Interactive Web Preview</a></li>
+          <li><a href="https://vjexa.pages.dev/privacy" style="color: #62d7e7;">Privacy Policy</a></li>
+          <li><a href="https://github.com/hamzakarkich/VJexa" style="color: #62d7e7;">Source Code on GitHub</a></li>
+          <li><a href="https://github.com/hamzakarkich/VJexa/issues" style="color: #62d7e7;">Report Issues on GitHub</a></li>
+          <li><a href="https://vjexa.pages.dev/llms.txt" style="color: #62d7e7;">VJexa AI &amp; LLM Summary (llms.txt)</a></li>
         </ul>
-        <p><a href="https://hamzakarkich.com">VJexa powered by Hamza.</a></p>
+        <p><a href="https://hamzakarkich.com" style="color: #62d7e7;">VJexa powered by Hamza.</a></p>
+        <p style="margin-top: 24px; color: #8a93a2;">
+          JavaScript is required to launch the interactive VJexa web preview. Windows installers,
+          <a href="https://apps.microsoft.com/detail/9NS7X97V882P" style="color: #62d7e7;">Microsoft Store</a>,
+          and the <a href="https://vjexa.pages.dev/privacy" style="color: #62d7e7;">Privacy Policy</a>
+          are available above.
+        </p>
       </main>
-    </div>
-    <noscript>
-      <p style="max-width: 900px; margin: 0 auto; padding: 0 24px 48px; font-family: sans-serif; color: #8a93a2;">
-        JavaScript is required to launch the interactive VJexa web preview. Windows installers,
-        <a href="https://apps.microsoft.com/detail/9NS7X97V882P" style="color: #62d7e7;">Microsoft Store</a>,
-        and the <a href="https://vjexa.pages.dev/privacy" style="color: #62d7e7;">Privacy Policy</a>
-        are available above.
-      </p>
     </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
