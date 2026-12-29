@@ -134,7 +134,7 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
 
 const SPECS: Array<{ label: string; value: string }> = [
   { label: 'Operating system', value: 'Windows 10 / 11 (x64)' },
-  { label: 'Current release', value: `v${APP_DISPLAY_VERSION} (Pre-1.0)` },
+  { label: 'Current release', value: `v${APP_DISPLAY_VERSION} (Stable)` },
   { label: 'Output engine', value: 'Native Direct3D 11 (x64) · WebView2 fallback' },
   { label: 'Video formats', value: 'MP4, MOV, AVI, MKV, WebM, WMV, M4V' },
   { label: 'Image formats', value: 'JPG, JPEG, PNG (alpha), WebP, BMP, GIF' },
@@ -739,7 +739,7 @@ export function LandingPage({ onLaunchStudio, onOpenPrivacy }: LandingPageProps)
                           </th>
                           <td className="px-5 py-3.5 font-mono text-[13px] tabular-nums text-vj-text">
                             {row.label === 'Current release'
-                              ? `v${displayVersion} (Pre-1.0)`
+                              ? `v${displayVersion} (Stable)`
                               : row.value}
                           </td>
                         </tr>

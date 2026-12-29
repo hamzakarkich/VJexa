@@ -400,10 +400,10 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
   it('returns available update with remote policy applied on native signed path', async () => {
     enableMockTauriRuntime(true);
-    const cfg = makeSampleConfig({ recommendedVersion: '0.3.0' });
+    const cfg = makeSampleConfig({ recommendedVersion: '1.1.0' });
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(cfg), { status: 200 })) as typeof fetch;
     const fakeUpdate = {
-      version: '0.3.0',
+      version: '1.1.0',
       currentVersion: APP_VERSION,
       body: 'Performance improvements.',
       date: '2026-12-23T00:00:00Z',
@@ -414,7 +414,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
     const res = await checkForUpdates();
     expect(res.status).toBe('available');
-    expect(res.availableUpdate?.version).toBe('0.3.0');
+    expect(res.availableUpdate?.version).toBe('1.1.0');
     expect(res.availableUpdate?.severity).toBe('recommended');
     expect(res.availableUpdate?.canInstallInApp).toBe(true);
     expect(res.rawUpdate).toBe(fakeUpdate);
@@ -422,10 +422,10 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
   it('blocks installation when remote policy disables a version', async () => {
     enableMockTauriRuntime(true);
-    const cfg = makeSampleConfig({ disabledVersions: ['0.3.5'] });
+    const cfg = makeSampleConfig({ disabledVersions: ['1.1.5'] });
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(cfg), { status: 200 })) as typeof fetch;
     mockTauriCheck.mockResolvedValue({
-      version: '0.3.5',
+      version: '1.1.5',
       currentVersion: APP_VERSION,
       body: 'Pulled release',
     });
@@ -529,12 +529,12 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             body: 'Unpublished draft',
           },
           {
-            tag_name: 'v0.3.0-beta.1',
+            tag_name: 'v1.1.0-beta.1',
             prerelease: true,
             draft: false,
             body: 'Beta release notes',
             published_at: '2026-12-23T00:00:00Z',
-            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/v0.3.0-beta.1',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/v1.1.0-beta.1',
           },
         ]),
         { status: 200 }
@@ -543,7 +543,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
     const res = await checkForUpdates();
     expect(res.status).toBe('available');
-    expect(res.availableUpdate?.version).toBe('0.3.0-beta.1');
+    expect(res.availableUpdate?.version).toBe('1.1.0-beta.1');
     expect(res.availableUpdate?.canInstallInApp).toBe(false);
   });
 
@@ -559,7 +559,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
         JSON.stringify([
           {
             tag_name: 'nightly',
-            name: 'VJexa 0.2.2-build.14 (Auto Build #14)',
+            name: `VJexa ${APP_VERSION}-build.14 (Auto Build #14)`,
             prerelease: true,
             draft: false,
             body: 'Automatic Windows build from main',
@@ -573,7 +573,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
     const res = await checkForUpdates();
     expect(res.status).toBe('available');
-    expect(res.availableUpdate?.version).toBe('0.2.2-build.14');
+    expect(res.availableUpdate?.version).toBe(`${APP_VERSION}-build.14`);
     expect(res.availableUpdate?.canInstallInApp).toBe(false);
     expect(res.rawUpdate).toBeNull();
   });
@@ -691,14 +691,14 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
         JSON.stringify([
           {
             tag_name: 'nightly-undated',
-            name: 'VJexa 0.2.2-build.10 (Auto Build #10)',
+            name: `VJexa ${APP_VERSION}-build.10 (Auto Build #10)`,
             prerelease: true,
             draft: false,
             html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/nightly-undated',
           },
           {
             tag_name: 'nightly',
-            name: 'VJexa 0.2.2-build.20 (Auto Build #20)',
+            name: `VJexa ${APP_VERSION}-build.20 (Auto Build #20)`,
             prerelease: true,
             draft: false,
             published_at: '2026-12-25T10:00:00Z',
@@ -711,6 +711,6 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
     const res = await checkForUpdates();
     expect(res.status).toBe('available');
-    expect(res.availableUpdate?.version).toBe('0.2.2-build.20');
+    expect(res.availableUpdate?.version).toBe(`${APP_VERSION}-build.20`);
   });
 });

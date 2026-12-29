@@ -27,7 +27,7 @@ import type {
 import { DEFAULT_OUTPUT_MAPPING, normalizeOutputMapping } from './outputMapping';
 import { VJEXA_THEME } from './theme';
 
-export const APP_VERSION = '0.2.2';
+export const APP_VERSION = '1.0.0';
 
 export function formatDisplayVersion(
   baseVersion: string,
