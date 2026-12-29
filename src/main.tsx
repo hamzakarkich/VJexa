@@ -43,12 +43,18 @@ function resolveRoute(): AppRoute {
 
 function ViewFallback() {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-vj-surface text-vj-text">
-      <div className="flex items-center gap-3 text-sm font-medium tracking-wide text-vj-text-muted">
+    <div
+      role="status"
+      aria-label="Loading VJexa"
+      className="fixed inset-0 flex items-center justify-center bg-[#0d0f12] font-['Plus_Jakarta_Sans',system-ui,-apple-system,sans-serif] text-sm leading-5 font-medium tracking-[0.025em] text-[#8a93a2]"
+    >
+      <div className="flex items-center gap-3">
         <img
           src="/assets/logo.png"
           alt="VJexa"
-          className="h-7 w-7 rounded-md opacity-90"
+          width={28}
+          height={28}
+          className="block h-7 w-7 rounded-md opacity-90"
         />
         <span>Loading VJexa…</span>
       </div>

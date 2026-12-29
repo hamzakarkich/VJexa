@@ -29,6 +29,8 @@ export interface RemoteServerStatus {
 export interface RemoteDiagnosticsInfo {
   wsCloseCode?: number | null;
   wsCloseReason?: string;
+  wsHttpStatus?: number | null;
+  wsError?: string;
   pingError?: string;
   pingStatus?: number | null;
   origin?: string;
@@ -526,19 +528,28 @@ export function formatRemoteDiagnosticLine(
   diag: RemoteDiagnosticsInfo,
   secretPin?: string
 ): string {
+  const wsReasonRaw = diag.wsCloseReason || diag.wsError || '';
   const wsPart =
     typeof diag.wsCloseCode === 'number'
-      ? diag.wsCloseReason
-        ? `ws close ${diag.wsCloseCode} (${sanitizeDiagnosticText(diag.wsCloseReason, secretPin)})`
+      ? wsReasonRaw
+        ? `ws close ${diag.wsCloseCode} (${sanitizeDiagnosticText(wsReasonRaw, secretPin)})`
         : `ws close ${diag.wsCloseCode}`
-      : 'ws close n/a';
+      : wsReasonRaw
+        ? `ws error (${sanitizeDiagnosticText(wsReasonRaw, secretPin)})`
+        : 'ws close n/a';
   const pingPart = diag.pingError
     ? `ping: ${sanitizeDiagnosticText(diag.pingError, secretPin)}`
     : typeof diag.pingStatus === 'number'
       ? `ping: HTTP ${diag.pingStatus}`
       : 'ping: n/a';
   const originPart = `origin: ${sanitizeDiagnosticText(diag.origin || 'n/a', secretPin)}`;
-  const httpPart = typeof diag.pingStatus === 'number' ? `http: ${diag.pingStatus}` : 'http: n/a';
+  const httpCode =
+    typeof diag.wsHttpStatus === 'number'
+      ? diag.wsHttpStatus
+      : typeof diag.pingStatus === 'number'
+        ? diag.pingStatus
+        : null;
+  const httpPart = httpCode !== null ? `http: ${httpCode}` : 'http: n/a';
   return `Details: ${wsPart} · ${pingPart} · ${originPart} · ${httpPart}`;
 }
 

@@ -72,6 +72,12 @@ import {
   type RemoteServerMessage,
   type RemoteStateSnapshot,
 } from '../lib/remoteProtocol';
+import {
+  isNativeRemoteAvailable,
+  nativeRemotePing,
+  openRemoteSocket,
+  type RemoteSocketLike,
+} from '../lib/nativeRemoteClient';
 
 type MobileTab = 'output' | 'layers' | 'decks' | 'media' | 'connect';
 type MobileMode = 'standalone' | 'remote';
@@ -163,7 +169,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const [remoteState, setRemoteState] = useState<RemoteStateSnapshot | null>(null);
   const [remotePreviewUrl, setRemotePreviewUrl] = useState<string | null>(null);
 
-  const wsRef = useRef<WebSocket | null>(null);
+  const wsRef = useRef<RemoteSocketLike | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const connectTimerRef = useRef<number | null>(null);
   const heartbeatTimerRef = useRef<number | null>(null);
@@ -476,12 +482,19 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       let authRejected = false;
       let rejectedProbeHost: string | null = null;
       let unreachableInfo: { label: string; timedOut: boolean } | null = null;
+      const usingNative = isNativeRemoteAvailable();
       const diag: RemoteDiagnosticsInfo = {
         wsCloseCode: null,
         wsCloseReason: '',
+        wsHttpStatus: null,
+        wsError: '',
         pingError: '',
         pingStatus: null,
-        origin: typeof window !== 'undefined' ? window.location.origin : 'n/a',
+        origin: usingNative
+          ? 'native-android'
+          : typeof window !== 'undefined'
+            ? window.location.origin
+            : 'n/a',
       };
 
       const renderCurrentFailureDiagnostic = () => {
@@ -549,7 +562,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             ? `${primaryTargetLabel} (+${probeTargets.length - 1} more)`
             : primaryTargetLabel;
 
-        if (typeof fetch !== 'function') {
+        if (!usingNative && typeof fetch !== 'function') {
           diag.pingError = 'fetch unavailable';
           unreachableInfo = { label: unreachableLabel, timedOut };
           renderCurrentFailureDiagnostic();
@@ -565,11 +578,11 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
         probeTargets.forEach((probeTarget) => {
           const probeHost = formatRemoteHostPort(probeTarget, targetPort);
-          fetch(`http://${probeHost}/ping`, {
-            method: 'GET',
-            cache: 'no-store',
-            signal: ctrl?.signal,
-          })
+          nativeRemotePing(
+            `http://${probeHost}/ping`,
+            REMOTE_DIAG_PING_TIMEOUT_MS,
+            ctrl?.signal
+          )
             .then((res) => {
               if (
                 reachableFound ||
@@ -580,7 +593,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               ) {
                 return;
               }
-              diag.pingStatus = res.status;
+              if (typeof res.status === 'number') {
+                diag.pingStatus = res.status;
+              }
               if (res.ok) {
                 diag.pingError = '';
                 reachableFound = true;
@@ -597,6 +612,8 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 }
                 setConnStatus('auth-error');
                 renderCurrentFailureDiagnostic();
+              } else if (res.error) {
+                diag.pingError = res.error;
               }
             })
             .catch((err: unknown) => {
@@ -604,7 +621,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               if (err instanceof Error) {
                 diag.pingError = `${err.name}: ${err.message}`;
               } else {
-                diag.pingError = String(err || 'fetch failed');
+                diag.pingError = String(err || 'ping failed');
               }
             })
             .finally(() => {
@@ -657,9 +674,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           let settled = false;
           let lastMessageAt = Date.now();
           const url = buildRemoteWsUrl(candidate, targetPort, targetPin);
-          let ws: WebSocket;
+          let ws: RemoteSocketLike;
           try {
-            ws = new WebSocket(url);
+            ws = openRemoteSocket(url, perHostTimeoutMs, targetPin);
           } catch (err) {
             if (index + 1 < orderedCandidates.length) {
               attemptHost(index + 1);
@@ -818,9 +835,26 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             }
           };
 
-          ws.onerror = () => {
+          ws.onerror = (ev) => {
             if (activeAttemptIdRef.current !== attemptId) return;
             if (!opened) {
+              if (ev?.message) {
+                diag.wsError = ev.message;
+              }
+              if (typeof ev?.httpStatus === 'number') {
+                diag.wsHttpStatus = ev.httpStatus;
+                // Server explicitly rejected upgrade (401/403/429/503): stop auto-retry immediately.
+                authRejected = true;
+                settled = true;
+                manualDisconnectRef.current = true;
+                rejectedProbeHost = formatRemoteHostPort(candidate, targetPort);
+                clearConnectTimer();
+                clearHeartbeatTimer();
+                setConnStatus('auth-error');
+                setConnectingLabel(null);
+                renderCurrentFailureDiagnostic();
+                return;
+              }
               handleCandidateFailure(false);
             } else {
               clearConnectTimer();
@@ -884,7 +918,11 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
       // Parallel Happy-Eyeballs race when multiple LAN candidates exist:
       // probe /ping in parallel so the fastest reachable IP wins in <500ms.
-      if (candidates.length > 1 && typeof fetch === 'function' && typeof AbortController === 'function') {
+      if (
+        candidates.length > 1 &&
+        (usingNative || typeof fetch === 'function') &&
+        typeof AbortController === 'function'
+      ) {
         const ctrl = new AbortController();
         probeAbortRef.current = ctrl;
         const probeTimeoutId = window.setTimeout(
@@ -898,11 +936,11 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
         candidates.forEach((candidate) => {
           const probeHost = formatRemoteHostPort(candidate, targetPort);
-          fetch(`http://${probeHost}/ping`, {
-            method: 'GET',
-            cache: 'no-store',
-            signal: ctrl.signal,
-          })
+          nativeRemotePing(
+            `http://${probeHost}/ping`,
+            REMOTE_PING_PROBE_TIMEOUT_MS,
+            ctrl.signal
+          )
             .then((res) => {
               if (
                 winnerFound ||

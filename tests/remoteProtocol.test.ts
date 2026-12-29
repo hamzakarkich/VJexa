@@ -22,6 +22,10 @@ import {
   sanitizeRemoteCommand,
   type RemoteStateSnapshot,
 } from '../src/lib/remoteProtocol';
+import {
+  validateNativePingUrl,
+  validateNativeWsUrl,
+} from '../src/lib/nativeRemoteClient';
 
 describe('remoteProtocol', () => {
   it('clamps numeric commands and rejects invalid payloads', () => {
@@ -309,5 +313,44 @@ describe('remoteProtocol', () => {
       '482913'
     );
     expect(rejMsg).toContain('Details: ws close 1006 · ping: HTTP 200 · origin: http://localhost · http: 200');
+
+    const nativeErr = formatRemoteDiagnosticLine(
+      {
+        wsCloseCode: 1002,
+        wsError: 'HTTP 401: invalid token=482913',
+        wsHttpStatus: 401,
+        origin: 'native-android',
+      },
+      '482913'
+    );
+    expect(nativeErr).toBe(
+      'Details: ws close 1002 (HTTP 401: invalid token=[redacted]) · ping: n/a · origin: native-android · http: 401'
+    );
+    expect(nativeErr).not.toContain('482913');
+  });
+
+  it('validates native Android ping and WebSocket URLs strictly', () => {
+    expect(validateNativePingUrl('http://192.168.1.101:8787/ping')).toBe(
+      'http://192.168.1.101:8787/ping'
+    );
+    expect(validateNativePingUrl('http://192.168.1.101:8787/health')).toBe(
+      'http://192.168.1.101:8787/health'
+    );
+    expect(validateNativePingUrl('http://[::1]:8787/ping')).toBe('http://[::1]:8787/ping');
+    expect(validateNativePingUrl('https://192.168.1.101:8787/ping')).toBeNull();
+    expect(validateNativePingUrl('http://192.168.1.101:80/ping')).toBeNull();
+    expect(validateNativePingUrl('http://192.168.1.101:8787/admin')).toBeNull();
+    expect(validateNativePingUrl('http://192.168.1.101:8787/ping?x=1')).toBeNull();
+    expect(validateNativePingUrl('http://user@192.168.1.101:8787/ping')).toBeNull();
+
+    expect(validateNativeWsUrl('ws://192.168.1.101:8787/ws?token=482913')).toBe(
+      'ws://192.168.1.101:8787/ws?token=482913'
+    );
+    expect(validateNativeWsUrl('wss://192.168.1.101:8787/ws?token=482913')).toBeNull();
+    expect(validateNativeWsUrl('ws://192.168.1.101:80/ws?token=482913')).toBeNull();
+    expect(validateNativeWsUrl('ws://192.168.1.101:8787/other?token=482913')).toBeNull();
+    expect(validateNativeWsUrl('ws://192.168.1.101:8787/ws?token=abc')).toBeNull();
+    expect(validateNativeWsUrl('ws://192.168.1.101:8787/ws?token=482913&extra=1')).toBeNull();
+    expect(validateNativeWsUrl('ws://user@192.168.1.101:8787/ws?token=482913')).toBeNull();
   });
 });

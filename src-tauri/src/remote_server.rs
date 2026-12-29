@@ -2288,6 +2288,50 @@ fn encode_powershell_utf16_base64(script: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(utf16_bytes)
 }
 
+#[cfg(any(windows, test))]
+fn build_check_firewall_script(port: u16, exe_path: Option<&str>) -> Result<String, String> {
+    let name_escaped = ps_single_quote_escape(REMOTE_FIREWALL_RULE_NAME)?;
+    let exe_check = match exe_path {
+        Some(path) if !path.trim().is_empty() => {
+            let escaped = ps_single_quote_escape(path.trim())?;
+            format!("$exe = '{escaped}'; ")
+        }
+        _ => "$exe = ''; ".to_string(),
+    };
+    Ok(format!(
+        "$ErrorActionPreference = 'Stop'; {exe_check}\
+         $seen = @{{}}; \
+         $candidates = @(); \
+         $named = Get-NetFirewallRule -DisplayName '{name_escaped}' -ErrorAction SilentlyContinue; \
+         foreach ($r in @($named)) {{ if ($r -and -not $seen.ContainsKey($r.Name)) {{ $seen[$r.Name] = $true; $candidates += $r }} }}; \
+         if ($exe) {{ \
+           $appFilters = Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue; \
+           foreach ($af in @($appFilters)) {{ \
+             $r = $af | Get-NetFirewallRule -ErrorAction SilentlyContinue; \
+             if ($r -and $r.Direction -eq 'Inbound' -and $r.Action -eq 'Allow' -and $r.Enabled -eq 'True' -and -not $seen.ContainsKey($r.Name)) {{ \
+               $seen[$r.Name] = $true; $candidates += $r \
+             }} \
+           }} \
+         }}; \
+         $portFilters = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object {{ $_.LocalPort -eq '{port}' }}; \
+         foreach ($pf in @($portFilters)) {{ \
+           $r = $pf | Get-NetFirewallRule -ErrorAction SilentlyContinue; \
+           if ($r -and $r.Direction -eq 'Inbound' -and $r.Action -eq 'Allow' -and $r.Enabled -eq 'True' -and -not $seen.ContainsKey($r.Name)) {{ \
+             $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; \
+             if (-not $af -or -not $af.Program -or $af.Program -eq 'Any' -or ($exe -and $af.Program -ieq $exe)) {{ \
+               $seen[$r.Name] = $true; $candidates += $r \
+             }} \
+           }} \
+         }}; \
+         foreach ($r in @($candidates)) {{ \
+           $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; \
+           $ports = if ($pf -and $pf.LocalPort) {{ (@($pf.LocalPort) -join ',') }} else {{ 'Any' }}; \
+           $proto = if ($pf -and $pf.Protocol) {{ \"$($pf.Protocol)\" }} else {{ 'Any' }}; \
+           Write-Output \"$($r.Enabled)|$($r.Direction)|$($r.Action)|$($r.Profile)|$proto|$ports\" \
+         }}"
+    ))
+}
+
 #[cfg(windows)]
 pub fn check_remote_firewall_status(requested_port: Option<u16>) -> RemoteFirewallStatus {
     use std::os::windows::process::CommandExt;
@@ -2308,15 +2352,25 @@ pub fn check_remote_firewall_status(requested_port: Option<u16>) -> RemoteFirewa
         }
     };
 
-    let script = "$ErrorActionPreference = 'Stop'; \
-                  $rules = Get-NetFirewallRule -DisplayName 'VJexa Mobile Remote' -ErrorAction SilentlyContinue; \
-                  foreach ($r in @($rules)) { \
-                    $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; \
-                    $ports = if ($pf -and $pf.LocalPort) { (@($pf.LocalPort) -join ',') } else { '' }; \
-                    $proto = if ($pf -and $pf.Protocol) { \"$($pf.Protocol)\" } else { '' }; \
-                    Write-Output \"$($r.Enabled)|$($r.Direction)|$($r.Action)|$($r.Profile)|$proto|$ports\" \
-                  }";
-    let encoded = encode_powershell_utf16_base64(script);
+    let exe_owned = std::env::current_exe()
+        .ok()
+        .filter(|p| p.is_file())
+        .and_then(|p| p.to_str().map(|s| s.to_string()));
+    let script = match build_check_firewall_script(port, exe_owned.as_deref()) {
+        Ok(s) => s,
+        Err(err) => {
+            return RemoteFirewallStatus {
+                supported: true,
+                rule_present: false,
+                allowed_private: false,
+                allowed_public: false,
+                port_matches: false,
+                needs_fix: true,
+                error: Some(err),
+            };
+        }
+    };
+    let encoded = encode_powershell_utf16_base64(&script);
 
     let output = match std::process::Command::new("powershell.exe")
         .args([
@@ -3036,5 +3090,19 @@ Origin: https://evil.example.com\r\n\
         let parsed_bad =
             parse_http_headers(&mut std::io::Cursor::new(dup_origin.as_bytes())).unwrap();
         assert!(!parsed_bad.header_ok);
+    }
+
+    #[test]
+    fn firewall_check_script_checks_named_exe_and_port_rules_safely() {
+        let script = build_check_firewall_script(
+            8787,
+            Some("C:\\Program Files\\VJexa's App\\vjexa.exe"),
+        )
+        .expect("valid check script");
+        assert!(script.contains("VJexa Mobile Remote"));
+        assert!(script.contains("Get-NetFirewallApplicationFilter -Program $exe"));
+        assert!(script.contains("VJexa''s App"));
+        assert!(script.contains("LocalPort -eq '8787'"));
+        assert!(build_check_firewall_script(8787, Some("bad\nexe.exe")).is_err());
     }
 }

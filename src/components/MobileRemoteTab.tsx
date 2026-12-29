@@ -184,7 +184,7 @@ export function MobileRemoteTab() {
     const canvas = qrCanvasRef.current;
     if (!canvas || !status?.running || !activeWsUrl) return;
     QRCode.toCanvas(canvas, activeWsUrl, {
-      width: 204,
+      width: 184,
       margin: 2,
       color: {
         dark: '#0d0f12',
@@ -219,8 +219,8 @@ export function MobileRemoteTab() {
     : '';
 
   return (
-    <div className="space-y-4 rounded-lg border border-vj-border bg-vj-canvas p-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-vj-border pb-3">
+    <div className="space-y-3 rounded-lg border border-vj-border bg-vj-canvas p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-vj-border pb-2.5">
         <div className="flex items-center gap-2">
           <Smartphone className="h-4 w-4 text-vj-primary" />
           <h3 className="text-[13px] font-semibold text-vj-text">Mobile Remote</h3>
@@ -242,11 +242,11 @@ export function MobileRemoteTab() {
       ) : (
         <>
           {status?.running ? (
-            <div className="grid grid-cols-1 gap-5 md:grid-cols-[auto_1fr]">
+            <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-[auto_1fr]">
               {/* Left column: QR code, live status + device count, controls */}
-              <div className="flex flex-col items-center gap-3 md:w-[228px]">
-                <div className="overflow-hidden rounded-xl border border-vj-border bg-[#edf0f3] p-2.5 shadow-sm">
-                  <canvas ref={qrCanvasRef} width={204} height={204} className="block" />
+              <div className="flex flex-col items-center gap-2.5 md:w-[204px]">
+                <div className="overflow-hidden rounded-xl border border-vj-border bg-[#edf0f3] p-2 shadow-sm">
+                  <canvas ref={qrCanvasRef} width={184} height={184} className="block" />
                 </div>
 
                 <div className="flex w-full items-center justify-center gap-2 text-[11px]">
@@ -282,10 +282,10 @@ export function MobileRemoteTab() {
               </div>
 
               {/* Right column: PIN, Server Address + IP switcher, Firewall, Quick Setup, Android App */}
-              <div className="flex min-w-0 flex-col gap-3">
+              <div className="flex min-w-0 flex-col gap-2.5">
                 {/* Copyable PIN */}
-                <div className="rounded-lg border border-vj-border bg-vj-surface p-3">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                <div className="rounded-lg border border-vj-border bg-vj-surface p-2.5">
+                  <div className="mb-1 flex items-center justify-between gap-2">
                     <span className="text-[11px] font-medium uppercase tracking-wider text-vj-text-muted">
                       Pairing PIN
                     </span>

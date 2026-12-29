@@ -736,7 +736,7 @@ async fn open_output_window(
         "output",
         WebviewUrl::App("index.html".into()),
     )
-    .initialization_script("window.__VJEXA_WINDOW__ = 'output';")
+    .initialization_script("window.__VJEXA_WINDOW__ = 'output';(function(){var css='html,body,#root{background:#000!important}.vj-boot-splash{display:none!important}';var add=function(){var p=document.head||document.documentElement;if(!p)return false;var s=document.createElement('style');s.textContent=css;p.appendChild(s);return true;};if(!add())document.addEventListener('DOMContentLoaded',add,{once:true});})();")
     .title("VJexa Output")
     .background_color(Color(0, 0, 0, 255))
     .decorations(false)
