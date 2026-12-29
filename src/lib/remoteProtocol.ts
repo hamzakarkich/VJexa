@@ -6,6 +6,8 @@ export const REMOTE_PING_PROBE_TIMEOUT_MS = 4500;
 export const REMOTE_DIAG_PING_TIMEOUT_MS = 2500;
 export const REMOTE_WS_SINGLE_TIMEOUT_MS = 5000;
 export const REMOTE_WS_MULTI_TIMEOUT_MS = 3500;
+export const REMOTE_INITIAL_RETRY_MAX = 1;
+export const REMOTE_INITIAL_RETRY_DELAY_MS = 800;
 
 export type RemoteConnectionStatus =
   | 'disconnected'
@@ -578,6 +580,48 @@ export function formatRemoteUnreachableMessage(
     return body;
   }
   return `${body}\n${formatRemoteDiagnosticLine(diag, secretPin)}`;
+}
+
+export interface InitialRemoteRetryInput {
+  isReconnect: boolean;
+  manualRetryCount: number;
+  manualDisconnect: boolean;
+  authRejected: boolean;
+  hasPin: boolean;
+  timedOut: boolean;
+  wsCloseCode?: number | null;
+  wsError?: string;
+  wsHttpStatus?: number | null;
+  pingError?: string;
+  pingStatus?: number | null;
+}
+
+const REJECTED_HTTP_STATUSES: ReadonlySet<number> = new Set([401, 403, 429, 503]);
+
+/**
+ * Allows at most 1 automatic retry for user-initiated connects on transient Wi-Fi/timeout
+ * failures, while strictly refusing retries on explicit HTTP rejections or manual cancel.
+ */
+export function shouldRetryInitialRemoteConnect(input: InitialRemoteRetryInput): boolean {
+  if (
+    input.isReconnect ||
+    input.manualRetryCount >= REMOTE_INITIAL_RETRY_MAX ||
+    input.manualDisconnect ||
+    input.authRejected ||
+    !input.hasPin
+  ) {
+    return false;
+  }
+  if (
+    (typeof input.wsHttpStatus === 'number' && REJECTED_HTTP_STATUSES.has(input.wsHttpStatus)) ||
+    (typeof input.pingStatus === 'number' && REJECTED_HTTP_STATUSES.has(input.pingStatus))
+  ) {
+    return false;
+  }
+  const combinedErr = `${input.wsError ?? ''} ${input.pingError ?? ''}`;
+  const isTimeoutErr = /SocketTimeoutException|timeout|timed out/i.test(combinedErr);
+  const isTransientClose = input.wsCloseCode === 1006;
+  return input.timedOut || isTimeoutErr || isTransientClose;
 }
 
 export function formatRemoteRejectedMessage(

@@ -13,6 +13,8 @@ import {
   omitRemoteThumbnails,
   parseRemoteConnectionString,
   REMOTE_DIAG_PING_TIMEOUT_MS,
+  REMOTE_INITIAL_RETRY_DELAY_MS,
+  REMOTE_INITIAL_RETRY_MAX,
   REMOTE_MAX_COMMAND_ID_LEN,
   REMOTE_MAX_HOST_CANDIDATES,
   REMOTE_PING_PROBE_TIMEOUT_MS,
@@ -20,6 +22,7 @@ import {
   REMOTE_WS_SINGLE_TIMEOUT_MS,
   sanitizeDiagnosticText,
   sanitizeRemoteCommand,
+  shouldRetryInitialRemoteConnect,
   type RemoteStateSnapshot,
 } from '../src/lib/remoteProtocol';
 import {
@@ -352,5 +355,55 @@ describe('remoteProtocol', () => {
     expect(validateNativeWsUrl('ws://192.168.1.101:8787/ws?token=abc')).toBeNull();
     expect(validateNativeWsUrl('ws://192.168.1.101:8787/ws?token=482913&extra=1')).toBeNull();
     expect(validateNativeWsUrl('ws://user@192.168.1.101:8787/ws?token=482913')).toBeNull();
+  });
+
+  it('retries initial manual connect at most once only for transient Wi-Fi/timeout failures', () => {
+    expect(REMOTE_INITIAL_RETRY_MAX).toBe(1);
+    expect(REMOTE_INITIAL_RETRY_DELAY_MS).toBe(800);
+
+    const base = {
+      isReconnect: false,
+      manualRetryCount: 0,
+      manualDisconnect: false,
+      authRejected: false,
+      hasPin: true,
+      timedOut: false,
+      wsCloseCode: null as number | null,
+      wsError: '',
+      wsHttpStatus: null as number | null,
+      pingError: '',
+      pingStatus: null as number | null,
+    };
+
+    // Allows 1 retry for timeout, SocketTimeoutException, or transient ws close 1006.
+    expect(shouldRetryInitialRemoteConnect({ ...base, timedOut: true })).toBe(true);
+    expect(
+      shouldRetryInitialRemoteConnect({ ...base, pingError: 'SocketTimeoutException: failed to connect' })
+    ).toBe(true);
+    expect(shouldRetryInitialRemoteConnect({ ...base, wsCloseCode: 1006 })).toBe(true);
+
+    // Stops on attempt 2 (manualRetryCount >= 1).
+    expect(
+      shouldRetryInitialRemoteConnect({ ...base, timedOut: true, manualRetryCount: 1 })
+    ).toBe(false);
+
+    // Never retries background reconnect loop, manual disconnect, auth rejection, or missing PIN.
+    expect(shouldRetryInitialRemoteConnect({ ...base, timedOut: true, isReconnect: true })).toBe(false);
+    expect(shouldRetryInitialRemoteConnect({ ...base, timedOut: true, manualDisconnect: true })).toBe(false);
+    expect(shouldRetryInitialRemoteConnect({ ...base, timedOut: true, authRejected: true })).toBe(false);
+    expect(shouldRetryInitialRemoteConnect({ ...base, timedOut: true, hasPin: false })).toBe(false);
+
+    // Never retries explicit HTTP rejections (401/403/429/503) on either WS or /ping.
+    for (const status of [401, 403, 429, 503]) {
+      expect(
+        shouldRetryInitialRemoteConnect({ ...base, wsCloseCode: 1006, wsHttpStatus: status })
+      ).toBe(false);
+      expect(
+        shouldRetryInitialRemoteConnect({ ...base, timedOut: true, pingStatus: status })
+      ).toBe(false);
+    }
+
+    // Non-transient close without timeout does not retry.
+    expect(shouldRetryInitialRemoteConnect({ ...base, wsCloseCode: 1002 })).toBe(false);
   });
 });

@@ -55,6 +55,7 @@ import {
 import {
   REMOTE_DEFAULT_PORT,
   REMOTE_DIAG_PING_TIMEOUT_MS,
+  REMOTE_INITIAL_RETRY_DELAY_MS,
   REMOTE_PING_PROBE_TIMEOUT_MS,
   REMOTE_WS_MULTI_TIMEOUT_MS,
   REMOTE_WS_SINGLE_TIMEOUT_MS,
@@ -66,6 +67,7 @@ import {
   normalizeRemoteHost,
   parseRemoteConnectionString,
   sanitizeRemoteHosts,
+  shouldRetryInitialRemoteConnect,
   type RemoteCommand,
   type RemoteConnectionStatus,
   type RemoteDiagnosticsInfo,
@@ -406,8 +408,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       portOverride?: number,
       pinOverride?: string,
       hostsOverride?: readonly string[],
-      options?: { isReconnect?: boolean }
+      options?: { isReconnect?: boolean; manualRetryCount?: number }
     ) => {
+      const manualRetryCount = options?.manualRetryCount ?? 0;
       const rawHost = (hostOverride ?? remoteHost).trim();
       const normalizedPrimary = normalizeRemoteHost(rawHost);
       const rawCandidates = hostsOverride?.length
@@ -637,6 +640,43 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               ) {
                 return;
               }
+              if (
+                shouldRetryInitialRemoteConnect({
+                  isReconnect: Boolean(options?.isReconnect),
+                  manualRetryCount,
+                  manualDisconnect: manualDisconnectRef.current,
+                  authRejected,
+                  hasPin: Boolean(targetPin),
+                  timedOut,
+                  wsCloseCode: diag.wsCloseCode,
+                  wsError: diag.wsError,
+                  wsHttpStatus: diag.wsHttpStatus,
+                  pingError: diag.pingError,
+                  pingStatus: diag.pingStatus,
+                })
+              ) {
+                setConnStatus('connecting');
+                setConnectingLabel('Retrying connection (2/2)…');
+                setConnError(null);
+                if (reconnectTimerRef.current) {
+                  window.clearTimeout(reconnectTimerRef.current);
+                }
+                reconnectTimerRef.current = window.setTimeout(() => {
+                  reconnectTimerRef.current = null;
+                  if (
+                    !manualDisconnectRef.current &&
+                    !authRejected &&
+                    activeAttemptIdRef.current === attemptId
+                  ) {
+                    connectRemote(candidates[0], targetPort, targetPin, candidates, {
+                      manualRetryCount: manualRetryCount + 1,
+                    });
+                  }
+                }, REMOTE_INITIAL_RETRY_DELAY_MS);
+                return;
+              }
+              setConnStatus('error');
+              setConnectingLabel(null);
               unreachableInfo = { label: unreachableLabel, timedOut };
               renderCurrentFailureDiagnostic();
             });
