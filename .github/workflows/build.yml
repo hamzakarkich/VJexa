@@ -790,7 +790,7 @@ jobs:
   publish-release:
     name: Publish Release
     needs: [windows-tauri]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
 
     steps:
@@ -844,7 +844,7 @@ jobs:
           cat release-publish/SHA256SUMS.txt
 
       - name: Prepare Stable Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILD_LABEL_VER: ${{ needs.windows-tauri.outputs.build_label_ver }}
@@ -884,7 +884,7 @@ jobs:
           EOF
 
       - name: Publish Stable Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: stable
@@ -895,7 +895,7 @@ jobs:
           make_latest: "true"
 
       - name: Sync Remote Config
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         env:
           BUILD_LABEL_VER: ${{ needs.windows-tauri.outputs.build_label_ver }}
         run: |
@@ -967,7 +967,7 @@ jobs:
   cleanup-old-runs:
     name: Cleanup Old Builds
     needs: [verify-web, windows-tauri]
-    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     steps:
