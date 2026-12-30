@@ -1382,6 +1382,19 @@ fn validate_remote_command(raw: &serde_json::Value) -> Option<serde_json::Value>
                 None
             }
         }
+        "MOVE_LAYER" => {
+            let layer_id = is_valid_command_id(obj.get("layerId"))?;
+            let direction = obj.get("direction")?.as_str()?;
+            if matches!(direction, "up" | "down") {
+                Some(serde_json::json!({
+                    "type": "MOVE_LAYER",
+                    "layerId": layer_id,
+                    "direction": direction
+                }))
+            } else {
+                None
+            }
+        }
         "REMOVE_LAYER" => {
             let layer_id = is_valid_command_id(obj.get("layerId"))?;
             Some(serde_json::json!({

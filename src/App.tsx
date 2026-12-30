@@ -1022,6 +1022,7 @@ function VJexaStudio() {
       const nextLayers = engine.getLayers();
       setLayers(nextLayers);
       setBlackout(engine.getBlackout());
+      setFlashActive(engine.getFlash());
       setMasterOpacity(engine.getMasterOpacity());
       setMasterVolume(engine.getMasterVolume());
       setMasterMute(engine.getMasterMute());
@@ -3650,7 +3651,7 @@ function VJexaStudio() {
           name: c.name,
           deckId: d.id,
           mediaType: c.mediaType,
-          thumbnail: c.thumbnail && c.thumbnail.length < 32_000 ? c.thumbnail : undefined,
+          thumbnail: c.thumbnail && c.thumbnail.length < 96_000 ? c.thumbnail : undefined,
           active: layers.some((l) => l.clipId === c.id && l.enabled),
         })),
       })),
@@ -3682,21 +3683,46 @@ function VJexaStudio() {
   const lastRemoteThumbSigRef = useRef<string>('');
   const lastRemoteServerRunningRef = useRef<boolean>(false);
   const lastRemoteClientCountRef = useRef<number>(0);
+  const lastRemoteStateSentAtRef = useRef<number>(0);
+  const remoteStateThrottleTimerRef = useRef<number | null>(null);
+  const pushRemotePreviewNowRef = useRef<((force?: boolean) => void) | null>(null);
+  const broadcastRemoteStateNow = useCallback((forceThumbs = false) => {
+    const snap = remoteStateRef.current;
+    if (!snap) return;
+    if (!lastRemoteServerRunningRef.current || lastRemoteClientCountRef.current <= 0) return;
+    const thumbSig = computeRemoteDeckThumbSignature(snap.decks);
+    const shouldSendThumbs = forceThumbs || thumbSig !== lastRemoteThumbSigRef.current;
+    lastRemoteThumbSigRef.current = thumbSig;
+    const payload = shouldSendThumbs ? snap : omitRemoteThumbnails(snap);
+    lastRemoteStateSentAtRef.current = performance.now();
+    void nativeBroadcastRemoteState(payload);
+  }, []);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     if (!lastRemoteServerRunningRef.current || lastRemoteClientCountRef.current <= 0) return;
-    const timer = window.setTimeout(() => {
-      if (!lastRemoteServerRunningRef.current || lastRemoteClientCountRef.current <= 0) return;
-      const thumbSig = computeRemoteDeckThumbSignature(remoteStateSnapshot.decks);
-      const shouldSendThumbs = thumbSig !== lastRemoteThumbSigRef.current;
-      lastRemoteThumbSigRef.current = thumbSig;
-      const payload = shouldSendThumbs
-        ? remoteStateSnapshot
-        : omitRemoteThumbnails(remoteStateSnapshot);
-      void nativeBroadcastRemoteState(payload);
-    }, 80);
-    return () => window.clearTimeout(timer);
-  }, [remoteStateSnapshot]);
+    const THROTTLE_MS = 25;
+    const elapsed = performance.now() - lastRemoteStateSentAtRef.current;
+    if (elapsed >= THROTTLE_MS && remoteStateThrottleTimerRef.current === null) {
+      broadcastRemoteStateNow(false);
+      return;
+    }
+    if (remoteStateThrottleTimerRef.current !== null) return;
+    const waitMs = Math.max(8, THROTTLE_MS - elapsed);
+    remoteStateThrottleTimerRef.current = window.setTimeout(() => {
+      remoteStateThrottleTimerRef.current = null;
+      broadcastRemoteStateNow(false);
+    }, waitMs);
+  }, [broadcastRemoteStateNow, remoteStateSnapshot]);
+
+  useEffect(() => {
+    return () => {
+      if (remoteStateThrottleTimerRef.current !== null) {
+        window.clearTimeout(remoteStateThrottleTimerRef.current);
+        remoteStateThrottleTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Stream compact 480x270 JPEG preview frames only while a remote phone is connected
   const settingsFitModeRef = useRef(settings.fitMode);
@@ -3706,7 +3732,6 @@ function VJexaStudio() {
     let disposed = false;
     let hasClients = false;
     let prevClientCount = 0;
-    let captureInFlight = false;
     let lastVisualSig = '';
     const previewCanvas = document.createElement('canvas');
     previewCanvas.width = 480;
@@ -3717,35 +3742,13 @@ function VJexaStudio() {
     let previewGl: WebGLCompositor | null = null;
     let glDisabled = false;
 
-    const pollStatus = async () => {
-      const st = await nativeGetRemoteServerStatus();
+    const captureAndSendPreview = (force = false) => {
       if (disposed) return;
-      const running = Boolean(st?.running);
-      const clientCount = running ? st?.clientCount ?? 0 : 0;
-      lastRemoteServerRunningRef.current = running;
-      lastRemoteClientCountRef.current = clientCount;
-      hasClients = running && clientCount > 0;
-      if (clientCount > prevClientCount && remoteStateRef.current) {
-        // Send full snapshot including thumbnails once when a client connects.
-        lastRemoteThumbSigRef.current = computeRemoteDeckThumbSignature(
-          remoteStateRef.current.decks
-        );
-        lastVisualSig = '';
-        void nativeBroadcastRemoteState(remoteStateRef.current);
-      }
-      prevClientCount = clientCount;
-    };
-    void pollStatus();
-    const statusTimer = window.setInterval(() => {
-      void pollStatus();
-    }, 2500);
-
-    const frameTimer = window.setInterval(() => {
-      if (disposed || !hasClients || captureInFlight || document.visibilityState === 'hidden') {
+      if (!force && (!hasClients || document.visibilityState === 'hidden')) {
         return;
       }
       const sig = engine.getVisualSignature();
-      if (!engine.hasActiveMotion() && sig === lastVisualSig) {
+      if (!force && !engine.hasActiveMotion() && sig === lastVisualSig) {
         return;
       }
       try {
@@ -3779,44 +3782,51 @@ function VJexaStudio() {
           });
         }
         lastVisualSig = sig;
-        captureInFlight = true;
-        if (typeof sourceCanvas.toBlob === 'function') {
-          sourceCanvas.toBlob(
-            (blob) => {
-              if (disposed || !blob) {
-                captureInFlight = false;
-                return;
-              }
-              const reader = new FileReader();
-              reader.onloadend = () => {
-                captureInFlight = false;
-                if (disposed || typeof reader.result !== 'string') return;
-                if (reader.result.length < 480_000) {
-                  void nativeBroadcastRemotePreview(reader.result, 480, 270);
-                }
-              };
-              reader.onerror = () => {
-                captureInFlight = false;
-              };
-              reader.readAsDataURL(blob);
-            },
-            'image/jpeg',
-            0.55
-          );
-        } else {
-          const dataUrl = sourceCanvas.toDataURL('image/jpeg', 0.55);
-          captureInFlight = false;
-          if (dataUrl.length < 480_000) {
-            void nativeBroadcastRemotePreview(dataUrl, 480, 270);
-          }
+        const dataUrl = sourceCanvas.toDataURL('image/jpeg', 0.52);
+        if (dataUrl.length < 480_000) {
+          void nativeBroadcastRemotePreview(dataUrl, 480, 270);
         }
       } catch {
-        captureInFlight = false;
+        // ignore transient preview capture errors
       }
-    }, 300);
+    };
+
+    pushRemotePreviewNowRef.current = (force = true) => {
+      hasClients = true;
+      captureAndSendPreview(force);
+    };
+
+    const pollStatus = async () => {
+      const st = await nativeGetRemoteServerStatus();
+      if (disposed) return;
+      const running = Boolean(st?.running);
+      const clientCount = running ? st?.clientCount ?? 0 : 0;
+      lastRemoteServerRunningRef.current = running;
+      lastRemoteClientCountRef.current = clientCount;
+      hasClients = running && clientCount > 0;
+      if (clientCount > prevClientCount && remoteStateRef.current) {
+        // Send full snapshot including thumbnails and an immediate preview frame on connect.
+        lastRemoteThumbSigRef.current = computeRemoteDeckThumbSignature(
+          remoteStateRef.current.decks
+        );
+        lastVisualSig = '';
+        void nativeBroadcastRemoteState(remoteStateRef.current);
+        captureAndSendPreview(true);
+      }
+      prevClientCount = clientCount;
+    };
+    void pollStatus();
+    const statusTimer = window.setInterval(() => {
+      void pollStatus();
+    }, 1500);
+
+    const frameTimer = window.setInterval(() => {
+      captureAndSendPreview(false);
+    }, 150);
 
     return () => {
       disposed = true;
+      pushRemotePreviewNowRef.current = null;
       window.clearInterval(statusTimer);
       window.clearInterval(frameTimer);
       previewGl?.dispose();
@@ -3837,19 +3847,27 @@ function VJexaStudio() {
     return subscribeRemoteCommands((raw) => {
       const cmd = sanitizeRemoteCommand(raw);
       if (!cmd) return;
+      // Receiving a command proves the remote server is running with at least one connected client.
+      lastRemoteServerRunningRef.current = true;
+      if (lastRemoteClientCountRef.current <= 0) {
+        lastRemoteClientCountRef.current = 1;
+      }
       switch (cmd.type) {
         case 'REQUEST_STATE':
           if (remoteStateRef.current) {
             lastRemoteThumbSigRef.current = computeRemoteDeckThumbSignature(
               remoteStateRef.current.decks
             );
+            lastRemoteStateSentAtRef.current = performance.now();
             void nativeBroadcastRemoteState(remoteStateRef.current);
           }
+          pushRemotePreviewNowRef.current?.(true);
           break;
         case 'SET_BLACKOUT':
           engine.setBlackout(cmd.value);
           break;
         case 'SET_FLASH':
+          setFlashActive(cmd.value);
           engine.setFlash(cmd.value);
           break;
         case 'SET_MASTER_MUTE':
@@ -3912,6 +3930,9 @@ function VJexaStudio() {
           break;
         case 'SET_LAYER_BLEND':
           engine.updateLayer(cmd.layerId, { blendMode: cmd.blendMode });
+          break;
+        case 'MOVE_LAYER':
+          engine.moveLayerOrder(cmd.layerId, cmd.direction);
           break;
         case 'REMOVE_LAYER':
           engine.stopLayer(cmd.layerId);

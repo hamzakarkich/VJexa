@@ -122,6 +122,7 @@ export type RemoteCommand =
   | { type: 'TOGGLE_LAYER'; layerId: string; enabled: boolean }
   | { type: 'SET_LAYER_OPACITY'; layerId: string; opacity: number }
   | { type: 'SET_LAYER_BLEND'; layerId: string; blendMode: BlendMode }
+  | { type: 'MOVE_LAYER'; layerId: string; direction: 'up' | 'down' }
   | { type: 'REMOVE_LAYER'; layerId: string };
 
 export type RemoteServerMessage =
@@ -237,6 +238,15 @@ export function sanitizeRemoteCommand(raw: unknown): RemoteCommand | null {
             type: 'SET_LAYER_BLEND',
             layerId: obj.layerId,
             blendMode: obj.blendMode as BlendMode,
+          }
+        : null;
+    case 'MOVE_LAYER':
+      return isValidCommandId(obj.layerId) &&
+        (obj.direction === 'up' || obj.direction === 'down')
+        ? {
+            type: 'MOVE_LAYER',
+            layerId: obj.layerId,
+            direction: obj.direction,
           }
         : null;
     case 'REMOVE_LAYER':

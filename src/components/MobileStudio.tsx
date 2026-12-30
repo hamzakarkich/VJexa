@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   Camera,
   Check,
   Copy,
@@ -170,7 +172,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const [connectingLabel, setConnectingLabel] = useState<string | null>(null);
   const [connError, setConnError] = useState<string | null>(null);
   const [remoteState, setRemoteState] = useState<RemoteStateSnapshot | null>(null);
-  const [remotePreviewUrl, setRemotePreviewUrl] = useState<string | null>(null);
+  const [hasRemotePreview, setHasRemotePreview] = useState(false);
+  const remotePreviewImgRef = useRef<HTMLImageElement | null>(null);
+  const lastRemotePreviewUrlRef = useRef<string | null>(null);
 
   const wsRef = useRef<RemoteSocketLike | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -195,7 +199,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const qrStreamRef = useRef<MediaStream | null>(null);
   const qrRafRef = useRef<number>(0);
 
-  // Optimistic slider values + throttle buffers so remote faders never stutter or snap back.
+  // Optimistic control values + throttle buffers so remote buttons/faders respond instantly.
+  const [optimisticBlackout, setOptimisticBlackout] = useState<boolean | null>(null);
+  const [optimisticFlash, setOptimisticFlash] = useState<boolean | null>(null);
+  const [optimisticMute, setOptimisticMute] = useState<boolean | null>(null);
   const [optimisticOpacity, setOptimisticOpacity] = useState<number | null>(null);
   const [optimisticVolume, setOptimisticVolume] = useState<number | null>(null);
   const [optimisticLayerOpacities, setOptimisticLayerOpacities] = useState<Record<string, number>>(
@@ -319,7 +326,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
   const sendThrottledRemote = useCallback(
     (key: string, command: RemoteCommand, flush = false) => {
-      const THROTTLE_MS = 40;
+      const THROTTLE_MS = 25;
       const map = throttleStateRef.current;
       let entry = map.get(key);
       if (!entry) {
@@ -368,7 +375,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
     const id = window.setTimeout(() => {
       optimisticClearTimersRef.current.delete(key);
       clearFn();
-    }, 450);
+    }, 1200);
     optimisticClearTimersRef.current.set(key, id);
   }, []);
 
@@ -394,13 +401,20 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       wsRef.current.close();
       wsRef.current = null;
     }
+    setOptimisticBlackout(null);
+    setOptimisticFlash(null);
+    setOptimisticMute(null);
     setOptimisticOpacity(null);
     setOptimisticVolume(null);
     setOptimisticLayerOpacities({});
     setConnStatus('disconnected');
     setConnectingLabel(null);
     setConnError(null);
-    setRemotePreviewUrl(null);
+    lastRemotePreviewUrlRef.current = null;
+    if (remotePreviewImgRef.current) {
+      remotePreviewImgRef.current.removeAttribute('src');
+    }
+    setHasRemotePreview(false);
   }, []);
 
   const connectRemote = useCallback(
@@ -858,8 +872,22 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                     ? curr
                     : (msg.payload.activeDeckId ?? msg.payload.decks[0]?.id ?? null)
                 );
+                // Clear optimistic overrides once Desktop confirms the matching value.
+                setOptimisticBlackout((curr) => (curr === msg.payload.blackout ? null : curr));
+                setOptimisticFlash((curr) => (curr === msg.payload.flashActive ? null : curr));
+                setOptimisticMute((curr) => (curr === msg.payload.masterMute ? null : curr));
+                setOptimisticOpacity((curr) =>
+                  curr !== null && Math.abs(curr - msg.payload.masterOpacity) <= 1 ? null : curr
+                );
+                setOptimisticVolume((curr) =>
+                  curr !== null && Math.abs(curr - msg.payload.masterVolume) <= 1 ? null : curr
+                );
               } else if (msg.type === 'PREVIEW_FRAME' && isValidRemotePreviewDataUrl(msg.dataUrl)) {
-                setRemotePreviewUrl(msg.dataUrl);
+                lastRemotePreviewUrlRef.current = msg.dataUrl;
+                if (remotePreviewImgRef.current) {
+                  remotePreviewImgRef.current.src = msg.dataUrl;
+                }
+                setHasRemotePreview((prev) => (prev ? prev : true));
               } else if (msg.type === 'AUTH_ERROR') {
                 authRejected = true;
                 settled = true;
@@ -1187,9 +1215,15 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const isRemote = mode === 'remote';
   const effectiveWidth = isRemote ? (remoteState?.outputWidth ?? 1920) : 1920;
   const effectiveHeight = isRemote ? (remoteState?.outputHeight ?? 1080) : 1080;
-  const effectiveBlackout = isRemote ? (remoteState?.blackout ?? false) : blackout;
-  const effectiveFlash = isRemote ? (remoteState?.flashActive ?? false) : flashActive;
-  const effectiveMute = isRemote ? (remoteState?.masterMute ?? false) : masterMute;
+  const effectiveBlackout = isRemote
+    ? (optimisticBlackout ?? remoteState?.blackout ?? false)
+    : blackout;
+  const effectiveFlash = isRemote
+    ? (optimisticFlash ?? remoteState?.flashActive ?? false)
+    : flashActive;
+  const effectiveMute = isRemote
+    ? (optimisticMute ?? remoteState?.masterMute ?? false)
+    : masterMute;
   const effectiveOpacity = isRemote
     ? (optimisticOpacity ?? remoteState?.masterOpacity ?? 100)
     : masterOpacity;
@@ -1204,10 +1238,27 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const effectiveBpm = isRemote ? (remoteState?.bpm ?? bpm) : bpm;
   const effectiveAudioReact = isRemote ? (remoteState?.audioReactEnabled ?? false) : audioReact;
 
+  const cancelOptimisticClear = (key: string) => {
+    const existing = optimisticClearTimersRef.current.get(key);
+    if (existing) {
+      window.clearTimeout(existing);
+      optimisticClearTimersRef.current.delete(key);
+    }
+  };
+
+  useEffect(() => {
+    if (isRemote && hasRemotePreview && remotePreviewImgRef.current && lastRemotePreviewUrlRef.current) {
+      remotePreviewImgRef.current.src = lastRemotePreviewUrlRef.current;
+    }
+  }, [isRemote, hasRemotePreview]);
+
   const handleToggleBlackout = () => {
     const next = !effectiveBlackout;
     if (isRemote) {
+      cancelOptimisticClear('blackout');
+      setOptimisticBlackout(next);
       sendRemote({ type: 'SET_BLACKOUT', value: next });
+      scheduleOptimisticClear('blackout', () => setOptimisticBlackout(null));
     } else {
       engine.setBlackout(next);
     }
@@ -1215,10 +1266,14 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
   const handleFlashTap = () => {
     if (isRemote) {
+      cancelOptimisticClear('flash');
+      setOptimisticFlash(true);
       sendRemote({ type: 'SET_FLASH', value: true });
       if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
       flashTimerRef.current = window.setTimeout(() => {
+        setOptimisticFlash(false);
         sendRemote({ type: 'SET_FLASH', value: false });
+        scheduleOptimisticClear('flash', () => setOptimisticFlash(null));
       }, 160);
     } else {
       engine.setFlash(true);
@@ -1232,17 +1287,38 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const handleToggleMute = () => {
     const next = !effectiveMute;
     if (isRemote) {
+      cancelOptimisticClear('mute');
+      setOptimisticMute(next);
       sendRemote({ type: 'SET_MASTER_MUTE', value: next });
+      scheduleOptimisticClear('mute', () => setOptimisticMute(null));
     } else {
       engine.setMasterMute(next);
     }
   };
 
-  const cancelOptimisticClear = (key: string) => {
-    const existing = optimisticClearTimersRef.current.get(key);
-    if (existing) {
-      window.clearTimeout(existing);
-      optimisticClearTimersRef.current.delete(key);
+  const handleMoveLayer = (layerId: string, direction: 'up' | 'down') => {
+    if (isRemote) {
+      sendRemote({ type: 'MOVE_LAYER', layerId, direction });
+      setRemoteState((prev) => {
+        if (!prev) return prev;
+        const ordered = [...prev.layers].sort((a, b) => a.zIndex - b.zIndex);
+        const idx = ordered.findIndex((l) => l.id === layerId);
+        if (idx < 0) return prev;
+        const swapIdx = direction === 'up' ? idx + 1 : idx - 1;
+        if (swapIdx < 0 || swapIdx >= ordered.length) return prev;
+        const a = ordered[idx];
+        const b = ordered[swapIdx];
+        const nextA = { ...a, zIndex: b.zIndex };
+        const nextB = { ...b, zIndex: a.zIndex };
+        return {
+          ...prev,
+          layers: prev.layers.map((l) =>
+            l.id === nextA.id ? nextA : l.id === nextB.id ? nextB : l
+          ),
+        };
+      });
+    } else {
+      engine.moveLayerOrder(layerId, direction);
     }
   };
 
@@ -1437,7 +1513,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const activeRemoteDeck =
     remoteDecks.find((d) => d.id === activeRemoteDeckId) ?? remoteDecks[0] ?? null;
 
-  const layersList = isRemote ? (remoteState?.layers ?? []) : localLayers;
+  const layersList = useMemo(() => {
+    const source = isRemote ? (remoteState?.layers ?? []) : localLayers;
+    return [...source].sort((a, b) => b.zIndex - a.zIndex);
+  }, [isRemote, remoteState?.layers, localLayers]);
   const outputStatusText = isRemote
     ? connStatus === 'connected'
       ? remoteState?.outputLive
@@ -1566,10 +1645,11 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           className="relative aspect-video w-full overflow-hidden rounded-lg border border-vj-border bg-black"
         >
           {isRemote ? (
-            remotePreviewUrl ? (
+            hasRemotePreview ? (
               <img
-                src={remotePreviewUrl}
+                ref={remotePreviewImgRef}
                 alt="Desktop Live Preview"
+                decoding="async"
                 className="h-full w-full object-contain"
               />
             ) : (
@@ -1892,7 +1972,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 </p>
               </div>
             ) : (
-              layersList.map((layer) => (
+              layersList.map((layer, layerIdx) => {
+                const canMoveUp = layerIdx > 0;
+                const canMoveDown = layerIdx < layersList.length - 1;
+                return (
                 <div
                   key={layer.id}
                   className="rounded-lg border border-vj-border bg-vj-surface p-3 space-y-2.5"
@@ -1907,7 +1990,29 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={!canMoveUp}
+                        aria-label={`Move ${layer.name} up`}
+                        title="Move layer up"
+                        onClick={() => handleMoveLayer(layer.id, 'up')}
+                        className="flex h-9 w-8 items-center justify-center rounded-lg border border-vj-border bg-vj-canvas text-vj-text-muted cursor-pointer hover:text-vj-text disabled:opacity-25 disabled:cursor-default"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!canMoveDown}
+                        aria-label={`Move ${layer.name} down`}
+                        title="Move layer down"
+                        onClick={() => handleMoveLayer(layer.id, 'down')}
+                        className="flex h-9 w-8 items-center justify-center rounded-lg border border-vj-border bg-vj-canvas text-vj-text-muted cursor-pointer hover:text-vj-text disabled:opacity-25 disabled:cursor-default"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+
                       <button
                         type="button"
                         aria-label={layer.enabled ? 'Hide layer' : 'Show layer'}
@@ -2011,7 +2116,8 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                     </div>
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         )}

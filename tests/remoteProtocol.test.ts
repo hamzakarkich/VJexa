@@ -56,6 +56,19 @@ describe('remoteProtocol', () => {
     expect(sanitizeRemoteCommand({ type: 'REMOVE_LAYER', layerId: overMaxId })).toBeNull();
     expect(sanitizeRemoteCommand({ type: 'TRIGGER_CLIP', deckId: 'd1', clipId: 'c1\n' })).toBeNull();
     expect(sanitizeRemoteCommand({ type: 'TOGGLE_LAYER', layerId: 'l\x001', enabled: true })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'MOVE_LAYER', layerId: 'l1', direction: 'up' })).toEqual({
+      type: 'MOVE_LAYER',
+      layerId: 'l1',
+      direction: 'up',
+    });
+    expect(sanitizeRemoteCommand({ type: 'MOVE_LAYER', layerId: 'l1', direction: 'down' })).toEqual({
+      type: 'MOVE_LAYER',
+      layerId: 'l1',
+      direction: 'down',
+    });
+    expect(sanitizeRemoteCommand({ type: 'MOVE_LAYER', layerId: 'l1', direction: 'left' })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'MOVE_LAYER', layerId: '', direction: 'up' })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'MOVE_LAYER', layerId: overMaxId, direction: 'up' })).toBeNull();
   });
 
   it('builds and parses remote WebSocket connection strings cleanly', () => {
