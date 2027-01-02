@@ -22,6 +22,7 @@ import { isTauriRuntime } from './tauriBridge';
 const UPDATE_PREFS_KEY = 'vjexa_update_prefs_v1';
 const DEFAULT_SNOOZE_HOURS = 24;
 export const AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const MICROSOFT_STORE_URL = 'https://apps.microsoft.com/detail/9NS7X97V882P';
 
 export const DEFAULT_UPDATE_PREFERENCES: UpdatePreferences = {
   autoCheckUpdates: true,
@@ -96,6 +97,7 @@ export async function getNativeUpdaterStatus(): Promise<UpdaterStatusInfo> {
       endpoint: null,
       currentVersion: APP_VERSION,
       reason: 'In-app binary updates are available only in the signed Windows desktop app.',
+      isStoreBuild: false,
     };
   }
   try {
@@ -109,12 +111,14 @@ export async function getNativeUpdaterStatus(): Promise<UpdaterStatusInfo> {
       endpoint: string | null;
       current_version: string;
       reason: string | null;
+      is_store_build?: boolean;
     }>('get_updater_status');
     return {
       configured: res.configured,
       endpoint: res.endpoint,
       currentVersion: res.current_version || APP_VERSION,
       reason: res.reason,
+      isStoreBuild: Boolean(res.is_store_build),
     };
   } catch {
     return {
@@ -122,6 +126,7 @@ export async function getNativeUpdaterStatus(): Promise<UpdaterStatusInfo> {
       endpoint: null,
       currentVersion: APP_VERSION,
       reason: 'Could not read updater status from desktop shell.',
+      isStoreBuild: false,
     };
   }
 }
@@ -370,6 +375,19 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
   const installedVersion = resolveInstalledVersion(updaterStatus.currentVersion);
   const remoteResult = await fetchRemoteConfig();
   const remoteConfig = remoteResult.config;
+
+  // Microsoft Store builds update exclusively through the Store (never query GitHub Releases).
+  if (isTauriRuntime() && updaterStatus.isStoreBuild) {
+    return {
+      status: 'not-configured',
+      availableUpdate: null,
+      remoteConfig,
+      updaterStatus,
+      checkedAt,
+      message: updaterStatus.reason || 'Updates are managed automatically by the Microsoft Store.',
+      rawUpdate: null,
+    };
+  }
 
   // Desktop signed Tauri v2 updater path
   if (isTauriRuntime() && updaterStatus.configured) {

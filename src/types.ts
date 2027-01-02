@@ -612,5 +612,6 @@ export interface UpdaterStatusInfo {
   endpoint: string | null;
   currentVersion: string;
   reason: string | null;
+  isStoreBuild?: boolean;
 }
 

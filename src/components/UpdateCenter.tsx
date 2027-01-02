@@ -18,7 +18,7 @@ import type {
   UpdateStatus,
   UpdaterStatusInfo,
 } from '../types';
-import type { DownloadProgress } from '../lib/updater';
+import { MICROSOFT_STORE_URL, type DownloadProgress } from '../lib/updater';
 import { APP_DISPLAY_VERSION, APP_VERSION, formatBytes } from '../lib/media';
 import { isAllowedUpdateManifestUrl, isSafeHttpsUrl } from '../lib/remoteConfig';
 
@@ -273,6 +273,7 @@ export function UpdateCenterTab({
 }: UpdateCenterTabProps) {
   const isChecking = status === 'checking';
   const isBusy = status === 'downloading' || status === 'installing' || status === 'restarting';
+  const isStoreBuild = Boolean(updaterStatus?.isStoreBuild);
   const safeReleaseUrl =
     availableUpdate?.releaseUrl && isAllowedUpdateManifestUrl(availableUpdate.releaseUrl)
       ? availableUpdate.releaseUrl
@@ -296,49 +297,71 @@ export function UpdateCenterTab({
               <span className="font-mono text-[16px] font-semibold tabular-nums text-vj-text">
                 v{APP_DISPLAY_VERSION !== APP_VERSION ? APP_DISPLAY_VERSION : updaterStatus?.currentVersion || APP_VERSION}
               </span>
-              {status === 'up-to-date' && (
+              {isStoreBuild && (
+                <span className="flex items-center gap-1 text-[11px] font-medium text-vj-success-text">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Managed by Microsoft Store
+                </span>
+              )}
+              {!isStoreBuild && status === 'up-to-date' && (
                 <span className="flex items-center gap-1 text-[11px] font-medium text-vj-success-text">
                   <CheckCircle2 className="h-3.5 w-3.5" />
                   Up to date
                 </span>
               )}
-              {status === 'available' && availableUpdate && (
+              {!isStoreBuild && status === 'available' && availableUpdate && (
                 <span className="font-mono text-[11px] font-medium tabular-nums text-vj-primary-text">
                   · v{availableUpdate.version} available
                 </span>
               )}
-              {status === 'disabled-by-policy' && (
+              {!isStoreBuild && status === 'disabled-by-policy' && (
                 <span className="text-[11px] font-medium text-vj-danger-text">
                   · Paused by maintainer
                 </span>
               )}
-              {status === 'offline' && (
+              {!isStoreBuild && status === 'offline' && (
                 <span className="text-[11px] font-medium text-vj-warning-text">
                   · Offline
                 </span>
               )}
             </div>
-            <div className="mt-0.5 font-mono text-[11px] tabular-nums text-vj-text-muted">
-              Last checked: {lastCheckedText}
-            </div>
+            {!isStoreBuild && (
+              <div className="mt-0.5 font-mono text-[11px] tabular-nums text-vj-text-muted">
+                Last checked: {lastCheckedText}
+              </div>
+            )}
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={isChecking || isBusy}
-          onClick={onCheckNow}
-          className="vj-btn vj-btn-primary vj-btn-lg"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${isChecking ? 'animate-spin' : ''}`} />
-          {isChecking ? 'Checking...' : 'Check for Updates'}
-        </button>
+        {isStoreBuild ? (
+          <a
+            href={MICROSOFT_STORE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="vj-btn vj-btn-primary vj-btn-lg"
+          >
+            Open Microsoft Store
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        ) : (
+          <button
+            type="button"
+            disabled={isChecking || isBusy}
+            onClick={onCheckNow}
+            className="vj-btn vj-btn-primary vj-btn-lg"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isChecking ? 'animate-spin' : ''}`} />
+            {isChecking ? 'Checking...' : 'Check for Updates'}
+          </button>
+        )}
       </div>
 
       {/* Status & Progress */}
       <div className="rounded-md border border-vj-border bg-vj-canvas p-3">
         <div className="text-[12px] text-vj-text-secondary">
-          {statusMessage || 'Ready to check for updates.'}
+          {isStoreBuild
+            ? updaterStatus?.reason || 'Updates are managed automatically by the Microsoft Store.'
+            : statusMessage || 'Ready to check for updates.'}
         </div>
         {isBusy && progress && (
           <div className="mt-2.5">
@@ -367,7 +390,7 @@ export function UpdateCenterTab({
       </div>
 
       {/* Available Update Details & Release Notes */}
-      {availableUpdate && (
+      {!isStoreBuild && availableUpdate && (
         <div
           className={`rounded-md border p-3.5 ${
             availableUpdate.severity === 'critical'
@@ -447,22 +470,24 @@ export function UpdateCenterTab({
       )}
 
       {/* Automatic Updates Toggle */}
-      <label className="flex items-start gap-2.5 rounded-md border border-vj-border bg-vj-canvas p-3 transition-colors hover:border-vj-border-strong cursor-pointer">
-        <input
-          type="checkbox"
-          checked={updatePrefs.autoCheckUpdates}
-          onChange={(e) => onToggleAutoCheck(e.target.checked)}
-          className="vj-check mt-0.5 shrink-0"
-        />
-        <div>
-          <div className="text-[12px] font-medium text-vj-text">
-            Automatic update checks
+      {!isStoreBuild && (
+        <label className="flex items-start gap-2.5 rounded-md border border-vj-border bg-vj-canvas p-3 transition-colors hover:border-vj-border-strong cursor-pointer">
+          <input
+            type="checkbox"
+            checked={updatePrefs.autoCheckUpdates}
+            onChange={(e) => onToggleAutoCheck(e.target.checked)}
+            className="vj-check mt-0.5 shrink-0"
+          />
+          <div>
+            <div className="text-[12px] font-medium text-vj-text">
+              Automatic update checks
+            </div>
+            <div className="text-[11px] text-vj-text-muted">
+              Checks HTTPS GitHub Releases on startup and every 6 hours. Updates are never installed without your confirmation.
+            </div>
           </div>
-          <div className="text-[11px] text-vj-text-muted">
-            Checks HTTPS GitHub Releases on startup and every 6 hours. Updates are never installed without your confirmation.
-          </div>
-        </div>
-      </label>
+        </label>
+      )}
 
       {/* Active Remote Announcements */}
       {announcements.length > 0 && (
@@ -506,9 +531,11 @@ export function UpdateCenterTab({
       <div className="rounded-md border border-vj-border bg-vj-canvas p-3 text-[11px] leading-relaxed text-vj-text-muted">
         <div className="mb-1 font-medium text-vj-text-secondary">Security &amp; data preservation</div>
         <p>
-          Desktop updates are cryptographically verified against the embedded signing public key before installation and downloaded strictly over HTTPS. Your projects, media paths, shortcuts, and preferences remain untouched outside the application binary directory.
+          {isStoreBuild
+            ? 'Updates are verified, signed, and delivered automatically by the Microsoft Store. Your projects, media paths, shortcuts, and preferences remain untouched outside the application package directory.'
+            : 'Desktop updates are cryptographically verified against the embedded signing public key before installation and downloaded strictly over HTTPS. Your projects, media paths, shortcuts, and preferences remain untouched outside the application binary directory.'}
         </p>
-        {updaterStatus && !updaterStatus.configured && (
+        {!isStoreBuild && updaterStatus && !updaterStatus.configured && (
           <p className="mt-1.5 text-vj-warning-text">
             Status: {updaterStatus.reason}
           </p>

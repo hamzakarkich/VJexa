@@ -521,6 +521,30 @@ export function omitRemoteThumbnails(snapshot: RemoteStateSnapshot): RemoteState
     })),
   };
 }
+
+export function reconcileOptimisticLayerOpacities(
+  current: Record<string, number>,
+  serverLayers: ReadonlyArray<{ id: string; opacity: number }>
+): Record<string, number> {
+  const keys = Object.keys(current);
+  if (keys.length === 0) return current;
+  const serverById = new Map<string, number>();
+  for (const layer of serverLayers) {
+    serverById.set(layer.id, layer.opacity);
+  }
+  let changed = false;
+  const next: Record<string, number> = {};
+  for (const layerId of keys) {
+    const optimistic = current[layerId];
+    const serverOpacity = serverById.get(layerId);
+    if (serverOpacity === undefined || Math.abs(optimistic - serverOpacity) <= 1) {
+      changed = true;
+      continue;
+    }
+    next[layerId] = optimistic;
+  }
+  return changed ? next : current;
+}
 export function sanitizeDiagnosticText(text: string, secretPin?: string): string {
   let clean = text
     .replace(/([?&](?:token|pin)=)[^&\s)'"]+/gi, '$1[redacted]')

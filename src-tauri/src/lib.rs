@@ -131,6 +131,7 @@ pub struct UpdaterStatusResult {
     pub endpoint: Option<String>,
     pub current_version: String,
     pub reason: Option<String>,
+    pub is_store_build: bool,
 }
 
 fn is_allowed_https_updater_url(raw: &str) -> bool {
@@ -223,6 +224,7 @@ fn get_updater_status(app: AppHandle) -> UpdaterStatusResult {
         endpoint,
         current_version: app.package_info().version.to_string(),
         reason,
+        is_store_build: cfg!(feature = "msix-store"),
     }
 }
 

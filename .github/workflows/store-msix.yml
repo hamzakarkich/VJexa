@@ -298,8 +298,22 @@ jobs:
           } else {
             Remove-Item Env:VITE_APP_BUILD_NUMBER -ErrorAction SilentlyContinue
           }
+          $appVersion = "${{ steps.ver.outputs.app_version }}"
+          $tauriBase = Get-Content -Path "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $windowsCopy = @($tauriBase.app.windows)
+          if ($windowsCopy.Count -gt 0) {
+            $windowsCopy[0].title = "VJexa $appVersion"
+          }
+          $override = @{
+            version = $appVersion
+            app = @{
+              windows = $windowsCopy
+            }
+          } | ConvertTo-Json -Depth 10
+          $overridePath = Join-Path $env:RUNNER_TEMP "tauri-msix-override.json"
+          Set-Content -Path $overridePath -Value $override -Encoding UTF8
           # tauri build --no-bundle enables custom-protocol and embeds ../dist properly (unlike raw cargo build).
-          npx @tauri-apps/cli@2 build --no-bundle --features msix-store
+          npx @tauri-apps/cli@2 build --no-bundle --features msix-store --config $overridePath
 
       - name: Stage Package and Icons
         shell: pwsh

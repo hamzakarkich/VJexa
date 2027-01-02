@@ -259,19 +259,35 @@ export function extractAnnouncementTargetVersion(
   return looksLikeUpdateNotice ? titleVer[1] : null;
 }
 
+export function isReleaseDistributionAnnouncement(announcement: RemoteAnnouncement): boolean {
+  if (extractAnnouncementTargetVersion(announcement) !== null) return true;
+  if (announcement.linkUrl && /github\.com\/[^/]+\/[^/]+\/releases\b/i.test(announcement.linkUrl)) {
+    return true;
+  }
+  const combined = `${announcement.title} ${announcement.message} ${announcement.linkLabel ?? ''}`;
+  return /\b(new\s+(?:stable|nightly|beta|pre-?release)\s+update|github\s+releases)\b/i.test(
+    combined
+  );
+}
+
 export function filterActiveAnnouncements(
   config: RemoteConfig | null,
   currentVersion: string,
-  dismissedIds: string[] = []
+  dismissedIds: string[] = [],
+  options?: { isStoreBuild?: boolean }
 ): RemoteAnnouncement[] {
   if (!config) return [];
   const dismissed = new Set(dismissedIds);
   const currentValid = parseSemver(currentVersion) !== null;
+  const isStoreBuild = Boolean(options?.isStoreBuild);
   return config.announcements.filter((a) => {
     if (!a.active) return false;
     if (dismissed.has(a.id) && a.severity !== 'maintenance') return false;
     if (a.minVersion && compareSemver(currentVersion, a.minVersion) < 0) return false;
     if (a.maxVersion && compareSemver(currentVersion, a.maxVersion) > 0) return false;
+    if (isStoreBuild && isReleaseDistributionAnnouncement(a)) {
+      return false;
+    }
     if (currentValid) {
       const targetVersion = extractAnnouncementTargetVersion(a);
       if (targetVersion && compareSemver(targetVersion, currentVersion) <= 0) {

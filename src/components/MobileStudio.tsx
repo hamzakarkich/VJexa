@@ -68,6 +68,7 @@ import {
   isValidRemotePreviewDataUrl,
   normalizeRemoteHost,
   parseRemoteConnectionString,
+  reconcileOptimisticLayerOpacities,
   sanitizeRemoteHosts,
   shouldRetryInitialRemoteConnect,
   type RemoteCommand,
@@ -882,6 +883,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 setOptimisticVolume((curr) =>
                   curr !== null && Math.abs(curr - msg.payload.masterVolume) <= 1 ? null : curr
                 );
+                setOptimisticLayerOpacities((prev) =>
+                  reconcileOptimisticLayerOpacities(prev, msg.payload.layers)
+                );
               } else if (msg.type === 'PREVIEW_FRAME' && isValidRemotePreviewDataUrl(msg.dataUrl)) {
                 lastRemotePreviewUrlRef.current = msg.dataUrl;
                 if (remotePreviewImgRef.current) {
@@ -1327,9 +1331,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       cancelOptimisticClear('master-opacity');
       setOptimisticOpacity(value);
       sendThrottledRemote('master-opacity', { type: 'SET_MASTER_OPACITY', value }, flush);
-      if (flush) {
-        scheduleOptimisticClear('master-opacity', () => setOptimisticOpacity(null));
-      }
+      scheduleOptimisticClear('master-opacity', () => setOptimisticOpacity(null));
     } else {
       engine.setMasterOpacity(value);
     }
@@ -1340,9 +1342,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       cancelOptimisticClear('master-volume');
       setOptimisticVolume(value);
       sendThrottledRemote('master-volume', { type: 'SET_MASTER_VOLUME', value }, flush);
-      if (flush) {
-        scheduleOptimisticClear('master-volume', () => setOptimisticVolume(null));
-      }
+      scheduleOptimisticClear('master-volume', () => setOptimisticVolume(null));
     } else {
       engine.setMasterVolume(value);
     }
@@ -1354,15 +1354,13 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       cancelOptimisticClear(key);
       setOptimisticLayerOpacities((prev) => ({ ...prev, [layerId]: opacity }));
       sendThrottledRemote(key, { type: 'SET_LAYER_OPACITY', layerId, opacity }, flush);
-      if (flush) {
-        scheduleOptimisticClear(key, () =>
-          setOptimisticLayerOpacities((prev) => {
-            if (!(layerId in prev)) return prev;
-            const { [layerId]: _omit, ...rest } = prev;
-            return rest;
-          })
-        );
-      }
+      scheduleOptimisticClear(key, () =>
+        setOptimisticLayerOpacities((prev) => {
+          if (!(layerId in prev)) return prev;
+          const { [layerId]: _omit, ...rest } = prev;
+          return rest;
+        })
+      );
     } else {
       engine.updateLayer(layerId, { opacity });
     }
@@ -1902,7 +1900,13 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 onPointerUp={(e) =>
                   handleMasterOpacity(Number((e.target as HTMLInputElement).value), true)
                 }
+                onPointerCancel={(e) =>
+                  handleMasterOpacity(Number((e.target as HTMLInputElement).value), true)
+                }
                 onTouchEnd={(e) =>
+                  handleMasterOpacity(Number((e.target as HTMLInputElement).value), true)
+                }
+                onTouchCancel={(e) =>
                   handleMasterOpacity(Number((e.target as HTMLInputElement).value), true)
                 }
                 className="vj-slider h-1.5"
@@ -1927,7 +1931,13 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 onPointerUp={(e) =>
                   handleMasterVolume(Number((e.target as HTMLInputElement).value), true)
                 }
+                onPointerCancel={(e) =>
+                  handleMasterVolume(Number((e.target as HTMLInputElement).value), true)
+                }
                 onTouchEnd={(e) =>
+                  handleMasterVolume(Number((e.target as HTMLInputElement).value), true)
+                }
+                onTouchCancel={(e) =>
                   handleMasterVolume(Number((e.target as HTMLInputElement).value), true)
                 }
                 className="vj-slider h-1.5"
@@ -2104,7 +2114,21 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                             true
                           )
                         }
+                        onPointerCancel={(e) =>
+                          handleLayerOpacity(
+                            layer.id,
+                            Number((e.target as HTMLInputElement).value),
+                            true
+                          )
+                        }
                         onTouchEnd={(e) =>
+                          handleLayerOpacity(
+                            layer.id,
+                            Number((e.target as HTMLInputElement).value),
+                            true
+                          )
+                        }
+                        onTouchCancel={(e) =>
                           handleLayerOpacity(
                             layer.id,
                             Number((e.target as HTMLInputElement).value),

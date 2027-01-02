@@ -2651,8 +2651,11 @@ function VJexaStudio() {
   }, [availableUpdate, showStatus]);
 
   const activeAnnouncements = useMemo<RemoteAnnouncement[]>(
-    () => filterActiveAnnouncements(remoteConfig, APP_DISPLAY_VERSION, dismissedAnnouncementIds),
-    [remoteConfig, dismissedAnnouncementIds]
+    () =>
+      filterActiveAnnouncements(remoteConfig, APP_DISPLAY_VERSION, dismissedAnnouncementIds, {
+        isStoreBuild: Boolean(updaterStatus?.isStoreBuild),
+      }),
+    [remoteConfig, dismissedAnnouncementIds, updaterStatus?.isStoreBuild]
   );
 
   useEffect(() => {
@@ -2664,23 +2667,32 @@ function VJexaStudio() {
   // Initial updater status + startup & periodic update checks
   useEffect(() => {
     let active = true;
-    getNativeUpdaterStatus().then((info) => {
-      if (active) setUpdaterStatus(info);
+    let startupTimer: number | null = null;
+    let interval: number | null = null;
+
+    void getNativeUpdaterStatus().then((info) => {
+      if (!active) return;
+      setUpdaterStatus(info);
+      if (info.isStoreBuild) {
+        setUpdateStatus('not-configured');
+        setUpdateMessage(info.reason || 'Updates are managed automatically by the Microsoft Store.');
+        setAvailableUpdate(null);
+        return;
+      }
+      if (!updatePrefs.autoCheckUpdates) return;
+
+      startupTimer = window.setTimeout(() => {
+        if (active) void runUpdateCheck(false);
+      }, 4000);
+      interval = window.setInterval(() => {
+        if (active) void runUpdateCheck(false);
+      }, AUTO_CHECK_INTERVAL_MS);
     });
-
-    if (!updatePrefs.autoCheckUpdates) return () => { active = false; };
-
-    const startupTimer = window.setTimeout(() => {
-      if (active) void runUpdateCheck(false);
-    }, 4000);
-    const interval = window.setInterval(() => {
-      if (active) void runUpdateCheck(false);
-    }, AUTO_CHECK_INTERVAL_MS);
 
     return () => {
       active = false;
-      window.clearTimeout(startupTimer);
-      window.clearInterval(interval);
+      if (startupTimer !== null) window.clearTimeout(startupTimer);
+      if (interval !== null) window.clearInterval(interval);
     };
   }, [updatePrefs.autoCheckUpdates, runUpdateCheck]);
 

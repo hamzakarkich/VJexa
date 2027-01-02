@@ -12,6 +12,7 @@ import {
   normalizeRemoteHost,
   omitRemoteThumbnails,
   parseRemoteConnectionString,
+  reconcileOptimisticLayerOpacities,
   REMOTE_DIAG_PING_TIMEOUT_MS,
   REMOTE_INITIAL_RETRY_DELAY_MS,
   REMOTE_INITIAL_RETRY_MAX,
@@ -418,5 +419,22 @@ describe('remoteProtocol', () => {
 
     // Non-transient close without timeout does not retry.
     expect(shouldRetryInitialRemoteConnect({ ...base, wsCloseCode: 1002 })).toBe(false);
+  });
+
+  it('clears confirmed or removed optimistic layer opacity overrides without unnecessary copies', () => {
+    const empty = {};
+    expect(reconcileOptimisticLayerOpacities(empty, [{ id: 'l1', opacity: 50 }])).toBe(empty);
+
+    const pending = { l1: 60, l2: 30, removed: 80 };
+    const next = reconcileOptimisticLayerOpacities(pending, [
+      { id: 'l1', opacity: 61 },
+      { id: 'l2', opacity: 90 },
+    ]);
+    expect(next).toEqual({ l2: 30 });
+
+    const unchanged = { l2: 30 };
+    expect(reconcileOptimisticLayerOpacities(unchanged, [{ id: 'l2', opacity: 90 }])).toBe(
+      unchanged
+    );
   });
 });

@@ -288,6 +288,52 @@ describe('remoteConfig validation & announcements', () => {
       'general-tip',
     ]);
   });
+
+  it('hides GitHub release and update announcements on Microsoft Store builds while keeping general tips', () => {
+    const releaseCfg: RemoteConfig = {
+      schemaVersion: 1,
+      updatedAt: '2027-01-02T00:00:00Z',
+      updatePolicy: {
+        recommendedVersion: '1.2.160',
+        minimumSafeVersion: null,
+        disabledVersions: [],
+        criticalVersions: [],
+        releaseNotesOverrides: {},
+      },
+      announcements: [
+        {
+          id: 'vjexa-1-2-160-release',
+          title: 'VJexa 1.2.160',
+          message: 'A new stable update of VJexa is available with the latest improvements, fixes, and performance enhancements.',
+          date: '2027-01-02',
+          severity: 'feature',
+          active: true,
+          linkUrl: 'https://github.com/hamzakarkich/VJexa/releases/tag/stable',
+          linkLabel: 'View Stable Release',
+        },
+        {
+          id: 'general-tip',
+          title: 'Tip: Keyboard Shortcuts',
+          message: 'Press B for blackout anytime during live shows.',
+          date: '2027-01-02',
+          severity: 'info',
+          active: true,
+        },
+        {
+          id: 'maint-1',
+          title: 'Service notice',
+          message: 'Cloud announcements maintenance tonight.',
+          date: '2027-01-02',
+          severity: 'maintenance',
+          active: true,
+        },
+      ],
+    };
+
+    expect(
+      filterActiveAnnouncements(releaseCfg, '1.1.23', [], { isStoreBuild: true }).map((a) => a.id)
+    ).toEqual(['general-tip', 'maint-1']);
+  });
 });
 
 describe('update policy & preferences', () => {
@@ -369,7 +415,11 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
     delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
 
-  function enableMockTauriRuntime(configured: boolean, currentVersion = APP_VERSION) {
+  function enableMockTauriRuntime(
+    configured: boolean,
+    currentVersion = APP_VERSION,
+    isStoreBuild = false
+  ) {
     (window as unknown as { __TAURI_INTERNALS__: { invoke: ReturnType<typeof vi.fn> } }).__TAURI_INTERNALS__ = {
       invoke: vi.fn(async (cmd: string) => {
         if (cmd === 'get_updater_status') {
@@ -379,13 +429,41 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
               ? 'https://github.com/hamzakarkich/VJexa/releases/latest/download/latest.json'
               : null,
             current_version: currentVersion,
-            reason: configured ? null : 'Update signing public key is not configured for this build.',
+            reason: isStoreBuild
+              ? 'Updates are managed automatically by the Microsoft Store.'
+              : configured
+              ? null
+              : 'Update signing public key is not configured for this build.',
+            is_store_build: isStoreBuild,
           };
         }
         return null;
       }),
     };
   }
+
+  it('never queries GitHub Releases or surfaces external updates on Microsoft Store builds', async () => {
+    enableMockTauriRuntime(false, '1.1.23', true);
+    const fetchSpy = vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.includes('vjexa-config.json')) {
+        return new Response(JSON.stringify(makeSampleConfig()), { status: 200 });
+      }
+      throw new Error(`Unexpected external fetch on Store build: ${s}`);
+    });
+    globalThis.fetch = fetchSpy as typeof fetch;
+
+    const res = await checkForUpdates();
+    expect(res.status).toBe('not-configured');
+    expect(res.updaterStatus.isStoreBuild).toBe(true);
+    expect(res.availableUpdate).toBeNull();
+    expect(res.rawUpdate).toBeNull();
+    expect(res.message).toBe('Updates are managed automatically by the Microsoft Store.');
+    expect(mockTauriCheck).not.toHaveBeenCalled();
+    expect(
+      fetchSpy.mock.calls.some(([url]) => String(url).includes('api.github.com'))
+    ).toBe(false);
+  });
 
   it('reports up-to-date when native signed updater returns null', async () => {
     enableMockTauriRuntime(true);
