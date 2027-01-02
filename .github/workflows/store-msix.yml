@@ -455,7 +455,7 @@ jobs:
   cleanup-store-runs:
     name: Cleanup Old Store Runs
     needs: build-msix
-    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Prune Old Workflow Runs
@@ -463,20 +463,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           CURRENT_RUN_ID: ${{ github.run_id }}
-          KEEP: "1"
+          CURR_OK: ${{ needs.build-msix.result == 'success' }}
         run: |
           set -euo pipefail
-          echo "Checking old runs for store-msix.yml (keeping current run #$CURRENT_RUN_ID + $KEEP most recent completed run)..."
+          echo "Checking old runs for store-msix.yml (current run #$CURRENT_RUN_ID, success=$CURR_OK)..."
           IDS=$(gh run list \
             --repo "$REPO" \
             --workflow "store-msix.yml" \
             --limit 100 \
-            --json databaseId,status \
-            | jq -r --arg current "$CURRENT_RUN_ID" --argjson keep "$KEEP" '
+            --json databaseId,status,conclusion \
+            | jq -r --arg current "$CURRENT_RUN_ID" --arg curr_ok "$CURR_OK" '
                 map(select((.databaseId | tostring) != $current and .status == "completed"))
                 | sort_by(.databaseId) | reverse
-                | .[$keep:][]
-                | .databaseId
+                | if $curr_ok == "true" then
+                    .[].databaseId
+                  else
+                    (([.[] | select(.conclusion == "success")][0].databaseId // -1) as $keep_ok
+                    | .[] | select(.databaseId != $keep_ok) | .databaseId)
+                  end
               ')
           if [ -z "$IDS" ]; then
             echo "No old completed runs to delete."

@@ -400,10 +400,10 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
   it('returns available update with remote policy applied on native signed path', async () => {
     enableMockTauriRuntime(true);
-    const cfg = makeSampleConfig({ recommendedVersion: '1.2.0' });
+    const cfg = makeSampleConfig({ recommendedVersion: '1.3.0' });
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(cfg), { status: 200 })) as typeof fetch;
     const fakeUpdate = {
-      version: '1.2.0',
+      version: '1.3.0',
       currentVersion: APP_VERSION,
       body: 'Performance improvements.',
       date: '2026-12-23T00:00:00Z',
@@ -414,7 +414,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
     const res = await checkForUpdates();
     expect(res.status).toBe('available');
-    expect(res.availableUpdate?.version).toBe('1.2.0');
+    expect(res.availableUpdate?.version).toBe('1.3.0');
     expect(res.availableUpdate?.severity).toBe('recommended');
     expect(res.availableUpdate?.canInstallInApp).toBe(true);
     expect(res.rawUpdate).toBe(fakeUpdate);
@@ -422,10 +422,10 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
   it('blocks installation when remote policy disables a version', async () => {
     enableMockTauriRuntime(true);
-    const cfg = makeSampleConfig({ disabledVersions: ['1.1.5'] });
+    const cfg = makeSampleConfig({ disabledVersions: ['1.3.5'] });
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(cfg), { status: 200 })) as typeof fetch;
     mockTauriCheck.mockResolvedValue({
-      version: '1.1.5',
+      version: '1.3.5',
       currentVersion: APP_VERSION,
       body: 'Pulled release',
     });
@@ -529,12 +529,12 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             body: 'Unpublished draft',
           },
           {
-            tag_name: 'v1.2.0-beta.1',
+            tag_name: 'v1.3.0-beta.1',
             prerelease: true,
             draft: false,
             body: 'Beta release notes',
             published_at: '2026-12-23T00:00:00Z',
-            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/v1.2.0-beta.1',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/v1.3.0-beta.1',
           },
         ]),
         { status: 200 }
@@ -543,7 +543,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
     const res = await checkForUpdates();
     expect(res.status).toBe('available');
-    expect(res.availableUpdate?.version).toBe('1.2.0-beta.1');
+    expect(res.availableUpdate?.version).toBe('1.3.0-beta.1');
     expect(res.availableUpdate?.canInstallInApp).toBe(false);
   });
 

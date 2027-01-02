@@ -864,7 +864,7 @@ jobs:
               const fs = require('node:fs');
               const data = JSON.parse(fs.readFileSync(0, 'utf8'));
               for (const a of (data.assets || [])) {
-                if (a && a.name) console.log(a.name);
+                if (a && a.name && !a.name.toLowerCase().endsWith('.apk')) console.log(a.name);
               }
             ")
           else
@@ -976,11 +976,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_RUN_ID: ${{ github.run_id }}
           REPO: ${{ github.repository }}
-          KEEP: "1"
+          CURR_OK: ${{ needs.verify-web.result == 'success' && needs.windows-tauri.result == 'success' }}
         run: |
+          set -euo pipefail
+          echo "Checking old runs for build.yml (current run #$CURRENT_RUN_ID, success=$CURR_OK)..."
           OLD_IDS=$(gh run list --repo "$REPO" --workflow "build.yml" --limit 100 \
-            --json databaseId,status \
-            --jq "[.[] | select(.status == \"completed\" and (.databaseId | tostring) != \"$CURRENT_RUN_ID\")] | .[$KEEP:][].databaseId")
+            --json databaseId,status,conclusion \
+            | jq -r --arg current "$CURRENT_RUN_ID" --arg curr_ok "$CURR_OK" '
+                map(select((.databaseId | tostring) != $current and .status == "completed"))
+                | sort_by(.databaseId) | reverse
+                | if $curr_ok == "true" then
+                    .[].databaseId
+                  else
+                    (([.[] | select(.conclusion == "success")][0].databaseId // -1) as $keep_ok
+                    | .[] | select(.databaseId != $keep_ok) | .databaseId)
+                  end
+              ')
           if [ -z "$OLD_IDS" ]; then
             echo "No old completed runs to remove."
             exit 0
